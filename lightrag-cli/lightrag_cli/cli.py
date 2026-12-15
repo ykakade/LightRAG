@@ -37,7 +37,7 @@ from lightrag_cli.client import (
     open_upload_file,
     validate_upload_path,
 )
-from lightrag_cli import views
+from lightrag_cli import sync, views
 
 # A ``--wait`` that ran out of time; the last state observed is still printed.
 EXIT_WAIT_TIMEOUT = 3
@@ -269,6 +269,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_dupload.add_argument(
         "files", nargs="+", help="Local file path(s) to upload to /documents/upload"
+    )
+
+    p_dsync = docs_sub.add_parser(
+        "sync",
+        help=(
+            "Upload the files of a local folder whose names the workspace does "
+            "not hold yet (adds only, never deletes)"
+        ),
+    )
+    p_dsync.add_argument("directory", help="Local folder to mirror (recursive)")
+    p_dsync.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the plan and upload nothing",
+    )
+    _add_wait_flags(
+        p_dsync,
+        "until every uploaded document is processed or failed (exit 1 if any failed)",
     )
 
     p_ddelete = docs_sub.add_parser(
@@ -538,6 +556,125 @@ async def _track_command(
         raw = latest
 
 
+_UPLOAD_ERRORS = (
+    LightRAGAPIError,
+    LightRAGConnectionError,
+    # A file that became unreadable or vanished after the pre-flight
+    # check: earlier files are already sent.
+    LightRAGValidationError,
+)
+
+
+async def _sync_command(
+    client: LightRAGClient,
+    args: argparse.Namespace,
+    *,
+    stderr: TextIO,
+    sleep: Sleep,
+    clock: Clock,
+) -> DispatchOutcome:
+    # Everything checkable locally is checked before the first request.
+    root = sync.validate_sync_root(args.directory)
+    if args.dry_run and args.wait:
+        raise LightRAGValidationError("--dry-run uploads nothing to --wait for")
+    plan_flags = _wait_plan(args, clock)
+    local_files = sync.collect_local_files(root)
+
+    types = await client.get_supported_file_types()
+    server_names = await sync.fetch_server_names(client.list_documents)
+    plan = sync.plan_sync(
+        local_files, types.get("supported_extensions") or [], server_names
+    )
+    payload: dict[str, Any] = {
+        "directory": str(root),
+        "dry_run": bool(args.dry_run),
+        "summary": {"local_files": len(local_files), **plan.summary()},
+        **plan.as_payload(),
+    }
+    if args.dry_run:
+        return DispatchOutcome(payload)
+
+    # Same rule as a multi-file upload: no write until every file opens.
+    for local in plan.new:
+        open_upload_file(local.path).close()
+    results: list[dict[str, Any]] = []
+    tracks: list[tuple[str, str]] = []
+    for index, local in enumerate(plan.new, start=1):
+        _progress(stderr, f"sync: uploading {index}/{len(plan.new)} {local.relative}")
+        try:
+            response = await client.upload_file(local.path)
+        except _UPLOAD_ERRORS as exc:
+            results.append({"file": local.relative, "error": str(exc)})
+            continue
+        results.append({"file": local.relative, "response": response})
+        track_id = response.get("track_id") if isinstance(response, Mapping) else None
+        if isinstance(track_id, str) and track_id:
+            tracks.append((local.relative, track_id))
+    failed_uploads = sum(1 for r in results if "error" in r)
+    payload["summary"]["uploaded"] = len(results) - failed_uploads
+    payload["summary"]["upload_errors"] = failed_uploads
+    payload["results"] = results
+    if plan_flags is None:
+        return DispatchOutcome(payload, exit_code=1 if failed_uploads else 0)
+
+    states, timed_out = await _wait_for_tracks(
+        client, tracks, plan_flags, stderr=stderr, sleep=sleep, clock=clock
+    )
+    # The track id the upload returned names the row, whatever the poll said.
+    payload["tracks"] = [
+        {
+            "file": file,
+            **(views.track_view(states[track_id]) if track_id in states else {}),
+            "track_id": track_id,
+            "finished": track_id in states
+            and views.track_is_finished(states[track_id]),
+        }
+        for file, track_id in tracks
+    ]
+    if timed_out:
+        return _wait_expired(stderr, payload)
+    any_failed = failed_uploads or any(
+        views.track_has_failures(raw) for raw in states.values()
+    )
+    return DispatchOutcome(payload, exit_code=1 if any_failed else 0)
+
+
+async def _wait_for_tracks(
+    client: LightRAGClient,
+    tracks: Sequence[tuple[str, str]],
+    plan: _WaitPlan,
+    *,
+    stderr: TextIO,
+    sleep: Sleep,
+    clock: Clock,
+) -> tuple[dict[str, Mapping[str, Any]], bool]:
+    """Poll each track until it is finished; return the last states seen.
+
+    The ``bool`` is ``True`` when the wait ran out of time first. A finished
+    track is not polled again.
+    """
+    states: dict[str, Mapping[str, Any]] = {}
+    pending = [track_id for _, track_id in tracks]
+    while True:
+        for track_id in list(pending):
+            raw = await _fetch_within(
+                plan, clock, lambda t=track_id: client.get_track_status(t)
+            )
+            if raw is _WAIT_EXPIRED:
+                return states, True
+            states[track_id] = raw
+            if views.track_is_finished(raw):
+                pending.remove(track_id)
+        _progress(
+            stderr, f"sync: {len(tracks) - len(pending)}/{len(tracks)} tracks finished"
+        )
+        if not pending:
+            return states, False
+        if plan.deadline is not None and clock() + plan.interval > plan.deadline:
+            return states, True
+        await sleep(plan.interval)
+
+
 async def dispatch_command(
     client: LightRAGClient,
     args: argparse.Namespace,
@@ -658,13 +795,7 @@ async def dispatch_command(
             for raw_path, path in zip(args.files, paths):
                 try:
                     response = await client.upload_file(path)
-                except (
-                    LightRAGAPIError,
-                    LightRAGConnectionError,
-                    # A file that became unreadable or vanished after the
-                    # pre-flight check: earlier files are already sent.
-                    LightRAGValidationError,
-                ) as exc:
+                except _UPLOAD_ERRORS as exc:
                     had_error = True
                     results.append({"file": raw_path, "error": str(exc)})
                 else:
@@ -672,6 +803,10 @@ async def dispatch_command(
             return DispatchOutcome(
                 payload={"results": results},
                 exit_code=1 if had_error else 0,
+            )
+        if sub == "sync":
+            return await _sync_command(
+                client, args, stderr=err, sleep=sleep, clock=clock
             )
         if sub == "delete":
             _require_yes(args)

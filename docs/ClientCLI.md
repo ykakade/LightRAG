@@ -122,6 +122,28 @@ lightrag documents clear --yes
 - **A deletion is asynchronous.** `deletion_started` means a background job started, not that it finished. It holds the pipeline from the moment it is accepted, so `lightrag pipeline --wait` returns once it is over; its outcome per document is in the pipeline history (`lightrag pipeline --history N`), and a deleted document no longer appears in `documents list`. It can still fail, retryably, while it rebuilds the entities and relations other documents also support.
 - **A clear is synchronous and has no time limit.** It can take long on a large workspace, so neither the default timeout nor `LIGHTRAG_TIMEOUT` applies to it; only an explicit `--timeout` does. If that limit expires, or a write is cut off by any timeout, the error says that the outcome is unknown: the server keeps going after the client gives up, so check with `lightrag status`.
 
+### Syncing a folder
+
+```bash
+# Show what would be uploaded, without sending any upload
+lightrag documents sync ./knowledge-base --dry-run
+
+# Upload the files the workspace does not hold yet, and wait until they are indexed
+lightrag documents sync ./knowledge-base --wait --wait-timeout 3600
+```
+
+`documents sync <dir>` keeps a workspace in step with a local folder that grows over time. Run it again after adding files, and only the files the server does not have yet are uploaded. It adds documents and never deletes anything.
+
+- **Which files.** It walks `<dir>` recursively and skips hidden files and folders (names that start with `.`). It does not follow symlinked folders. A file counts when its suffix is in the server's `supported_extensions` (`lightrag documents types`). Other files are listed as `unsupported`.
+- **How files are matched.** The server identifies an uploaded document by its file's basename, so the plan compares basenames, in their NFC spelling. It reads every document name in the workspace from `/documents/paginated` and sorts each local file into one of these lists:
+  - `new`: the workspace has no document with this name. The file is uploaded.
+  - `present`: the workspace already holds this name. The file is skipped and no request is sent for it.
+  - `conflicts`: two or more local files share a basename in different folders. The server can accept only one of them, so none is uploaded and all are listed.
+  - `server_only`: names the workspace holds and the folder does not. These are only listed. To remove such documents, use `documents delete … --yes`.
+- **The server decides.** The plan is advisory. When the server refuses a file the plan called new, that refusal is the file's `error`. For example, `a.[mineru].pdf` maps to an existing `a.pdf` and gets HTTP 409. A changed file with an unchanged name counts as `present`. To replace it, delete its document first (see [Deleting documents](#deleting-documents)), then sync again.
+- **Output and exit codes.** `--dry-run` prints `summary` and the lists above and uploads nothing. Without it, the output also has `results`, one entry per upload with its `response` (and `track_id`) or its `error`, and the command exits `1` if any upload failed. A missing directory, a path that is not a directory, or a new file that cannot be opened exits `2` before any upload is sent.
+- **`--wait`** polls the track of every uploaded file (`--interval`, `--wait-timeout`, as for `documents status --wait`). It adds `tracks` to the output: per file, the `track_id`, `finished`, `status_summary` and the failed documents with `error_msg`. It exits `1` if an upload or a document failed and `3` if the wait timed out. A document whose content duplicates another document under a different name is accepted on upload and fails during processing, so only `--wait` shows that failure.
+
 ## Python Client Usage
 
 ```python

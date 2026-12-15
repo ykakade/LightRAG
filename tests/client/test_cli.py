@@ -45,6 +45,8 @@ class _RecordingClient:
         self.track_states: list[dict[str, Any]] = []
         self.delete_response: dict[str, Any] = {"status": "deletion_started"}
         self.clear_response: dict[str, Any] = {"status": "success"}
+        # /documents/paginated pages for documents sync (page N is index N-1).
+        self.document_pages: list[dict[str, Any]] = []
 
     async def status(self) -> dict[str, Any]:
         self.calls.append(("status", (), {}))
@@ -84,6 +86,8 @@ class _RecordingClient:
 
     async def list_documents(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("list_documents", (), kwargs))
+        if self.document_pages:
+            return self.document_pages[kwargs["page"] - 1]
         return {
             "documents": [{"id": "d1", "status": "failed", "error_msg": "boom"}],
             "pagination": {"total_count": 7},
@@ -622,6 +626,208 @@ async def test_cli_insert_text_stdin_and_multi_file_upload(
     assert "backend exploded" in results[1]["error"]
     assert "permission denied" in results[2]["error"]
     assert results[3]["response"] == {"status": "success", "track_id": "up-d.txt"}
+
+
+def _sync_tree(root: Path) -> None:
+    """A folder exercising every plan bucket of ``documents sync``."""
+    files = {
+        "a.pdf": b"new",
+        "deep/z.pdf": b"new, fails to upload",
+        "on-server.pdf": b"already indexed",
+        # NFC on disk; the server holds the NFD spelling of the same name.
+        "café.pdf": b"already indexed",
+        "x/dup.pdf": b"one of two",
+        "y/dup.pdf": b"two of two",
+        "notes.xyz": b"unsupported suffix",
+        ".hidden.pdf": b"skipped",
+        ".git/inside.pdf": b"skipped",
+    }
+    for relative, content in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+
+def _server_pages(*pages: list[str]) -> list[dict[str, Any]]:
+    return [
+        {
+            "documents": [{"id": f"doc-{n}", "file_path": n} for n in names],
+            "pagination": {"has_next": index < len(pages) - 1},
+        }
+        for index, names in enumerate(pages)
+    ]
+
+
+async def test_cli_documents_sync_uploads_only_what_the_workspace_lacks(
+    tmp_path: Path,
+):
+    _sync_tree(tmp_path)
+    fake = _RecordingClient()
+    # Two pages, so the plan must read past the first one.
+    fake.document_pages = _server_pages(
+        ["on-server.pdf", "unknown_source"], ["café.pdf", "gone.pdf"]
+    )
+    fake.upload_errors["z.pdf"] = LightRAGAPIError(
+        409, "Document storage already contains 'z.pdf'", "/documents/upload"
+    )
+    parser = build_parser()
+
+    dry = await dispatch_command(
+        fake,  # type: ignore[arg-type]
+        parser.parse_args(["documents", "sync", str(tmp_path), "--dry-run"]),
+    )
+    assert dry.exit_code == 0
+    assert dry.payload == {
+        "directory": str(tmp_path),
+        "dry_run": True,
+        "summary": {
+            "local_files": 7,
+            "new": 2,
+            "present": 2,
+            "conflicts": 1,
+            "unsupported": 1,
+            "server_only": 1,
+        },
+        "new": ["a.pdf", "deep/z.pdf"],
+        "present": ["café.pdf", "on-server.pdf"],
+        "conflicts": [{"name": "dup.pdf", "files": ["x/dup.pdf", "y/dup.pdf"]}],
+        "unsupported": ["notes.xyz"],
+        "server_only": ["gone.pdf"],
+    }
+    page_request = {"page_size": 200, "sort_field": "id", "sort_direction": "asc"}
+    assert fake.calls == [
+        ("get_supported_file_types", (), {}),
+        ("list_documents", (), {"page": 1, **page_request}),
+        ("list_documents", (), {"page": 2, **page_request}),
+    ]
+
+    fake.calls.clear()
+    err = io.StringIO()
+    run = await dispatch_command(
+        fake,  # type: ignore[arg-type]
+        parser.parse_args(["documents", "sync", str(tmp_path)]),
+        stderr=err,
+    )
+    # Only the new files are sent; the server's refusal of one of them is
+    # that file's error and the exit code, and the other's track survives.
+    assert [c for c in fake.calls if c[0] == "upload_file"] == [
+        ("upload_file", (tmp_path / "a.pdf",), {}),
+        ("upload_file", (tmp_path / "deep" / "z.pdf",), {}),
+    ]
+    assert run.exit_code == 1
+    assert run.payload["dry_run"] is False
+    assert run.payload["summary"]["uploaded"] == 1
+    assert run.payload["summary"]["upload_errors"] == 1
+    assert run.payload["results"][0] == {
+        "file": "a.pdf",
+        "response": {"status": "success", "track_id": "up-a.pdf"},
+    }
+    assert run.payload["results"][1]["file"] == "deep/z.pdf"
+    assert "HTTP 409" in run.payload["results"][1]["error"]
+    assert "tracks" not in run.payload
+    assert "uploading 2/2 deep/z.pdf" in err.getvalue()
+
+
+@pytest.mark.parametrize(
+    "states,extra_argv,expected_exit,expected_finished,expected_polls",
+    [
+        # a.pdf's track is empty at first (enqueue in flight), then processed;
+        # b.pdf's is processed at once and is not polled again.
+        (
+            [_track(), _track(processed=1), _track(processed=1)],
+            [],
+            0,
+            [True, True],
+            3,
+        ),
+        ([_track(processed=1), _track(failed=1)], [], 1, [True, True], 2),
+        # Both tracks polled at t=0 and t=3; a round at t=6 would land past
+        # the 5 s timeout, so the wait ends with the last states seen.
+        (
+            [_track(processing=1)],
+            ["--wait-timeout", "5"],
+            3,
+            [False, False],
+            4,
+        ),
+    ],
+)
+async def test_cli_documents_sync_wait_follows_every_upload_track(
+    tmp_path: Path, states, extra_argv, expected_exit, expected_finished, expected_polls
+):
+    (tmp_path / "a.pdf").write_bytes(b"a")
+    (tmp_path / "b.pdf").write_bytes(b"b")
+    fake = _RecordingClient()
+    fake.document_pages = _server_pages([])
+    fake.track_states = list(states)
+    now = [0.0]
+
+    async def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    outcome = await dispatch_command(
+        fake,  # type: ignore[arg-type]
+        build_parser().parse_args(
+            ["documents", "sync", str(tmp_path), "--wait", "--interval", "3"]
+            + extra_argv
+        ),
+        stderr=io.StringIO(),
+        sleep=fake_sleep,
+        clock=lambda: now[0],
+    )
+    assert outcome.exit_code == expected_exit
+    tracks = outcome.payload["tracks"]
+    assert [t["file"] for t in tracks] == ["a.pdf", "b.pdf"]
+    assert [t["track_id"] for t in tracks] == ["up-a.pdf", "up-b.pdf"]
+    assert [t["finished"] for t in tracks] == expected_finished
+    polls = [c for c in fake.calls if c[0] == "get_track_status"]
+    assert len(polls) == expected_polls
+
+
+@pytest.mark.parametrize(
+    "argv_tail,match",
+    [
+        (["missing"], "Directory not found"),
+        (["file.pdf"], "not a directory"),
+        (["."], "--dry-run uploads nothing"),
+        ([".", "--interval", "2"], "need --wait"),
+    ],
+)
+async def test_cli_documents_sync_rejects_bad_input_before_sending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv_tail, match
+):
+    (tmp_path / "file.pdf").write_bytes(b"x")
+    monkeypatch.chdir(tmp_path)
+    argv = ["documents", "sync", *argv_tail]
+    if argv_tail == ["."]:
+        argv += ["--dry-run", "--wait"]
+    fake = _RecordingClient()
+    with pytest.raises(LightRAGValidationError, match=match):
+        await dispatch_command(fake, build_parser().parse_args(argv))  # type: ignore[arg-type]
+    assert fake.calls == []
+
+
+async def test_cli_documents_sync_sends_nothing_when_a_new_file_cannot_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "a.pdf").write_bytes(b"a")
+    (tmp_path / "b.pdf").write_bytes(b"b")
+    fake = _RecordingClient()
+    fake.document_pages = _server_pages([])
+    original_open = Path.open
+
+    def deny_b(path, *args, **kwargs):
+        if path.name == "b.pdf":
+            raise PermissionError("Permission denied")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_b)
+    with pytest.raises(LightRAGValidationError, match=r"Cannot open file .*b\.pdf"):
+        await dispatch_command(
+            fake,  # type: ignore[arg-type]
+            build_parser().parse_args(["documents", "sync", str(tmp_path)]),
+        )
+    assert not [c for c in fake.calls if c[0] == "upload_file"]
 
 
 def test_resolve_client_config_precedence_and_errors():
