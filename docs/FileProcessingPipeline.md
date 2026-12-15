@@ -363,7 +363,7 @@ Downloaded external images are cached in `<file>.native_raw/` (beside `.parsed/`
 
 ### 3.4 Using the MinerU File Parsing Engine
 
-The LightRAG document processing pipeline supports MinerU as a document parser and offers two MinerU access modes:
+The LightRAG document processing pipeline supports MinerU as a document parser and offers three MinerU access modes:
 
 - `official` mode: uses MinerU's cloud API v4 service. You need to register an account at the [MinerU official website](https://mineru.net/) and create an API-KEY first. Then add the following configuration to LightRAG's `.env` file:
 
@@ -380,14 +380,22 @@ MINERU_API_MODE=local
 MINERU_LOCAL_ENDPOINT=http://<your_mineru_local_server_ip>:8000
 ```
 
-Shared parameters, honoured in both modes:
+* `v1` mode: uses a self-hosted MinerU 4.1 or later service (`mineru-kit api-server` or the router) through its `/v1/tasks` API. MinerU 4.x no longer serves the `/tasks` routes that `local` mode calls, so use this mode for a 4.x deployment. Details, including how the 4.x result bundle is converted, are in [MinerUV1API.md](./MinerUV1API.md):
+
+```bash
+MINERU_API_MODE=v1
+MINERU_V1_ENDPOINT=http://<your_mineru_server_ip>:8000
+# MINERU_V1_API_KEY=<key>   # Only when the service was started with an API key
+```
+
+Shared parameters (`v1` mode honours only `MINERU_PAGE_RANGES` and `MINERU_ADDITIONAL_SUFFIXES`):
 
 | Env | Default | Meaning |
 | --- | --- | --- |
 | `MINERU_LANGUAGE` | `ch` | OCR / parsing language |
 | `MINERU_ENABLE_TABLE` | `true` | Table recognition. **This decides whether `tables.json` is written at all** — one stage earlier than the `t` option of §2.1, which only decides whether an existing sidecar is analyzed |
 | `MINERU_ENABLE_FORMULA` | `true` | Formula recognition; same relationship to the `e` option |
-| `MINERU_PAGE_RANGES` | (empty) | Page range. `official` forwards it verbatim and accepts `1-3,5,7-9`; `local` accepts only a single page or one simple range, and a comma list is rejected at startup |
+| `MINERU_PAGE_RANGES` | (empty) | Page range. `official` and `v1` forward it verbatim and accept `1-3,5,7-9`; `local` accepts only a single page or one simple range, and a comma list is rejected at startup |
 | `MINERU_ADDITIONAL_SUFFIXES` | (empty) | Extensions this deployment can handle beyond the baseline in §3.1 — see the note there on why declaring one is not enough on its own |
 
 `local` mode only:
@@ -409,6 +417,15 @@ Shared parameters, honoured in both modes:
 | `MINERU_OFFICIAL_ENDPOINT` | `https://mineru.net` | Service endpoint |
 | `MINERU_MODEL_VERSION` | `vlm` | Model version requested from the cloud service |
 | `MINERU_IS_OCR` | `false` | Cloud-side OCR toggle |
+
+`v1` mode only:
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `MINERU_V1_ENDPOINT` | — | Base URL of the MinerU 4.1+ service, without `/v1`; a reverse-proxy path prefix is allowed. Required |
+| `MINERU_V1_API_KEY` | (empty) | Sent as `Authorization: Bearer` only to URLs on the endpoint's origin |
+| `MINERU_V1_TIER` | (empty) | `flash` / `basic` / `standard` / `advanced`. Empty lets the service pick its default tier |
+| `MINERU_V1_OCR_MODE` | `auto` | `auto` / `txt` / `ocr` |
 
 Polling budget and cache:
 

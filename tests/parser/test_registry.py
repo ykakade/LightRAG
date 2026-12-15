@@ -248,6 +248,8 @@ def test_mineru_endpoint_requirement_tracks_api_mode(monkeypatch):
     assert registry.engine_endpoint_requirement("mineru") == "MINERU_API_TOKEN"
     monkeypatch.setenv("MINERU_API_MODE", "local")
     assert registry.engine_endpoint_requirement("mineru") == "MINERU_LOCAL_ENDPOINT"
+    monkeypatch.setenv("MINERU_API_MODE", "v1")
+    assert registry.engine_endpoint_requirement("mineru") == "MINERU_V1_ENDPOINT"
 
 
 def test_capability_queries_do_not_import_parser_impls():

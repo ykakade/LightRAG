@@ -360,7 +360,8 @@ class _NeverIterateStream(httpx.AsyncByteStream):
 
 async def test_stream_capped_get_sends_accept_encoding_identity():
     """Accept-Encoding: identity must override httpx's own default
-    ('gzip, deflate, zstd'), not merely be added alongside it."""
+    ('gzip, deflate, zstd'), not merely be added alongside it, and a caller's
+    extra headers are sent without being able to override it."""
     from lightrag.parser.external._common import stream_capped_get
 
     seen_headers: dict[str, str] = {}
@@ -372,10 +373,15 @@ async def test_stream_capped_get_sends_accept_encoding_identity():
     transport = httpx.MockTransport(handler)
     async with httpx.AsyncClient(transport=transport) as client:
         await stream_capped_get(
-            client, "https://x/y", max_bytes=None, operation="identity header check"
+            client,
+            "https://x/y",
+            max_bytes=None,
+            operation="identity header check",
+            headers={"Authorization": "Bearer k", "Accept-Encoding": "gzip"},
         )
 
     assert seen_headers.get("accept-encoding") == "identity"
+    assert seen_headers.get("authorization") == "Bearer k"
 
 
 @pytest.mark.parametrize(

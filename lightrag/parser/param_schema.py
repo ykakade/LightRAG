@@ -437,15 +437,16 @@ def _mineru_api_mode_is_local() -> bool:
 
     Read here (rather than importing ``mineru.cache``) to keep this module a
     dependency-free leaf.  Mirrors ``cache._normalize_api_mode``: anything that
-    is not ``official`` is treated as local.
+    is neither ``official`` nor ``v1`` is treated as local.
     """
-    return (os.getenv("MINERU_API_MODE", "") or "").strip().lower() != "official"
+    mode = (os.getenv("MINERU_API_MODE", "") or "").strip().lower()
+    return mode not in {"official", "v1"}
 
 
 def _validate_page_range_segments(parts: list[str]) -> list[str]:
     """Validate page-range segment shape + the MinerU local single-segment rule.
 
-    ``official`` mode forwards a multi-segment list verbatim; ``local`` accepts
+    ``official`` and ``v1`` forward a multi-segment list verbatim; ``local`` accepts
     only a single page / range (mirrors ``cache.local_page_bounds``).  The
     download-time ``local_page_bounds`` remains the final backstop.
     """
@@ -467,7 +468,7 @@ def _validate_page_range_segments(parts: list[str]) -> list[str]:
     if not errors and len(parts) > 1 and _mineru_api_mode_is_local():
         errors.append(
             "page_range with MINERU_API_MODE=local supports only a single page "
-            "or range such as '1-10'; use MINERU_API_MODE=official for a "
+            "or range such as '1-10'; use MINERU_API_MODE=official or v1 for a "
             "multi-segment list"
         )
     return errors
@@ -495,13 +496,14 @@ def _coerce_engine_value(
                 "',' '(' ')' ']'"
             )
     # ``local_parse_method`` only feeds the local MinerU request + signature;
-    # the official API neither sends it nor folds it into the cache key, so
+    # the official and v1 APIs neither send it nor folds it into the cache key, so
     # accepting it under official mode would persist a directive that silently
     # does nothing. Reject it here (mirrors the page_range mode rule).
     if spec.canonical == "local_parse_method" and not _mineru_api_mode_is_local():
         return None, (
             f"{label}: 'local_parse_method' only applies to "
-            "MINERU_API_MODE=local (the default); the official API ignores it"
+            "MINERU_API_MODE=local (the default); the official and v1 APIs "
+            "ignore it"
         )
     if spec.kind == "bool":
         parsed = _parse_bool(value)

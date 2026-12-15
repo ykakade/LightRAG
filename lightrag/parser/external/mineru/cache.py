@@ -54,6 +54,10 @@ DEFAULT_MINERU_LOCAL_END_PAGE_ID = 99999
 DEFAULT_MINERU_ENABLE_TABLE = True
 DEFAULT_MINERU_ENABLE_FORMULA = True
 DEFAULT_MINERU_IS_OCR = False
+DEFAULT_MINERU_V1_OCR_MODE = "auto"
+VALID_MINERU_API_MODES = frozenset({"official", "local", "v1"})
+VALID_MINERU_V1_TIERS = frozenset({"flash", "basic", "standard", "advanced"})
+VALID_MINERU_V1_OCR_MODES = frozenset({"auto", "txt", "ocr"})
 
 
 def raw_dir_for_parsed_dir(parsed_dir: Path) -> Path:
@@ -112,7 +116,7 @@ def _current_api_mode() -> str:
 
 def _normalize_api_mode(mode: str) -> str:
     mode = str(mode or "").strip().lower()
-    return mode if mode in {"official", "local"} else DEFAULT_MINERU_API_MODE
+    return mode if mode in VALID_MINERU_API_MODES else DEFAULT_MINERU_API_MODE
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -147,6 +151,8 @@ def _current_endpoint_signature() -> str:
         )
     if mode == "local":
         return os.getenv("MINERU_LOCAL_ENDPOINT", "").strip().rstrip("/")
+    if mode == "v1":
+        return os.getenv("MINERU_V1_ENDPOINT", "").strip().rstrip("/")
     return ""
 
 
@@ -195,6 +201,8 @@ class MinerUParserOptions:
     local_image_analysis: bool
     local_start_page_id: int
     local_end_page_id: int
+    v1_tier: str = ""
+    v1_ocr_mode: str = DEFAULT_MINERU_V1_OCR_MODE
 
     @classmethod
     def from_env(
@@ -269,6 +277,13 @@ class MinerUParserOptions:
             ),
             local_start_page_id=local_start,
             local_end_page_id=local_end,
+            v1_tier=os.getenv("MINERU_V1_TIER", "").strip().lower(),
+            v1_ocr_mode=(
+                os.getenv("MINERU_V1_OCR_MODE", DEFAULT_MINERU_V1_OCR_MODE)
+                .strip()
+                .lower()
+                or DEFAULT_MINERU_V1_OCR_MODE
+            ),
         )
 
     def signature(self) -> str:
@@ -289,8 +304,23 @@ def mineru_options_signature(
     local_image_analysis: bool = DEFAULT_MINERU_LOCAL_IMAGE_ANALYSIS,
     local_start_page_id: int = DEFAULT_MINERU_LOCAL_START_PAGE_ID,
     local_end_page_id: int = DEFAULT_MINERU_LOCAL_END_PAGE_ID,
+    v1_tier: str = "",
+    v1_ocr_mode: str = DEFAULT_MINERU_V1_OCR_MODE,
 ) -> str:
     mode = _normalize_api_mode(api_mode)
+    if mode == "v1":
+        # The /v1/tasks protocol takes no language / table / formula switches,
+        # so only the options it actually sends are part of the cache key.
+        v1_payload = {
+            "signature_version": 1,
+            "api_mode": mode,
+            "tier": str(v1_tier or "").strip().lower(),
+            "ocr_mode": str(v1_ocr_mode or "").strip().lower()
+            or DEFAULT_MINERU_V1_OCR_MODE,
+            "page_ranges": str(page_ranges or "").strip(),
+        }
+        raw = json.dumps(v1_payload, sort_keys=True, separators=(",", ":"))
+        return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
     payload: dict[str, Any] = {
         "signature_version": 1,
         "api_mode": mode,
@@ -421,6 +451,9 @@ def is_bundle_valid(
 __all__ = [
     "MINERU_RAW_DIR_SUFFIX",
     "MinerUParserOptions",
+    "VALID_MINERU_API_MODES",
+    "VALID_MINERU_V1_OCR_MODES",
+    "VALID_MINERU_V1_TIERS",
     "clear_dir_contents",
     "compute_size_and_hash",
     "current_mineru_options_signature",

@@ -16,6 +16,7 @@ import json
 import math
 import os
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -231,7 +232,12 @@ def download_timeout(seconds: float | None) -> asyncio.Timeout:
 
 
 async def stream_capped_get(
-    client: "httpx.AsyncClient", url: str, *, max_bytes: int | None, operation: str
+    client: "httpx.AsyncClient",
+    url: str,
+    *,
+    max_bytes: int | None,
+    operation: str,
+    headers: "Mapping[str, str] | None" = None,
 ) -> tuple["httpx.Response", bytes]:
     """GET ``url`` via streaming, rejecting once more than ``max_bytes`` of
     body have been received.
@@ -263,10 +269,13 @@ async def stream_capped_get(
     received, letting a compressed body expand past ``max_bytes`` in
     memory before the count catches up; rejecting any encoding keeps the
     byte count accurate and avoids that amplification.
+
+    ``headers`` adds request headers, such as an ``Authorization`` header
+    the caller has decided may go to ``url``. ``Accept-Encoding`` always
+    stays ``identity``.
     """
-    async with client.stream(
-        "GET", url, headers={"Accept-Encoding": "identity"}
-    ) as response:
+    request_headers = {**(headers or {}), "Accept-Encoding": "identity"}
+    async with client.stream("GET", url, headers=request_headers) as response:
         content_encoding = response.headers.get("content-encoding")
         if (
             content_encoding is not None

@@ -515,14 +515,20 @@ def _build_mineru_status() -> dict[str, Any]:
         endpoint = os.getenv("MINERU_OFFICIAL_ENDPOINT", "").strip()
     elif api_mode == "local":
         endpoint = os.getenv("MINERU_LOCAL_ENDPOINT", "").strip()
+    elif api_mode == "v1":
+        endpoint = os.getenv("MINERU_V1_ENDPOINT", "").strip()
 
     options: dict[str, Any] = {}
-    if api_mode in ("official", "local"):
+    if api_mode in ("official", "local", "v1"):
         try:
             opts = MinerUParserOptions.from_env(api_mode=api_mode)
         except Exception:
             opts = None
-        if opts is not None:
+        if opts is not None and opts.api_mode == "v1":
+            # The /v1/tasks protocol takes no language / table / formula
+            # switches; report only what is sent.
+            options = {"tier": opts.v1_tier, "ocr_mode": opts.v1_ocr_mode}
+        elif opts is not None:
             options = {
                 "language": opts.language,
                 "enable_table": opts.enable_table,

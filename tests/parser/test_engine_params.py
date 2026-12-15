@@ -97,8 +97,9 @@ def test_parse_engine_params_bare_unknown_key_reports_unknown_parameter():
     assert errors and "unknown parameter 'smart_heading'" in errors[0]
 
 
-def test_parse_engine_params_multi_segment_official(monkeypatch):
-    monkeypatch.setenv("MINERU_API_MODE", "official")
+@pytest.mark.parametrize("mode", ["official", "v1"])
+def test_parse_engine_params_multi_segment_official(monkeypatch, mode):
+    monkeypatch.setenv("MINERU_API_MODE", mode)
     parsed, errors = parse_engine_params(
         "page_range=1-3,page_range=5,page_range=7-9", engine="mineru", label="x"
     )
@@ -122,10 +123,11 @@ def test_parse_engine_params_local_parse_method_accepted_local(monkeypatch):
     assert errors == [] and parsed == {"local_parse_method": "ocr"}
 
 
-def test_parse_engine_params_local_parse_method_rejected_official(monkeypatch):
-    # local_parse_method is local-only: official neither sends it nor folds it
-    # into the cache key, so accepting it would persist a silent no-op directive.
-    monkeypatch.setenv("MINERU_API_MODE", "official")
+@pytest.mark.parametrize("mode", ["official", "v1"])
+def test_parse_engine_params_local_parse_method_rejected_official(monkeypatch, mode):
+    # local_parse_method is local-only: official / v1 neither send it nor fold
+    # it into the cache key, so accepting it would persist a silent no-op.
+    monkeypatch.setenv("MINERU_API_MODE", mode)
     parsed, errors = parse_engine_params(
         "local_parse_method=ocr", engine="mineru", label="x"
     )

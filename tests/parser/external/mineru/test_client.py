@@ -22,6 +22,7 @@ from urllib.parse import quote
 import pytest
 
 from lightrag.parser.external.mineru import is_bundle_valid
+from lightrag.parser.external.mineru.cache import compute_size_and_hash
 from lightrag.parser.external.mineru.client import MinerURawClient
 
 
@@ -494,6 +495,274 @@ async def test_client_local_upload_name_overrides_multipart_filename(
     assert manifest.source_filename_at_parse == "demo.pdf"
 
 
+# ---------------------------------------------------------------------------
+# v1 mode: MinerU 4.1+ /v1/tasks + upload link + per-file result_url
+# ---------------------------------------------------------------------------
+
+_V1_ENDPOINT = "http://mineru.local:8000/prefix"
+
+
+def _v1_result_zip() -> bytes:
+    """A MinerU 4.x ``default`` bundle: no content_list.json."""
+    structured = {
+        "pages": [
+            {
+                "page_idx": 0,
+                "blocks": [
+                    {
+                        "type": "doc_title",
+                        "level": 1,
+                        "bbox": [0.1, 0.05, 0.9, 0.1],
+                        "content": "Report",
+                    },
+                    {"type": "text", "content": "v1 body"},
+                    {
+                        "type": "image",
+                        "content": "",
+                        "captions": [{"content": "Fig 1"}],
+                        "footnotes": [],
+                        "image_source": "images/page_0_image_0.jpg",
+                    },
+                ],
+            }
+        ],
+        "metadata": {"file_suffix": "pdf"},
+        "is_full_document": True,
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("markdown.md", "# Report\n\nv1 body\n")
+        zf.writestr("middle_json.json", "{}")
+        zf.writestr("structured_content.json", json.dumps(structured))
+        zf.writestr("images/page_0_image_0.jpg", b"\xff\xd8v1")
+    return buf.getvalue()
+
+
+class _V1Dispatcher(_Dispatcher):
+    def __init__(self, *, cross_origin: bool, cache_hit: bool) -> None:
+        self.cross_origin = cross_origin
+        self.cache_hit = cache_hit
+        self.polls = 0
+        self.create_payload: dict[str, Any] | None = None
+        self.auth_by_step: dict[str, str | None] = {}
+        self.put_headers: dict[str, str] | None = None
+        self.put_payload: bytes | None = None
+        self.put_content: Any = None
+        if cross_origin:
+            self.upload_url = "https://store.example/up?sig=secret-up"
+            self.result_url = "https://store.example/result.zip?sig=secret-res"
+        else:
+            # Relative links must resolve against the endpoint's origin.
+            self.upload_url = "/prefix/v1/tasks/T-1/uploads/F-1"
+            self.result_url = f"{_V1_ENDPOINT}/v1/files/F-1/content"
+
+    @staticmethod
+    def _auth(headers: Any) -> str | None:
+        return (headers or {}).get("Authorization")
+
+    def post(self, url: str, **kwargs: Any) -> _FakeResponse:
+        if url == f"{_V1_ENDPOINT}/v1/tasks":
+            self.auth_by_step["create"] = self._auth(kwargs.get("headers"))
+            self.create_payload = kwargs.get("json")
+            entry: dict[str, Any] = {"file_id": "F-1", "file_name": "demo.pdf"}
+            if self.cache_hit:
+                entry["status"] = "pending"
+            else:
+                entry["status"] = "waiting-file"
+                entry["upload"] = {
+                    "url": self.upload_url,
+                    "headers": {"x-amz-meta": "m1"},
+                    "expires_at": 1800003600,
+                }
+            return _FakeResponse(
+                status_code=202,
+                text=json.dumps(
+                    {"task_id": "T-1", "status": entry["status"], "files": [entry]}
+                ),
+            )
+        raise AssertionError(f"unexpected POST {url}")
+
+    def put(self, url: str, **kwargs: Any) -> _FakeResponse:
+        expected = (
+            self.upload_url
+            if self.cross_origin
+            else "http://mineru.local:8000/prefix/v1/tasks/T-1/uploads/F-1"
+        )
+        if url == expected:
+            self.put_headers = kwargs.get("headers")
+            self.put_content = kwargs.get("content")
+            self.auth_by_step["upload"] = self._auth(self.put_headers)
+            return _FakeResponse(text=json.dumps({"status": "pending"}))
+        raise AssertionError(f"unexpected PUT {url}")
+
+    def get(self, url: str, **kwargs: Any) -> _FakeResponse:
+        if url == f"{_V1_ENDPOINT}/v1/tasks/T-1":
+            self.auth_by_step["poll"] = self._auth(kwargs.get("headers"))
+            self.polls += 1
+            done = self.polls > 1
+            entry: dict[str, Any] = {
+                "file_id": "F-1",
+                "file_name": "demo.pdf",
+                "status": "completed" if done else "running",
+            }
+            if done:
+                entry["result_url"] = self.result_url
+            return _FakeResponse(
+                text=json.dumps(
+                    {
+                        "task_id": "T-1",
+                        "status": entry["status"],
+                        "created_at": "2026-12-15T00:00:00Z",
+                        "output_formats": ["default"],
+                        "progress": {"completed": int(done), "failed": 0, "total": 1},
+                        "files": [entry],
+                    }
+                )
+            )
+        if url == self.result_url:
+            self.auth_by_step["download"] = self._auth(kwargs.get("headers"))
+            return _FakeResponse(
+                content=_v1_result_zip(), headers={"Content-Type": "application/zip"}
+            )
+        raise AssertionError(f"unexpected GET {url}")
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("api_key", "cross_origin", "cache_hit"),
+    [
+        pytest.param("k-1", False, False, id="same_origin_upload"),
+        pytest.param("k-1", True, False, id="cross_origin_links_get_no_key"),
+        pytest.param("", False, True, id="hash_cache_hit_skips_upload"),
+    ],
+)
+async def test_client_v1_mode_round_trip(
+    tmp_path: Path,
+    fake_httpx: type,
+    monkeypatch: pytest.MonkeyPatch,
+    api_key: str,
+    cross_origin: bool,
+    cache_hit: bool,
+) -> None:
+    monkeypatch.setenv("MINERU_API_MODE", "v1")
+    monkeypatch.setenv("MINERU_V1_ENDPOINT", _V1_ENDPOINT + "/")
+    monkeypatch.setenv("MINERU_V1_API_KEY", api_key)
+    monkeypatch.setenv("MINERU_V1_TIER", "basic")
+    monkeypatch.setenv("MINERU_V1_OCR_MODE", "txt")
+    monkeypatch.setenv("MINERU_PAGE_RANGES", "1-3,5")
+    monkeypatch.setenv("MINERU_POLL_INTERVAL_SECONDS", "0")
+
+    src = tmp_path / "demo.[mineru].pdf"
+    src.write_bytes(b"PDFBYTES" * 200)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _V1Dispatcher(cross_origin=cross_origin, cache_hit=cache_hit)
+    _CURRENT.dispatcher = dispatcher
+    manifest = await MinerURawClient().download_into(raw, src, upload_name="demo.pdf")
+
+    size, prefixed_hash = compute_size_and_hash(src)
+    assert dispatcher.create_payload == {
+        "files": [
+            {
+                "file_name": "demo.pdf",
+                "bytes": size,
+                "sha256sum": prefixed_hash.removeprefix("sha256:"),
+            }
+        ],
+        "ocr_mode": "txt",
+        "output_formats": ["default"],
+        "tier": "basic",
+        "page_range": "1-3,5",
+    }
+    key_header = f"Bearer {api_key}" if api_key else None
+    expected_auth = {"create": key_header, "poll": key_header}
+    expected_auth["download"] = None if cross_origin else key_header
+    if not cache_hit:
+        expected_auth["upload"] = None if cross_origin else key_header
+        assert dispatcher.put_headers is not None
+        assert dispatcher.put_headers["x-amz-meta"] == "m1"
+        assert dispatcher.put_headers["Content-Length"] == str(size)
+        assert await _collect_async_bytes(dispatcher.put_content) == src.read_bytes()
+    else:
+        assert dispatcher.put_headers is None
+    assert dispatcher.auth_by_step == expected_auth
+
+    assert manifest.task_id == "T-1"
+    assert manifest.api_mode == "v1"
+    assert manifest.endpoint_signature == _V1_ENDPOINT
+    content_list = json.loads((raw / "content_list.json").read_text("utf-8"))
+    assert content_list == [
+        {
+            "type": "text",
+            "text": "Report",
+            "text_level": 1,
+            "bbox": [100, 50, 900, 100],
+            "page_idx": 0,
+        },
+        {"type": "text", "text": "v1 body", "page_idx": 0},
+        {
+            "type": "image",
+            "img_path": "images/page_0_image_0.jpg",
+            "image_caption": ["Fig 1"],
+            "image_footnote": [],
+            "page_idx": 0,
+        },
+    ]
+    # The original 4.x files stay in the bundle next to the converted list.
+    assert (raw / "structured_content.json").is_file()
+    assert (raw / "images" / "page_0_image_0.jpg").read_bytes() == b"\xff\xd8v1"
+    assert is_bundle_valid(raw, src) is True
+
+
+class _V1FailedDispatcher(_V1Dispatcher):
+    def get(self, url: str, **kwargs: Any) -> _FakeResponse:
+        if url == f"{_V1_ENDPOINT}/v1/tasks/T-1":
+            return _FakeResponse(
+                text=json.dumps(
+                    {
+                        "task_id": "T-1",
+                        "status": "failed",
+                        "files": [
+                            {
+                                "file_id": "F-1",
+                                "file_name": "demo.pdf",
+                                "status": "failed",
+                                "error": {
+                                    "code": "page_range_invalid",
+                                    "message": "page 9 out of range",
+                                },
+                            }
+                        ],
+                    }
+                )
+            )
+        raise AssertionError(f"unexpected GET {url}")
+
+
+@pytest.mark.offline
+async def test_client_v1_failed_file_raises_with_service_error(
+    tmp_path: Path,
+    fake_httpx: type,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MINERU_API_MODE", "v1")
+    monkeypatch.setenv("MINERU_V1_ENDPOINT", _V1_ENDPOINT)
+    monkeypatch.setenv("MINERU_POLL_INTERVAL_SECONDS", "0")
+
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 200)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    _CURRENT.dispatcher = _V1FailedDispatcher(cross_origin=False, cache_hit=True)
+    with pytest.raises(
+        RuntimeError, match="failed for task T-1: page_range_invalid: page 9"
+    ):
+        await MinerURawClient().download_into(raw, src)
+    assert not (raw / "_manifest.json").exists()
+
+
 class _OfficialBadRequestDispatcher(_Dispatcher):
     def post(self, url: str, **_: Any) -> _FakeResponse:
         if url == "https://mineru.net/api/v4/file-urls/batch":
@@ -769,6 +1038,35 @@ def test_client_mode_specific_endpoint_validation(
 
     monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://127.0.0.1:8000/tasks")
     with pytest.raises(ValueError, match="MINERU_LOCAL_ENDPOINT"):
+        MinerURawClient()
+
+    monkeypatch.setenv("MINERU_API_MODE", "v1")
+    monkeypatch.delenv("MINERU_V1_ENDPOINT", raising=False)
+    with pytest.raises(ValueError, match="MINERU_V1_ENDPOINT is required"):
+        MinerURawClient()
+
+    monkeypatch.setenv("MINERU_V1_ENDPOINT", "http://127.0.0.1:8000/v1")
+    with pytest.raises(ValueError, match="without the /v1 suffix"):
+        MinerURawClient()
+
+    monkeypatch.setenv("MINERU_V1_ENDPOINT", "http://127.0.0.1:8000/v1/tasks")
+    with pytest.raises(ValueError, match="must be a base URL, not an API path"):
+        MinerURawClient()
+
+    monkeypatch.setenv("MINERU_V1_ENDPOINT", "127.0.0.1:8000")
+    with pytest.raises(ValueError, match="must be an http"):
+        MinerURawClient()
+
+    # A reverse-proxy prefix containing "/v1/" is still a base URL.
+    monkeypatch.setenv("MINERU_V1_ENDPOINT", "https://gw.example/v1/mineru")
+    assert MinerURawClient().endpoint == "https://gw.example/v1/mineru"
+
+    monkeypatch.setenv("MINERU_V1_TIER", "turbo")
+    with pytest.raises(ValueError, match="MINERU_V1_TIER"):
+        MinerURawClient()
+    monkeypatch.delenv("MINERU_V1_TIER")
+    monkeypatch.setenv("MINERU_V1_OCR_MODE", "vision")
+    with pytest.raises(ValueError, match="MINERU_V1_OCR_MODE"):
         MinerURawClient()
 
     monkeypatch.setenv("MINERU_API_MODE", "custom")

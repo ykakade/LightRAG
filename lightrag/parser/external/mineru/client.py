@@ -8,10 +8,15 @@ final parser bundle on disk under ``raw_dir/``:
 - ``local`` — self-hosted ``mineru-api`` / ``mineru-router``: submit
   ``POST /tasks``, poll ``GET /tasks/{task_id}``, download
   ``GET /tasks/{task_id}/result``.
+- ``v1`` — self-hosted MinerU 4.1+ ``/v1/tasks`` protocol: create a one-file
+  task from a JSON manifest, PUT the bytes to the returned upload link, poll
+  ``GET /v1/tasks/{task_id}``, download the file's ``result_url``. The API key
+  goes only to URLs with the endpoint's origin (see ``docs/MinerUV1API.md``).
 
-Both protocols request a zip result bundle. Archives are extracted under
+Every protocol requests a zip result bundle. Archives are extracted under
 ``raw_dir/`` and normalized so the adapter can read a root-level
-``content_list.json``.
+``content_list.json``; a 4.x bundle has none, so it is converted from
+``structured_content.json``.
 """
 
 from __future__ import annotations
@@ -24,7 +29,7 @@ from collections.abc import AsyncIterator, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 from lightrag.parser.external._common import (
     download_deadline_seconds,
@@ -37,6 +42,9 @@ from lightrag.parser.external._common import (
 )
 from lightrag.parser.external._zip import result_bundle_limits, safe_extract_zip
 from lightrag.parser.external.mineru.cache import (
+    VALID_MINERU_API_MODES,
+    VALID_MINERU_V1_OCR_MODES,
+    VALID_MINERU_V1_TIERS,
     MinerUParserOptions,
     compute_size_and_hash,
 )
@@ -44,6 +52,10 @@ from lightrag.parser.external.mineru.manifest import (
     Manifest,
     ManifestFile,
     write_manifest,
+)
+from lightrag.parser.external.mineru.structured_content import (
+    STRUCTURED_CONTENT_FILENAME,
+    structured_content_to_content_list,
 )
 from lightrag.utils import logger
 
@@ -60,11 +72,13 @@ DEFAULT_MINERU_API_MODE = "local"
 DEFAULT_MINERU_OFFICIAL_ENDPOINT = "https://mineru.net"
 DEFAULT_POLL_INTERVAL_SECONDS = 2.0
 DEFAULT_MAX_POLLS = 600
-VALID_MINERU_API_MODES = {"official", "local"}
 OFFICIAL_DONE_STATES = {"done"}
 OFFICIAL_FAILED_STATES = {"failed"}
 LOCAL_DONE_STATES = {"completed"}
 LOCAL_FAILED_STATES = {"failed"}
+# /v1/tasks task states: a single-file task ends in one of these.
+V1_TERMINAL_STATES = {"completed", "partial", "failed", "canceled"}
+V1_WAITING_FILE_STATE = "waiting-file"
 UPLOAD_CHUNK_SIZE = 1024 * 1024
 
 
@@ -98,6 +112,26 @@ async def _iter_file_bytes(path: Path) -> AsyncIterator[bytes]:
             if not chunk:
                 break
             yield chunk
+
+
+def _http_origin(url: str) -> tuple[str, str, int | None]:
+    """``(scheme, host, effective port)`` of an HTTP(S) URL, for origin checks."""
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    port = parsed.port
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme)
+    return scheme, (parsed.hostname or "").lower(), port
+
+
+def _v1_error_text(entity: Any) -> str:
+    """Render a /v1/tasks ``error`` object as ``code: message`` for messages."""
+    error = entity.get("error") if isinstance(entity, dict) else None
+    if isinstance(error, dict):
+        code = str(error.get("code") or "").strip()
+        message = str(error.get("message") or "").strip()
+        return ": ".join(part for part in (code, message) if part) or repr(error)
+    return ""
 
 
 def _validate_base_url(
@@ -168,6 +202,29 @@ class MinerURawClient:
                 ("/tasks", "/file_parse", "/health"),
             )
             self.endpoint = self.local_endpoint
+        elif self.api_mode == "v1":
+            self.v1_endpoint = _strip_trailing_slash(
+                os.getenv("MINERU_V1_ENDPOINT", "").strip()
+            )
+            if not self.v1_endpoint:
+                raise ValueError(
+                    "MINERU_V1_ENDPOINT is required when MINERU_API_MODE=v1"
+                )
+            if urlparse(self.v1_endpoint).scheme not in {"http", "https"}:
+                raise ValueError(
+                    "MINERU_V1_ENDPOINT must be an http(s) base URL, got "
+                    f"{self.v1_endpoint!r}"
+                )
+            # The client appends /v1/tasks itself. Only a trailing /v1 is
+            # refused here: a reverse-proxy prefix may contain "/v1/".
+            _validate_base_url("MINERU_V1_ENDPOINT", self.v1_endpoint, ("/v1/tasks",))
+            if urlparse(self.v1_endpoint).path.rstrip("/").endswith("/v1"):
+                raise ValueError(
+                    "MINERU_V1_ENDPOINT must be a base URL without the /v1 "
+                    f"suffix: {self.v1_endpoint!r}"
+                )
+            self.v1_api_key = os.getenv("MINERU_V1_API_KEY", "").strip()
+            self.endpoint = self.v1_endpoint
         # 0 is valid (poll without sleeping); a negative interval is not.
         poll_interval = env_float(
             "MINERU_POLL_INTERVAL_SECONDS", DEFAULT_POLL_INTERVAL_SECONDS
@@ -195,6 +252,21 @@ class MinerURawClient:
         self.local_image_analysis = options.local_image_analysis
         self.local_start_page_id = options.local_start_page_id
         self.local_end_page_id = options.local_end_page_id
+        self.v1_tier = options.v1_tier
+        self.v1_ocr_mode = options.v1_ocr_mode
+        if self.api_mode == "v1":
+            if self.v1_tier and self.v1_tier not in VALID_MINERU_V1_TIERS:
+                allowed = ", ".join(sorted(VALID_MINERU_V1_TIERS))
+                raise ValueError(
+                    f"MINERU_V1_TIER must be empty or one of {allowed}, "
+                    f"got {self.v1_tier!r}"
+                )
+            if self.v1_ocr_mode not in VALID_MINERU_V1_OCR_MODES:
+                allowed = ", ".join(sorted(VALID_MINERU_V1_OCR_MODES))
+                raise ValueError(
+                    f"MINERU_V1_OCR_MODE must be one of {allowed}, "
+                    f"got {self.v1_ocr_mode!r}"
+                )
 
     # ------------------------------------------------------------------
     # Public API
@@ -226,6 +298,10 @@ class MinerURawClient:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 if self.api_mode == "official":
                     task_id = await self._download_official(
+                        client, source_file_path, raw_dir, resolved_upload_name
+                    )
+                elif self.api_mode == "v1":
+                    task_id = await self._download_v1(
                         client, source_file_path, raw_dir, resolved_upload_name
                     )
                 else:
@@ -455,14 +531,177 @@ class MinerURawClient:
 
         raise TimeoutError(f"MinerU local task polling timeout: {task_id}")
 
+    # ------------------------------------------------------------------
+    # v1: MinerU 4.1+ /v1/tasks
+    # ------------------------------------------------------------------
+
+    def _v1_auth_headers_for(self, url: str) -> dict[str, str]:
+        """The Bearer header, but only for a URL with the endpoint's origin.
+
+        Upload and result links may point at signed object storage on another
+        origin; the API key must never reach it.
+        """
+        if not self.v1_api_key:
+            return {}
+        if _http_origin(url) != _http_origin(self.v1_endpoint):
+            return {}
+        return {"Authorization": f"Bearer {self.v1_api_key}"}
+
+    def _v1_resolve(self, url: str) -> str:
+        """Resolve a service-returned (possibly relative) URL against the
+        endpoint, refusing anything that is not HTTP(S)."""
+        resolved = urljoin(self.v1_endpoint + "/", url)
+        if urlparse(resolved).scheme not in {"http", "https"}:
+            raise RuntimeError(
+                "MinerU v1 response carried a non-HTTP(S) URL; refusing it"
+            )
+        return resolved
+
+    def _v1_task_payload(
+        self, upload_name: str, size: int, sha256_hex: str
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "files": [
+                {"file_name": upload_name, "bytes": size, "sha256sum": sha256_hex}
+            ],
+            "ocr_mode": self.v1_ocr_mode,
+            "output_formats": ["default"],
+        }
+        if self.v1_tier:
+            payload["tier"] = self.v1_tier
+        if self.page_ranges:
+            payload["page_range"] = self.page_ranges
+        return payload
+
+    @staticmethod
+    def _v1_single_file(task: Any, operation: str) -> dict[str, Any]:
+        files = task.get("files") if isinstance(task, dict) else None
+        if not isinstance(files, list) or len(files) != 1:
+            raise RuntimeError(
+                f"{operation} did not describe exactly one file: {task!r}"
+            )
+        entry = files[0]
+        if not isinstance(entry, dict):
+            raise RuntimeError(f"{operation} returned a non-object file: {task!r}")
+        return entry
+
+    async def _download_v1(
+        self,
+        client: "httpx.AsyncClient",
+        source_file_path: Path,
+        raw_dir: Path,
+        upload_name: str,
+    ) -> str:
+        # The manifest carries the hash so the server can skip a known upload.
+        size, prefixed_hash = await asyncio.to_thread(
+            compute_size_and_hash, source_file_path
+        )
+        sha256_hex = prefixed_hash.removeprefix("sha256:")
+        create_url = f"{self.v1_endpoint}/v1/tasks"
+        resp = await client.post(
+            create_url,
+            headers={
+                "Content-Type": "application/json",
+                **self._v1_auth_headers_for(create_url),
+            },
+            json=self._v1_task_payload(upload_name, size, sha256_hex),
+        )
+        raise_for_status_with_detail(
+            resp, f"MinerU v1 task creation for {upload_name!r}"
+        )
+        task = resp.json() if resp.text else {}
+        task_id = str(task.get("task_id") or "") if isinstance(task, dict) else ""
+        if not task_id:
+            raise RuntimeError(f"MinerU v1 /v1/tasks response missing task_id: {task}")
+        entry = self._v1_single_file(task, "MinerU v1 task creation")
+
+        # A hash cache hit on the server skips the upload: the file is then
+        # already past ``waiting-file`` and carries no upload link.
+        if entry.get("status") == V1_WAITING_FILE_STATE and entry.get("upload"):
+            await self._v1_upload(client, entry["upload"], source_file_path, size)
+
+        entry = await self._poll_v1_task(client, task_id)
+        result_url = entry.get("result_url")
+        if not isinstance(result_url, str) or not result_url:
+            raise RuntimeError(
+                f"MinerU v1 task {task_id} completed without a result_url"
+            )
+        resolved = self._v1_resolve(result_url)
+        await self._download_zip(
+            client,
+            resolved,
+            raw_dir,
+            headers=self._v1_auth_headers_for(resolved),
+        )
+        return task_id
+
+    async def _v1_upload(
+        self,
+        client: "httpx.AsyncClient",
+        upload: Any,
+        source_file_path: Path,
+        size: int,
+    ) -> None:
+        if not isinstance(upload, dict) or not isinstance(upload.get("url"), str):
+            raise RuntimeError(f"MinerU v1 upload link is malformed: {upload!r}")
+        link_headers = upload.get("headers") or {}
+        if not isinstance(link_headers, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in link_headers.items()
+        ):
+            raise RuntimeError("MinerU v1 upload.headers must be a string mapping")
+        url = self._v1_resolve(upload["url"])
+        headers = {
+            **link_headers,
+            **self._v1_auth_headers_for(url),
+            "Content-Length": str(size),
+        }
+        upload_resp = await client.put(
+            url, content=_iter_file_bytes(source_file_path), headers=headers
+        )
+        # No URL in the label: a signed upload link carries its credential.
+        raise_for_status_with_detail(upload_resp, "MinerU v1 file upload")
+
+    async def _poll_v1_task(
+        self, client: "httpx.AsyncClient", task_id: str
+    ) -> dict[str, Any]:
+        """Poll until the task is terminal; return its completed file entry."""
+        poll_url = f"{self.v1_endpoint}/v1/tasks/{quote(task_id, safe='')}"
+        for _ in range(self.max_polls):
+            await asyncio.sleep(self.poll_interval)
+            resp = await client.get(
+                poll_url, headers=self._v1_auth_headers_for(poll_url)
+            )
+            raise_for_status_with_detail(resp, "MinerU v1 task poll")
+            task = resp.json() if resp.text else {}
+            status = (
+                str(task.get("status") or "").lower() if isinstance(task, dict) else ""
+            )
+            if status not in V1_TERMINAL_STATES:
+                continue
+            entry = self._v1_single_file(task, "MinerU v1 task poll")
+            file_status = str(entry.get("status") or "").lower()
+            if file_status == "completed":
+                return entry
+            detail = _v1_error_text(entry) or _v1_error_text(task) or status
+            raise RuntimeError(
+                f"MinerU v1 parse {file_status or status} for task {task_id}: {detail}"
+            )
+
+        raise TimeoutError(f"MinerU v1 task polling timeout: {task_id}")
+
     async def _download_zip(
         self,
         client: "httpx.AsyncClient",
         result_url: str,
         raw_dir: Path,
         resp: Any = None,
+        headers: "Mapping[str, str] | None" = None,
     ) -> None:
-        """Download (or re-use already-fetched response) and extract."""
+        """Download (or re-use already-fetched response) and extract.
+
+        ``headers`` are sent with the download; pass credentials only when
+        ``result_url`` is on an origin allowed to receive them.
+        """
         max_entries, max_total_bytes = result_bundle_limits()
         if resp is None or not hasattr(resp, "content"):
             # Stream-capped, not client.get(): a plain get() fully buffers
@@ -482,6 +721,7 @@ class MinerURawClient:
                         result_url,
                         max_bytes=download_max_bytes(),
                         operation="MinerU result bundle download",
+                        headers=headers,
                     )
             except asyncio.TimeoutError as exc:
                 # No result_url here (or below in raise_for_status_with_detail's
@@ -557,6 +797,7 @@ class MinerURawClient:
             raw_dir, source_file_path, upload_name
         )
         if candidate is None:
+            self._convert_structured_content(raw_dir)
             return
 
         source_dir = candidate.parent
@@ -586,6 +827,29 @@ class MinerURawClient:
             except OSError:
                 break
             cursor = cursor.parent
+
+    @staticmethod
+    def _convert_structured_content(raw_dir: Path) -> None:
+        """Write root ``content_list.json`` from a MinerU 4.x bundle's
+        ``structured_content.json``; a bundle without one is left alone (the
+        manifest step then reports the missing content list)."""
+        source = raw_dir / STRUCTURED_CONTENT_FILENAME
+        if not source.is_file():
+            return
+        try:
+            payload = json.loads(source.read_text(encoding="utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"MinerU {STRUCTURED_CONTENT_FILENAME} is not valid UTF-8 JSON: {exc}"
+            ) from exc
+        try:
+            content_list = structured_content_to_content_list(payload)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        (raw_dir / CONTENT_LIST_FILENAME).write_text(
+            json.dumps(content_list, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
 
     # ------------------------------------------------------------------
     # Manifest construction

@@ -249,29 +249,34 @@ def test_invalid_when_local_parser_options_change(
 
 
 @pytest.mark.parametrize(
-    ("key", "value"),
+    ("mode", "key", "value"),
     [
-        ("MINERU_MODEL_VERSION", "pipeline"),
-        ("MINERU_IS_OCR", "true"),
-        ("MINERU_PAGE_RANGES", "1-5"),
-        ("MINERU_LANGUAGE", "en"),
-        ("MINERU_ENABLE_TABLE", "false"),
-        ("MINERU_ENABLE_FORMULA", "false"),
+        ("official", "MINERU_MODEL_VERSION", "pipeline"),
+        ("official", "MINERU_IS_OCR", "true"),
+        ("official", "MINERU_PAGE_RANGES", "1-5"),
+        ("official", "MINERU_LANGUAGE", "en"),
+        ("official", "MINERU_ENABLE_TABLE", "false"),
+        ("official", "MINERU_ENABLE_FORMULA", "false"),
+        ("v1", "MINERU_V1_TIER", "flash"),
+        ("v1", "MINERU_V1_OCR_MODE", "ocr"),
+        ("v1", "MINERU_PAGE_RANGES", "1-3,5"),
     ],
 )
 def test_invalid_when_official_parser_options_change(
     tmp_path: Path,
     source_file: Path,
     monkeypatch: pytest.MonkeyPatch,
+    mode: str,
     key: str,
     value: str,
 ) -> None:
-    """Symmetric coverage for the official-mode partition of the signature.
+    """Symmetric coverage for the official- and v1-mode partitions of the
+    signature.
 
-    Build a bundle whose ``options_signature`` reflects the official defaults,
+    Build a bundle whose ``options_signature`` reflects the mode's defaults,
     sanity-check that it validates, then flip ``key`` and assert a cache miss.
     """
-    monkeypatch.setenv("MINERU_API_MODE", "official")
+    monkeypatch.setenv("MINERU_API_MODE", mode)
 
     raw = tmp_path / "src.mineru_raw"
     raw.mkdir()
@@ -288,8 +293,8 @@ def test_invalid_when_official_parser_options_change(
         ),
         files=[],
         total_size_bytes=crit_size,
-        task_id="task-official",
-        api_mode="official",
+        task_id=f"task-{mode}",
+        api_mode=mode,
         options_signature=current_mineru_options_signature(),
     )
     write_manifest(raw, manifest)
