@@ -2135,6 +2135,45 @@ class TestDocStatusStorage:
             assert counts == {"processed": 3, "pending": 1}
 
     @pytest.mark.asyncio
+    async def test_track_counts_reclassify_legacy_and_reject_partial_results(
+        self, global_config, embed_func, mock_client
+    ):
+        response = {
+            "timed_out": False,
+            "_shards": {"failed": 0},
+            "hits": {"total": {"value": 9}},
+            "aggregations": {
+                "statuses": {
+                    "buckets": [
+                        {"key": "processed", "doc_count": 7},
+                        {"key": "preprocessed", "doc_count": 2},
+                    ]
+                },
+                "legacy": {"doc_count": 3},
+            },
+        }
+        mock_client.search = AsyncMock(return_value=response)
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            storage = self._make(global_config, embed_func)
+            await storage.initialize()
+            assert await storage.get_track_status_counts("batch") == {
+                "processed": 4,
+                "preprocessed": 5,
+            }
+            request = mock_client.search.await_args.kwargs
+            assert request["index"] == storage._index_name
+            body = request["body"]
+            assert body["size"] == 0
+            assert body["query"] == {"term": {"track_id": "batch"}}
+            assert body["track_total_hits"] is True
+            assert {"term": {"multimodal_processed": False}} in body["aggs"]["legacy"][
+                "filter"
+            ]["bool"]["filter"]
+            response["_shards"]["failed"] = 1
+            with pytest.raises(RuntimeError, match="Incomplete"):
+                await storage.get_track_status_counts("batch")
+
+    @pytest.mark.asyncio
     async def test_get_all_status_counts_includes_all(
         self, global_config, embed_func, mock_client
     ):

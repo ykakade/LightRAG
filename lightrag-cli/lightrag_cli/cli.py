@@ -234,7 +234,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_dstatus = docs_sub.add_parser("status", help="Track ingestion status by track_id")
     p_dstatus.add_argument("track_id", help="Tracking ID returned by insert/upload")
-    _add_full_flag(p_dstatus)
+    output = p_dstatus.add_mutually_exclusive_group()
+    _add_full_flag(output)
+    output.add_argument(
+        "--summary",
+        action="store_true",
+        help="Fetch counts only, omitting per-document details even on failure",
+    )
     _add_wait_flags(
         p_dstatus, "until every document is processed or failed (exit 1 if any failed)"
     )
@@ -326,7 +332,9 @@ def _require_yes(args: argparse.Namespace) -> None:
         )
 
 
-def _add_full_flag(parser: argparse.ArgumentParser) -> None:
+def _add_full_flag(
+    parser: argparse.ArgumentParser | argparse._MutuallyExclusiveGroup,
+) -> None:
     parser.add_argument(
         "--full",
         action="store_true",
@@ -515,11 +523,15 @@ async def _track_command(
     clock: Clock,
 ) -> DispatchOutcome:
     def render(raw: Mapping[str, Any]) -> Any:
-        return raw if args.full else views.track_view(raw)
+        return raw if args.full or args.summary else views.track_view(raw)
+
+    async def fetch():
+        if args.summary:
+            return await client.get_track_status_summary(args.track_id)
+        return await client.get_track_status(args.track_id)
 
     if plan is None:
-        return DispatchOutcome(render(await client.get_track_status(args.track_id)))
-    fetch = lambda: client.get_track_status(args.track_id)  # noqa: E731
+        return DispatchOutcome(render(await fetch()))
     raw = await _fetch_within(plan, clock, fetch)
     if raw is _WAIT_EXPIRED:
         # Nothing was observed before the deadline: there is no state to show.

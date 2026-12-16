@@ -148,3 +148,24 @@ async def test_rows_under_other_track_ids_are_not_returned(redis_doc_status):
     docs = await redis_doc_status.get_docs_by_track_id("track_123")
 
     assert set(docs) == {"mine"}
+    assert await redis_doc_status.get_track_status_counts("track_123") == {
+        "processed": 1
+    }
+
+
+async def test_track_counts_deduplicate_scan_and_surface_transport_errors(
+    redis_doc_status,
+):
+    from unittest.mock import AsyncMock
+
+    _store_raw(redis_doc_status, "mine", _valid_row())
+    redis = redis_doc_status._redis
+    keys = list(redis.store)
+    redis.scan = AsyncMock(
+        side_effect=[(1, keys), (0, keys), (1, keys), RuntimeError("lost connection")]
+    )
+    assert await redis_doc_status.get_track_status_counts("track_123") == {
+        "processed": 1
+    }
+    with pytest.raises(RuntimeError, match="lost connection"):
+        await redis_doc_status.get_track_status_counts("track_123")

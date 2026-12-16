@@ -134,3 +134,35 @@ async def test_empty_result_set_returns_empty_dict():
     storage = _make_storage(None)
 
     assert await storage.get_docs_by_track_id("track_123") == {}
+
+
+async def test_track_counts_group_within_workspace_and_track():
+    import sqlite3
+    from contextlib import closing
+
+    storage = _make_storage([])
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("CREATE TABLE LIGHTRAG_DOC_STATUS (workspace, track_id, status)")
+        db.executemany(
+            "INSERT INTO LIGHTRAG_DOC_STATUS VALUES (?, ?, ?)",
+            [
+                ("test_ws", "batch", "processing"),
+                ("test_ws", "batch", "processing"),
+                ("test_ws", "batch", "failed"),
+                ("other", "batch", "failed"),
+                ("test_ws", "other", "processing"),
+            ],
+        )
+
+        def query(sql, params, multirows):
+            assert multirows
+            rows = db.execute(sql, {"1": params[0], "2": params[1]}).fetchall()
+            assert len(rows) == 2
+            return rows
+
+        storage.db.query.side_effect = query
+        assert await storage.get_track_status_counts("batch") == {
+            "processing": 2,
+            "failed": 1,
+        }

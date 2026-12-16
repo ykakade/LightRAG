@@ -591,6 +591,12 @@ class LightRAGClient:
         encoded = quote(cleaned, safe="")
         return await self._request("GET", f"/documents/track_status/{encoded}")
 
+    async def get_track_status_summary(self, track_id: str) -> dict[str, Any]:
+        """Fetch per-status counts without downloading individual documents."""
+        cleaned = _require_non_empty_str(track_id, "track_id")
+        encoded = quote(cleaned, safe="")
+        return await self._request("GET", f"/documents/track_status/{encoded}/summary")
+
     async def insert_text(self, text: str, *, file_source: str) -> dict[str, Any]:
         """Queue ``text`` via ``POST /documents/text``.
 

@@ -369,6 +369,7 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
 
     app = web.Application()
     app.router.add_post("/documents/upload", handle_upload)
+    app.router.add_get("/documents/track_status/{track_id:.*}/summary", handle_track)
     app.router.add_get("/documents/track_status/{track_id:.*}", handle_track)
     app.router.add_get("/health", handle_health)
     app.router.add_get("/documents/status_counts", handle_counts)
@@ -389,6 +390,8 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
 
             track = await client.get_track_status("job/1 2?x=3")
             assert track["track_id"] == "job/1 2?x=3"
+            progress = await client.get_track_status_summary(" job/1 2?x=3 ")
+            assert progress["track_id"] == track["track_id"]
 
             # The three responses come back unchanged; summarizing them is
             # the job of lightrag_cli.views.
@@ -418,6 +421,7 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
     ]
     assert "job%2F1%202%3F" in track_calls[0]["raw_path"]
     assert track_calls[0]["query"] == {}
+    assert track_calls[1]["raw_path"] == track_calls[0]["raw_path"] + "/summary"
 
 
 @pytest.mark.parametrize(

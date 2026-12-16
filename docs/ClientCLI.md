@@ -55,6 +55,7 @@ lightrag documents insert-text "Architecture notes..." --file-source notes.md
 cat notes.md | lightrag documents insert-text - --file-source notes.md
 lightrag documents upload ./docs/paper.pdf
 lightrag documents status "<track_id>"
+lightrag documents status "<track_id>" --summary --wait
 
 # Block until an upload is processed (exit 1 if a document failed, 3 on timeout)
 track=$(lightrag documents upload ./docs/paper.pdf | jq -r '.track_id')
@@ -94,6 +95,8 @@ REST request.
 `--compact` is independent: it only prints the JSON on one line.
 
 ### Waiting with `--wait`
+
+Use `documents status TRACK_ID --summary` to request only `track_id`, `total_count` and `status_summary`. With `--wait`, every poll uses the server's `GET /documents/track_status/{track_id}/summary` endpoint. The exit codes stay the same. Omit `--summary` to inspect failed documents or use an older server. The flag cannot be combined with `--full`.
 
 `documents status --wait` and `pipeline --wait` poll every `--interval` seconds (default 5) and print a progress line per poll on `stderr`; `stdout` gets only the final state. `--wait-timeout` bounds the whole wait, a request still in flight at the deadline included (default: no limit); the global `--timeout` is the per-request HTTP timeout. When the wait times out, `stdout` gets the last state observed, or `null` if no poll answered in time. `--interval` and `--wait-timeout` require `--wait` and accept only finite positive seconds. Invalid use exits with code 2.
 

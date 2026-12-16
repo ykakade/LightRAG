@@ -91,6 +91,13 @@ class _RecordingClient:
 
     async def get_track_status(self, track_id: str) -> dict[str, Any]:
         self.calls.append(("get_track_status", (track_id,), {}))
+        return await self._next_track(track_id)
+
+    async def get_track_status_summary(self, track_id: str) -> dict[str, Any]:
+        self.calls.append(("get_track_status_summary", (track_id,), {}))
+        return await self._next_track(track_id)
+
+    async def _next_track(self, track_id: str) -> dict[str, Any]:
         if not self.track_states:
             return {"track_id": track_id, "status_summary": {"processed": 1}}
         state = self.track_states
@@ -362,6 +369,19 @@ def _track(**summary: int) -> dict[str, Any]:
         # The 2 s confirm still fits where a full interval would not:
         # polls at t=0 (busy), 3 (idle), 5 (idle) within a 5.5 s timeout.
         (["pipeline", "--wait-timeout", "5.5"], [_busy(), _IDLE], 0, [3, 2]),
+        (
+            ["documents", "status", "t-1", "--summary"],
+            [
+                {"track_id": "t-1", "total_count": 0, "status_summary": {}},
+                {
+                    "track_id": "t-1",
+                    "total_count": 6,
+                    "status_summary": {"processed": 5, "failed": 1},
+                },
+            ],
+            1,
+            [3],
+        ),
         # An empty track (enqueue still in flight) is not finished.
         (
             ["documents", "status", "t-1"],
@@ -407,6 +427,11 @@ async def test_cli_wait_polls_until_done_failed_or_timeout(
     assert slept == expected_sleeps
     expected_polls = len(expected_sleeps) + 1
     assert len(fake.calls) == expected_polls
+    if "--summary" in argv:
+        assert outcome.payload == states[-1]
+        assert (
+            fake.calls == [("get_track_status_summary", ("t-1",), {})] * expected_polls
+        )
     # One progress line per poll goes to stderr (stdout gets only the result).
     reported = [
         line

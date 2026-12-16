@@ -162,6 +162,36 @@ def test_track_status_summary_uses_plain_status_values():
     assert payload["status_summary"] == {"processed": 2, "failed": 1}
 
 
+def test_track_summary_reads_only_counts(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    counts = AsyncMock(
+        side_effect=[{"processing": 9, "failed": 2}, {}, RuntimeError("private")]
+    )
+    monkeypatch.setattr(
+        _fake_doc_status, "get_track_status_counts", counts, raising=False
+    )
+    url = "/documents/track_status/%20batch%20/summary"
+    assert _client.get(url).status_code in (401, 403)
+    assert (
+        _client.get("/documents/track_status/%20/summary", headers=_headers).status_code
+        == 400
+    )
+    counts.assert_not_awaited()
+    response = _client.get(url, headers=_headers)
+    counts.assert_awaited_once_with("batch")
+    assert response.json() == {
+        "track_id": "batch",
+        "total_count": 11,
+        "status_summary": {"processing": 9, "failed": 2},
+    }
+    empty = _client.get(url, headers=_headers)
+    assert empty.json() == {"track_id": "batch", "total_count": 0, "status_summary": {}}
+    failure = _client.get(url, headers=_headers)
+    assert failure.status_code == 500
+    assert "private" not in failure.text
+
+
 # --- internal metadata stripping ------------------------------------------
 
 

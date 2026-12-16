@@ -7616,6 +7616,15 @@ class PGDocStatusStorage(DocStatusStorage):
 
         return docs
 
+    async def get_track_status_counts(self, track_id: str) -> dict[str, int]:
+        rows = await self.db.query(
+            """SELECT status, COUNT(*) AS count FROM LIGHTRAG_DOC_STATUS
+               WHERE workspace=$1 AND track_id=$2 GROUP BY status""",
+            [self.workspace, track_id],
+            True,
+        )
+        return {row["status"]: row["count"] for row in rows}
+
     async def get_docs_by_track_id(
         self, track_id: str
     ) -> dict[str, DocProcessingStatus]:

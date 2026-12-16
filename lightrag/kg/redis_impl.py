@@ -4,6 +4,7 @@ import asyncio
 import re
 import time
 import hashlib
+from collections import Counter
 from typing import Any, AsyncIterator, ClassVar, final, Sequence, Union
 from dataclasses import dataclass
 import pipmaster as pm
@@ -1412,14 +1413,30 @@ class RedisDocStatusStorage(DocStatusStorage):
 
         return result
 
+    async def get_track_status_counts(self, track_id: str) -> dict[str, int]:
+        # SCAN can repeat a key while rehashing. Keep only its latest status,
+        # and propagate transport failures so a partial scan cannot end a wait.
+        statuses = {
+            doc_id: DocStatus(doc.status).value
+            async for doc_id, doc in self._iter_track_docs(track_id, strict=True)
+        }
+        return dict(Counter(statuses.values()))
+
     async def get_docs_by_track_id(
         self, track_id: str
     ) -> dict[str, DocProcessingStatus]:
-        """Get all documents with a specific track_id"""
-        result = {}
+        """Get all documents with a specific track_id."""
+        return {
+            doc_id: doc
+            async for doc_id, doc in self._iter_track_docs(track_id, strict=False)
+        }
+
+    async def _iter_track_docs(
+        self, track_id: str, *, strict: bool
+    ) -> AsyncIterator[tuple[str, DocProcessingStatus]]:
+        """Skip malformed rows. Only the detailed listing tolerates a failed SCAN."""
         async with self._get_redis_connection() as redis:
             try:
-                # Use SCAN to iterate through all keys in the namespace
                 cursor = 0
                 while True:
                     cursor, keys = await redis.scan(
@@ -1428,13 +1445,10 @@ class RedisDocStatusStorage(DocStatusStorage):
                         count=1000,
                     )
                     if keys:
-                        # Get all values in batch
                         pipe = redis.pipeline()
                         for key in keys:
                             pipe.get(key)
                         values = await pipe.execute()
-
-                        # Filter by track_id and create DocProcessingStatus objects
                         for key, value in zip(keys, values):
                             if not value:
                                 continue
@@ -1442,37 +1456,23 @@ class RedisDocStatusStorage(DocStatusStorage):
                                 doc_data = json.loads(value)
                                 if doc_data.get("track_id") != track_id:
                                     continue
-                                # Extract document ID from key
-                                doc_id = key[len(self.final_namespace) + 1 :]
-                                result[doc_id] = (
-                                    self._redis_doc_processing_status_from_data(
-                                        doc_data
-                                    )
+                                doc = self._redis_doc_processing_status_from_data(
+                                    doc_data
                                 )
                             except (json.JSONDecodeError, KeyError, TypeError) as e:
-                                # TypeError is what DocProcessingStatus(**data)
-                                # actually raises on missing required fields —
-                                # without it the relaxed skip-and-log contract
-                                # would escape to the outer handler below, which
-                                # abandons the SCAN and returns a silently
-                                # TRUNCATED listing for the whole track_id.
                                 logger.error(
                                     f"[{self.workspace}] Error processing document {key}: {e}"
                                 )
                                 continue
-
+                            yield key[len(self.final_namespace) + 1 :], doc
                     if cursor == 0:
                         break
             except Exception as e:
-                # Transport-level failure only (hydration errors are handled
-                # per-document above): the SCAN is abandoned, so say plainly
-                # that what we return is partial.
+                if strict:
+                    raise
                 logger.error(
-                    f"[{self.workspace}] Error getting docs by track_id — result is "
-                    f"incomplete ({len(result)} documents collected): {e}"
+                    f"[{self.workspace}] Error getting docs by track_id — result is incomplete: {e}"
                 )
-
-        return result
 
     async def index_done_callback(self) -> None:
         """Redis handles persistence automatically"""

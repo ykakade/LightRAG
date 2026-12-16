@@ -2968,6 +2968,54 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
             {"terms": {"status": status_values}}, strict=strict
         )
 
+    async def get_track_status_counts(self, track_id: str) -> dict[str, int]:
+        if not self._index_ready:
+            return {}
+        body = {
+            "size": 0,
+            "track_total_hits": True,
+            "query": {"term": {"track_id": track_id}},
+            "aggs": {
+                "statuses": {"terms": {"field": "status", "size": len(DocStatus)}},
+                # DocProcessingStatus converts these legacy rows to PREPROCESSED.
+                "legacy": {
+                    "filter": {
+                        "bool": {
+                            "filter": [
+                                {"term": {"status": DocStatus.PROCESSED.value}},
+                                {"term": {"multimodal_processed": False}},
+                            ]
+                        }
+                    }
+                },
+            },
+        }
+        try:
+            response = await self.client.search(index=self._index_name, body=body)
+        except OpenSearchException as exc:
+            if _is_missing_index_error(exc):
+                self._mark_index_missing()
+                return {}
+            raise
+
+        aggs = response["aggregations"]
+        counts = {b["key"]: b["doc_count"] for b in aggs["statuses"]["buckets"]}
+        if (
+            response["timed_out"]
+            or response["_shards"]["failed"]
+            or sum(counts.values()) != response["hits"]["total"]["value"]
+        ):
+            raise RuntimeError("Incomplete OpenSearch track status aggregation")
+        legacy = aggs["legacy"]["doc_count"]
+        if legacy:
+            processed = DocStatus.PROCESSED.value
+            preprocessed = DocStatus.PREPROCESSED.value
+            counts[processed] -= legacy
+            if not counts[processed]:
+                del counts[processed]
+            counts[preprocessed] = counts.get(preprocessed, 0) + legacy
+        return counts
+
     async def get_docs_by_track_id(
         self, track_id: str
     ) -> dict[str, DocProcessingStatus]:

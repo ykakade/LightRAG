@@ -920,6 +920,28 @@ class MongoDocStatusStorage(DocStatusStorage):
                 continue
         return result
 
+    async def get_track_status_counts(self, track_id: str) -> dict[str, int]:
+        # Mirror DocProcessingStatus.__post_init__ for legacy multimodal rows.
+        effective_status = {
+            "$cond": [
+                {
+                    "$and": [
+                        {"$eq": ["$status", DocStatus.PROCESSED.value]},
+                        {"$eq": ["$multimodal_processed", False]},
+                    ]
+                },
+                DocStatus.PREPROCESSED.value,
+                "$status",
+            ]
+        }
+        cursor = await self._data.aggregate(
+            [
+                {"$match": {"track_id": track_id}},
+                {"$group": {"_id": effective_status, "count": {"$sum": 1}}},
+            ]
+        )
+        return {row["_id"]: row["count"] for row in await cursor.to_list()}
+
     async def get_docs_by_track_id(
         self, track_id: str
     ) -> dict[str, DocProcessingStatus]:
@@ -4812,9 +4834,12 @@ class MongoVectorDBStorage(BaseVectorStorage):
                 existing_dim = None
                 definition = index.get("latestDefinition", {})
                 fields = definition.get("fields", [])
-                for field in fields:
-                    if field.get("type") == "vector" and field.get("path") == "vector":
-                        existing_dim = field.get("numDimensions")
+                for index_field in fields:
+                    if (
+                        index_field.get("type") == "vector"
+                        and index_field.get("path") == "vector"
+                    ):
+                        existing_dim = index_field.get("numDimensions")
                         break
 
                 expected_dim = self.embedding_func.embedding_dim

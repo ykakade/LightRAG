@@ -1207,6 +1207,14 @@ class DocStatusResponse(BaseModel):
     )
 
 
+class TrackStatusSummary(BaseModel):
+    """Progress for one track without document payloads."""
+
+    track_id: str
+    total_count: int
+    status_summary: Dict[str, int]
+
+
 class TrackStatusResponse(BaseModel):
     """Response model for tracking document processing status by track_id
 
@@ -7084,6 +7092,27 @@ def create_document_routes(
             # acquired (or the start helper's backstop already released it).
             if not handed_off:
                 await _release_destructive_busy(rag, destructive_token)
+
+    @router.get(
+        "/track_status/{track_id}/summary",
+        response_model=TrackStatusSummary,
+        dependencies=[Depends(combined_auth)],
+    )
+    async def get_track_status_summary(track_id: str) -> TrackStatusSummary:
+        """Poll processing counts. An empty track may still be enqueuing."""
+        track_id = track_id.strip()
+        if not track_id:
+            raise HTTPException(status_code=400, detail="Track ID cannot be empty")
+        try:
+            counts = await rag.doc_status.get_track_status_counts(track_id)
+            return TrackStatusSummary(
+                track_id=track_id,
+                total_count=sum(counts.values()),
+                status_summary=counts,
+            )
+        except Exception as exc:
+            logger.exception("Error getting track status summary")
+            raise internal_server_error(exc)
 
     @router.get(
         "/track_status/{track_id}",

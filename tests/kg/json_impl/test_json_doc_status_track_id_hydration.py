@@ -89,6 +89,16 @@ async def test_get_docs_by_track_id_handles_unhydratable_row_without_crashing(
     assert "valid_doc" in docs
     assert docs["valid_doc"].status == "processed"
     assert "invalid_doc" not in docs
+    await storage.upsert(
+        {
+            "legacy": {**_valid_row(), "multimodal_processed": False},
+            "other": _valid_row("another-track"),
+        }
+    )
+    assert await storage.get_track_status_counts("track_123") == {
+        "processed": 1,
+        "preprocessed": 1,
+    }
 
 
 async def test_get_docs_by_track_id_hydrates_row_carrying_an_unknown_field(tmp_path):

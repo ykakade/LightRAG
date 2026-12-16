@@ -1594,6 +1594,16 @@ LightRAG implements asynchronous document indexing to enable frontend monitoring
 * `/documents/text`
 * `/documents/texts`
 
+For progress bars and polling, use `GET /documents/track_status/{track_id}/summary` with the same credentials as the detailed endpoint. For example, a batch of 1,000 documents might return
+
+```json
+{"track_id":"batch","total_count":1000,"status_summary":{"processed":950,"processing":50}}
+```
+
+Only observed statuses appear. A new or unknown track returns HTTP 200 with `total_count: 0` and an empty `status_summary`. Enqueue can still be in progress, so zero does not mean finished. Counts describe the rows visible at read time. They can grow as more documents arrive.
+
+PostgreSQL, MongoDB and OpenSearch group matching records in storage. They count rows with a status even if unrelated fields are malformed and the detailed listing would skip those rows. Redis scans the namespace and retains one status per matching key. An interrupted scan fails the summary request. JSON and stores using the default implementation count the detailed listing in the server. All return only counts and the track ID over HTTP.
+
 **Document Processing Status Query Endpoint:**
 * `/documents/track_status/{track_id}`
 

@@ -126,3 +126,30 @@ async def test_hydrated_doc_keeps_its_fields_and_query_is_scoped_to_track_id():
     assert docs["mine"].file_path == "report.pdf"
     assert docs["mine"].track_id == "track_123"
     assert storage._data.find_queries == [{"track_id": "track_123"}]
+
+
+async def test_track_counts_filter_before_grouping():
+    from unittest.mock import AsyncMock
+
+    storage = _storage([])
+    storage._data.aggregate = AsyncMock(
+        return_value=_FakeFindCursor(
+            [{"_id": "processing", "count": 17}, {"_id": "failed", "count": 2}]
+        )
+    )
+    assert await storage.get_track_status_counts("batch") == {
+        "processing": 17,
+        "failed": 2,
+    }
+    match, group = storage._data.aggregate.await_args.args[0]
+    assert match == {"$match": {"track_id": "batch"}}
+    assert group["$group"]["count"] == {"$sum": 1}
+    condition, legacy, default = group["$group"]["_id"]["$cond"]
+    assert condition == {
+        "$and": [
+            {"$eq": ["$status", "processed"]},
+            {"$eq": ["$multimodal_processed", False]},
+        ]
+    }
+    assert (legacy, default) == ("preprocessed", "$status")
+    assert storage._data.find_queries == []

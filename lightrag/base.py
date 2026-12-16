@@ -2145,6 +2145,19 @@ class DocStatusStorage(BaseKVStorage, ABC):
           is complete and returns ``{}``.
         """
 
+    async def get_track_status_counts(self, track_id: str) -> dict[str, int]:
+        """Count documents by effective status for one track, omitting zeroes.
+
+        Backends with grouped reads can avoid loading document payloads.
+        The default retains the listing's hydration and legacy conversions.
+        """
+        docs = await self.get_docs_by_track_id(track_id)
+        counts = {}
+        for doc in docs.values():
+            key = DocStatus(doc.status).value
+            counts[key] = counts.get(key, 0) + 1
+        return counts
+
     @abstractmethod
     async def get_docs_by_track_id(
         self, track_id: str
