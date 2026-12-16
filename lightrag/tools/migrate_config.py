@@ -50,6 +50,7 @@ from typing import Any, Awaitable, Callable, Mapping
 from dotenv import dotenv_values, load_dotenv
 
 from lightrag import config_store as cs
+from lightrag.api.secret_files import apply_secret_files_or_exit
 from lightrag.config_anchor import (
     JSON_CONFIG_BACKEND,
     StorageAnchor,
@@ -1458,6 +1459,7 @@ async def async_main(argv: list[str] | None = None) -> int:
 
 def main() -> None:
     load_dotenv(dotenv_path=".env", override=False)
+    apply_secret_files_or_exit()
     setup_logger("lightrag", level="INFO")
     raise SystemExit(asyncio.run(async_main(sys.argv[1:])))
 

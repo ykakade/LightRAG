@@ -52,6 +52,7 @@ from typing import Any, Callable
 from dotenv import load_dotenv
 
 from lightrag.namespace import NameSpace
+from lightrag.api.secret_files import apply_secret_files_or_exit
 from lightrag.utils import normalize_server_workspace, setup_logger, validate_workspace
 
 OUTAGE_WARNING = (
@@ -474,6 +475,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     # Environment and logging only when run as a tool, never on import.
     load_dotenv(dotenv_path=".env", override=False)
+    apply_secret_files_or_exit()
     setup_logger("lightrag", level="INFO")
     raise SystemExit(asyncio.run(_run(args)))
 

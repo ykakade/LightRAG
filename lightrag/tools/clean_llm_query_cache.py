@@ -32,6 +32,7 @@ sys.path.insert(
 )
 
 from lightrag.constants import DEFAULT_WORKING_DIR
+from lightrag.api.secret_files import apply_secret_files_or_exit
 from lightrag.kg import STORAGE_ENV_REQUIREMENTS
 from lightrag.namespace import NameSpace
 from lightrag.utils import setup_logger
@@ -939,6 +940,7 @@ async def async_main():
 
 def main():
     """Synchronous entry point for CLI command"""
+    apply_secret_files_or_exit()
     asyncio.run(async_main())
 
 

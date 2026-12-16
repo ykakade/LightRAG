@@ -88,6 +88,7 @@ from lightrag.constants import (
     DEFAULT_EMBEDDING_BATCH_NUM,
     DEFAULT_WORKING_DIR,
 )
+from lightrag.api.secret_files import apply_secret_files_or_exit
 from lightrag.config_store import (
     CORPUS_VERSION_REMEDY,
     EMBEDDING_TARGETS,
@@ -2069,6 +2070,7 @@ def main(argv: list[str] | None = None):
     args = parser.parse_args(argv)
     # Load environment and configure logging only when run as a tool, never on import.
     load_dotenv(dotenv_path=".env", override=False)
+    apply_secret_files_or_exit()
     setup_logger("lightrag", level="INFO")
     success = asyncio.run(async_main(workspace=args.workspace))
     if not success:

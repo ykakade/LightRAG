@@ -787,6 +787,8 @@ LIGHTRAG_API_KEY=your-secure-api-key-here
 >
 > **Entries are internal route paths, never prefixed.** A `/*` suffix matches on path-segment boundaries, so `/api/*` covers `/api` and everything under `/api/` and nothing else. If `LIGHTRAG_API_PREFIX` is set, do **not** include it here: the prefix is removed before matching, so `WHITELIST_PATHS=/health` exempts `/site01/health` and `WHITELIST_PATHS=/site01/health` exempts nothing. See [Path Prefix and Multi-Site WebUI](#path-prefix-and-multi-site-webui).
 
+> **Secrets from files.** In Docker or Kubernetes you can keep `LIGHTRAG_API_KEY`, `TOKEN_SECRET`, `AUTH_ACCOUNTS`, LLM API keys and storage passwords out of the environment. Set, for example, `LIGHTRAG_API_KEY_FILE=/run/secrets/lightrag_api_key` and the server reads the value from that file. See [Loading Secrets from Files](./SecretFiles.md).
+
 The API key is passed using the request header `X-API-Key`. Below is an example of accessing the LightRAG Server via API:
 
 ```

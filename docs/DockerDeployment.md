@@ -105,6 +105,10 @@ make env-security-check
 That command audits the current `.env` for missing authentication, unsafe whitelist settings, weak
 JWT secrets, and other setup-level security risks without rewriting any files.
 
+To keep credentials out of `.env` and the compose file, mount them as Docker secrets
+and point `<NAME>_FILE` at them (for example `POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password`).
+See [Loading Secrets from Files](./SecretFiles.md).
+
 LightRAG Server uses the following paths for data storage:
 
 ```

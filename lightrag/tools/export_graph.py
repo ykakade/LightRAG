@@ -851,6 +851,9 @@ def main(argv: list[str] | None = None) -> None:
     if args.batch_size < 1:
         parser.error("--batch-size must be >= 1")
     load_dotenv(dotenv_path=".env", override=False)
+    from lightrag.api.secret_files import apply_secret_files_or_exit
+
+    apply_secret_files_or_exit()
     exit_code = asyncio.run(_async_main(args))
     if exit_code:
         raise SystemExit(exit_code)

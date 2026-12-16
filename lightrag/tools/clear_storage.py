@@ -61,6 +61,7 @@ sys.path.insert(
 )
 
 from lightrag.base import DocStatus
+from lightrag.api.secret_files import apply_secret_files_or_exit
 from lightrag.config_store import (
     CORPUS_VERSION_REMEDY,
     DELETED_BY_CLEAR_TOOL,
@@ -1443,6 +1444,7 @@ def main():
             )
         raise SystemExit(0 if wants_help else 2)
     load_dotenv(dotenv_path=".env", override=False)
+    apply_secret_files_or_exit()
     setup_logger("lightrag", level="INFO")
     success = asyncio.run(async_main())
     if not success:

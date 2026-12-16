@@ -18,6 +18,7 @@ from lightrag.llm.binding_options import (
     OpenAIResponsesLLMOptions,
 )
 from lightrag.base import OllamaServerInfos
+from lightrag.api.secret_files import apply_secret_files_or_exit
 
 from lightrag.constants import (
     DEFAULT_WOKERS,
@@ -402,6 +403,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     Returns:
         argparse.Namespace: Parsed arguments
     """
+    # Before the first setting is read: a <NAME>_FILE secret must be in place
+    # for this parser, for AuthHandler, and for the storage backends and LLM
+    # bindings that read os.environ later (workers inherit it after a fork).
+    apply_secret_files_or_exit()
 
     parser = argparse.ArgumentParser(description="LightRAG API Server")
 

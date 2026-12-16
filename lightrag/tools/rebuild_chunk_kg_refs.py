@@ -43,6 +43,7 @@ from typing import Any
 from dotenv import load_dotenv
 
 from lightrag.base import CURSOR_END, CURSOR_START, DocStatus
+from lightrag.api.secret_files import apply_secret_files_or_exit
 from lightrag.config_store import (
     CORPUS_VERSION_REMEDY,
     UPDATED_BY_REBUILD_CHUNK_KG_REFS,
@@ -479,6 +480,7 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     load_dotenv(dotenv_path=".env", override=False)
+    apply_secret_files_or_exit()
     setup_logger("lightrag", level="INFO")
     if not asyncio.run(run(_parse_args())):
         raise SystemExit(1)

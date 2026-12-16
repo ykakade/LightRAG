@@ -75,6 +75,7 @@ import os
 from typing import Any
 
 from lightrag.utils import logger, normalize_server_workspace
+from lightrag.api.secret_files import apply_secret_files_or_exit
 
 DEFAULT_BATCH_SIZE = 500
 
@@ -336,6 +337,7 @@ def main() -> None:
     from dotenv import load_dotenv
 
     load_dotenv(dotenv_path=".env", override=False)
+    apply_secret_files_or_exit()
     parser = argparse.ArgumentParser(
         description="Delete chunk-scoped LLM cache rows whose owning chunk no "
         "longer exists (rows a document deletion could not reach)."
