@@ -272,6 +272,7 @@ from dotenv import load_dotenv
 from lightrag.pipeline import _PipelineMixin
 from lightrag.kg.factory import get_storage_class
 from lightrag.embedding_usage import EmbeddingUsageMonitor
+from lightrag.query_timings import reports_query_timings, timed_stage
 from lightrag.addon_params import (
     ObservableAddonParams,
     normalize_addon_params,
@@ -6806,6 +6807,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             owning_loop=self._owning_loop,
         )
 
+    @reports_query_timings
     async def aquery_data(
         self,
         query: str,
@@ -7030,6 +7032,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         await self._query_done()
         return final_data
 
+    @reports_query_timings
     async def aquery_llm(
         self,
         query: str,
@@ -7117,13 +7120,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             )
 
             param.stream = True if param.stream is None else param.stream
-            response = await use_llm_func(
-                query,
-                system_prompt=system_prompt,
-                history_messages=param.conversation_history,
-                enable_cot=True,
-                stream=param.stream,
-            )
+            with timed_stage("llm"):
+                response = await use_llm_func(
+                    query,
+                    system_prompt=system_prompt,
+                    history_messages=param.conversation_history,
+                    enable_cot=True,
+                    stream=param.stream,
+                )
             # A reasoning trace with no answer is a failed generation.
             reject_reasoning_only_answer(response)
             # isinstance, not exact type: a truncated non-streaming

@@ -171,6 +171,11 @@ class QueryRequest(BaseModel):
         description="If True, /query/data adds metadata.retrieval_diagnostics: the chunk IDs that survive each retrieval stage of this same query (merged, after_rerank_top_n, after_rerank, after_top_k, after_token_truncation, final_context). A stage missing from the object was not reached; an empty list means it ran and kept nothing. Only /query/data returns it; /query and /query/stream accept the field but never return the diagnostics. Costs no extra retrieval or LLM call.",
     )
 
+    include_timings: Optional[bool] = Field(
+        default=False,
+        description="If True, reports how long each stage of this query took: /query/data adds metadata.timings and /query adds a top-level timings object, with total_ms, stages_ms (exclusive per-stage milliseconds: keywords, kg_search, token_truncation, chunk_merge, rerank, context_build, vector_search, llm; a stage that did not run is absent), unattributed_ms and cache_hits (steps answered from the LLM cache: keywords, answer). /query/stream accepts the field but never returns timings. Changes no result and no cache key.",
+    )
+
     include_progress: Optional[bool] = Field(
         default=False,
         description="If True, emits retrieval pipeline progress events (e.g. "
@@ -340,6 +345,14 @@ class QueryResponse(BaseModel):
     response_time: Optional[float] = Field(
         default=None,
         description="Total server-side processing time in seconds (retrieval + LLM generation)",
+    )
+    timings: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "Per-stage latency of this query in milliseconds (total_ms, "
+            "stages_ms, unattributed_ms, cache_hits). Present only when the "
+            "request set include_timings=true."
+        ),
     )
     llm_generated: bool = Field(
         default=True,
@@ -704,21 +717,20 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     references, data.get("chunks", [])
                 )
 
+            timings = (
+                (result.get("metadata") or {}).get("timings")
+                if request.include_timings
+                else None
+            )
+
             # Return response with or without references based on request
-            if request.include_references:
-                return QueryResponse(
-                    response=response_content,
-                    references=references,
-                    response_time=response_time,
-                    llm_generated=llm_generated,
-                )
-            else:
-                return QueryResponse(
-                    response=response_content,
-                    references=None,
-                    response_time=response_time,
-                    llm_generated=llm_generated,
-                )
+            return QueryResponse(
+                response=response_content,
+                references=references if request.include_references else None,
+                response_time=response_time,
+                llm_generated=llm_generated,
+                timings=timings,
+            )
         except QueryDocFilterError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:

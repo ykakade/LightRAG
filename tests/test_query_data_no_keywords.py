@@ -116,8 +116,16 @@ async def test_mix_without_keywords_searches_available_chunks(monkeypatch, has_h
             chunk_top_k=1,
             enable_rerank=False,
             include_retrieval_diagnostics=True,
+            include_timings=True,
         ),
     )
+
+    # Timings ride the success and the failure response alike; the keyword
+    # step ran for real (an LLM call, no cache) before the search.
+    timings = result["metadata"]["timings"]
+    assert list(timings["stages_ms"])[:2] == ["keywords", "kg_search"]
+    assert ("context_build" in timings["stages_ms"]) is has_hit
+    assert timings["cache_hits"] == []
 
     rag.chunks_vdb.query.assert_awaited_once_with(query, top_k=1, query_embedding=None)
     if has_hit:

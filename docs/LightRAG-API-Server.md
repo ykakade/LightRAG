@@ -1364,6 +1364,55 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 - Only `/query/data` returns the diagnostics. `/query` and `/query/stream` accept the field but do not return them.
 - In `naive` mode and for the vector part of `mix`, vector search itself returns at most `chunk_top_k` chunks, so chunks ranked below that limit never appear in any stage.
 
+### Query Stage Timings
+
+`/query` and `/query/data` accept an optional `include_timings` flag (default: `false`). When it is `true`, the response reports how long each stage of that same query took: `/query/data` adds `metadata.timings`, and `/query` adds a top-level `timings` object next to `response_time`. It is meant for finding out why a query is slow. It adds no retrieval and no LLM call, and it changes neither the result nor any cache key.
+
+```json
+{
+  "query": "your question",
+  "mode": "mix",
+  "include_timings": true
+}
+```
+
+```json
+{
+  "timings": {
+    "total_ms": 2841.7,
+    "stages_ms": {
+      "keywords": 1204.3,
+      "kg_search": 311.9,
+      "token_truncation": 6.2,
+      "chunk_merge": 48.5,
+      "context_build": 21.4,
+      "rerank": 402.1,
+      "llm": 842.6
+    },
+    "unattributed_ms": 4.7,
+    "cache_hits": []
+  }
+}
+```
+
+| Stage | What it times |
+| --- | --- |
+| `keywords` | Keyword extraction: the keyword LLM call, or the LLM cache read that replaced it. Absent when the request supplies `hl_keywords` / `ll_keywords`. |
+| `kg_search` | Entity, relation and vector search in the graph modes, including the graph reads and the query embedding. |
+| `token_truncation` | Fitting entities and relations into `max_entity_tokens` / `max_relation_tokens`. |
+| `chunk_merge` | Selecting and merging the chunks of the kept entities, relations and vector hits. |
+| `vector_search` | The chunk vector search in `naive` mode. |
+| `rerank` | The reranker call. Absent when reranking is off or no reranker is configured. |
+| `context_build` | Chunk budgeting and rendering the context into the prompt, excluding `rerank`. |
+| `llm` | The answering LLM call. Absent on `/query/data` and when the answer came from the cache. |
+
+**Notes**:
+- Stages are exclusive, so `sum(stages_ms) + unattributed_ms == total_ms` (up to rounding). `unattributed_ms` is the work between stages: validation, reading the answer cache, assembling the response.
+- `stages_ms` lists the stages in the order they began. A stage that did not run is absent, never `0`.
+- `cache_hits` lists the steps that the LLM cache answered: `keywords` and `answer`.
+- A query that finds nothing still returns its timings in the `failure` response, since a slow empty query is worth debugging too.
+- `/query/stream` accepts the field but does not return timings. From the Python API, `aquery_data` and `aquery_llm` return the same `metadata.timings` when `QueryParam(include_timings=True)` is set; for a streamed answer, `llm` covers the call until the stream opens.
+
 ### Restricting a Query to Documents
 
 `/query`, `/query/stream` and `/query/data` accept an optional `doc_ids` list (at most 1000 ids). With `"mode": "naive"`, the vector search reads only the chunks of those documents and returns the selection's own `chunk_top_k` nearest chunks.

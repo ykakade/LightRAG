@@ -1301,6 +1301,55 @@ RERANK_BY_DEFAULT=False
 - 只有 `/query/data` 会返回诊断信息。`/query` 和 `/query/stream` 接受该字段，但不返回。
 - 在 `naive` 模式以及 `mix` 的向量部分，向量检索本身最多返回 `chunk_top_k` 个 chunk，排在该上限之外的 chunk 不会出现在任何阶段中。
 
+### 查询阶段耗时
+
+`/query` 和 `/query/data` 接受可选参数 `include_timings`（默认 `false`）。设为 `true` 时，响应会报告同一次查询各阶段的耗时：`/query/data` 添加 `metadata.timings`，`/query` 在 `response_time` 旁添加顶层 `timings` 对象。用于定位查询慢在哪一步。该参数不增加检索和 LLM 调用，不改变查询结果，也不改变任何缓存键。
+
+```json
+{
+  "query": "your question",
+  "mode": "mix",
+  "include_timings": true
+}
+```
+
+```json
+{
+  "timings": {
+    "total_ms": 2841.7,
+    "stages_ms": {
+      "keywords": 1204.3,
+      "kg_search": 311.9,
+      "token_truncation": 6.2,
+      "chunk_merge": 48.5,
+      "context_build": 21.4,
+      "rerank": 402.1,
+      "llm": 842.6
+    },
+    "unattributed_ms": 4.7,
+    "cache_hits": []
+  }
+}
+```
+
+| 阶段 | 计时范围 |
+| --- | --- |
+| `keywords` | 关键词提取：关键词 LLM 调用，或替代它的 LLM 缓存读取。请求提供 `hl_keywords` / `ll_keywords` 时不出现。 |
+| `kg_search` | 图模式下的实体、关系和向量检索，包括图读取和查询向量化。 |
+| `token_truncation` | 按 `max_entity_tokens` / `max_relation_tokens` 截断实体和关系。 |
+| `chunk_merge` | 选取并合并保留的实体、关系和向量命中对应的 chunk。 |
+| `vector_search` | `naive` 模式下的 chunk 向量检索。 |
+| `rerank` | 重排序器调用。未启用重排序或未配置重排序器时不出现。 |
+| `context_build` | chunk 的 token 预算和把上下文渲染进提示词，不含 `rerank`。 |
+| `llm` | 生成回答的 LLM 调用。`/query/data` 中以及回答来自缓存时不出现。 |
+
+**说明**:
+- 各阶段互不重叠，因此 `sum(stages_ms) + unattributed_ms == total_ms`（允许舍入误差）。`unattributed_ms` 是阶段之间的工作：参数校验、读取回答缓存、组装响应。
+- `stages_ms` 按阶段开始的顺序列出。没有执行的阶段不出现，而不是记为 `0`。
+- `cache_hits` 列出由 LLM 缓存回答的步骤：`keywords` 和 `answer`。
+- 查询没有结果时，`failure` 响应中同样包含耗时，因为又慢又空的查询同样值得排查。
+- `/query/stream` 接受该字段，但不返回耗时。在 Python API 中，设置 `QueryParam(include_timings=True)` 后，`aquery_data` 和 `aquery_llm` 返回同样的 `metadata.timings`；流式回答时，`llm` 只计到流打开为止。
+
 ### 按文档限定查询
 
 `/query`、`/query/stream` 和 `/query/data` 接受可选的 `doc_ids` 列表（最多 1000 个 id）。在 `"mode": "naive"` 下，向量检索只读取这些文档的 chunk，并返回所选文档自身最相近的 `chunk_top_k` 个 chunk。

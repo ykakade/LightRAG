@@ -11,6 +11,7 @@ import pytest
 
 from lightrag.base import QueryParam
 from lightrag.operate import _build_query_context
+from lightrag.query_timings import record_query_timings
 from lightrag.utils import Tokenizer
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
@@ -89,3 +90,37 @@ async def test_top_k_cut_is_visible_in_the_same_call(stub_search):
 async def test_default_records_nothing(stub_search):
     result = await _build(QueryParam(mode="mix", enable_rerank=False, chunk_top_k=3))
     assert "retrieval_diagnostics" not in result.raw_data["metadata"]
+
+
+async def test_timings_cover_every_kg_context_stage(stub_search):
+    # Same stubbed search; a reranker makes the nested rerank stage run.
+    kv = SimpleNamespace(
+        global_config={
+            "tokenizer": Tokenizer("char", _CharTokenizer()),
+            "max_total_tokens": 30000,
+            "rerank_model_func": AsyncMock(
+                return_value=[
+                    {"index": 2, "relevance_score": 0.9},
+                    {"index": 0, "relevance_score": 0.5},
+                ]
+            ),
+        }
+    )
+    param = QueryParam(mode="mix", enable_rerank=True, include_timings=True)
+    with record_query_timings(param.include_timings) as recorder:
+        result = await _build_query_context(
+            "q", "", "", None, None, None, kv, param, chunks_vdb=None
+        )
+
+    kv.global_config["rerank_model_func"].assert_awaited_once()
+    assert result.raw_data["metadata"]["processing_info"]["rerank_applied"] is True
+    report = recorder.to_dict()
+    assert list(report["stages_ms"]) == [
+        "kg_search",
+        "token_truncation",
+        "chunk_merge",
+        "context_build",
+        "rerank",
+    ]
+    total_from_parts = sum(report["stages_ms"].values()) + report["unattributed_ms"]
+    assert total_from_parts == pytest.approx(report["total_ms"], abs=0.5)

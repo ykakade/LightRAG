@@ -229,6 +229,20 @@ class QueryParam:
     retrieved, and workspaces remain the isolation mechanism.
     """
 
+    # Declared last for the same reason as ``disable_user_prompt_prefix``.
+    include_timings: bool = False
+    """Report how long each stage of this query took.
+
+    When True, ``aquery_data`` and ``aquery_llm`` add
+    ``metadata["timings"]``: ``total_ms``, the exclusive ``stages_ms``
+    (``keywords``, ``kg_search``, ``token_truncation``, ``chunk_merge``,
+    ``rerank``, ``context_build``, ``vector_search``, ``llm``; a stage that did
+    not run is absent), ``unattributed_ms`` and ``cache_hits`` (the steps the
+    LLM cache answered). Failure responses carry it too. It changes no result
+    and no cache key. ``aquery`` returns only the answer, so it never reports
+    timings. See ``docs/LightRAG-API-Server.md`` for the stage boundaries.
+    """
+
 
 @dataclass
 class StorageNameSpace(ABC):

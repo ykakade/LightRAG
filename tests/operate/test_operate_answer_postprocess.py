@@ -18,6 +18,7 @@ import pytest
 
 from lightrag.base import QueryContextResult, QueryParam
 from lightrag.operate import kg_query, naive_query
+from lightrag.query_timings import record_query_timings
 from lightrag.utils import Tokenizer
 
 
@@ -132,10 +133,17 @@ def _assert_old_block_would_fire(seen: dict) -> None:
 @pytest.mark.parametrize("kind", ["naive", "kg"])
 async def test_query_returns_long_answer_unmodified(kind, monkeypatch):
     seen: dict = {}
-    result = await _run_query(kind, monkeypatch, _config(LONG_ANSWER, seen))
+    with record_query_timings(True) as recorder:
+        result = await _run_query(kind, monkeypatch, _config(LONG_ANSWER, seen))
 
     _assert_old_block_would_fire(seen)
     assert result.content == LONG_ANSWER
+    # The answering call is timed; kg's retrieval is stubbed out here.
+    report = recorder.to_dict()
+    assert list(report["stages_ms"]) == (
+        ["vector_search", "context_build", "llm"] if kind == "naive" else ["llm"]
+    )
+    assert report["cache_hits"] == []
 
 
 @pytest.mark.offline
@@ -153,8 +161,13 @@ async def test_query_cache_hit_returns_cached_answer_unmodified(kind, monkeypatc
 
     config = _config(LONG_ANSWER, {})
     config["role_llm_funcs"] = {"query": must_not_call}
-    result = await _run_query(
-        kind, monkeypatch, config, hashing_kv=_AnswerCacheKV(LONG_ANSWER)
-    )
+    with record_query_timings(True) as recorder:
+        result = await _run_query(
+            kind, monkeypatch, config, hashing_kv=_AnswerCacheKV(LONG_ANSWER)
+        )
 
     assert result.content == LONG_ANSWER
+    # No LLM ran, so there is no llm stage; the hit is reported instead.
+    report = recorder.to_dict()
+    assert "llm" not in report["stages_ms"]
+    assert report["cache_hits"] == ["answer"]

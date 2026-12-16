@@ -11,6 +11,7 @@ from lightrag.operate import (
     extract_keywords_only,
 )
 from lightrag.utils import EmbeddingFunc, Tokenizer
+from lightrag.query_timings import record_query_timings
 
 
 class _FakeKeywordModel:
@@ -253,9 +254,12 @@ async def test_extract_keywords_only_accepts_empty_keyword_cache_without_requery
     param = QueryParam()
     global_config = _keyword_global_config("model-a", keyword_func=should_not_run)
 
-    with patch(
-        "lightrag.operate.handle_cache",
-        return_value=('{"high_level_keywords":[],"low_level_keywords":[]}', None),
+    with (
+        patch(
+            "lightrag.operate.handle_cache",
+            return_value=('{"high_level_keywords":[],"low_level_keywords":[]}', None),
+        ),
+        record_query_timings(True) as recorder,
     ):
         hl_keywords, ll_keywords = await extract_keywords_only(
             "hello",
@@ -266,6 +270,7 @@ async def test_extract_keywords_only_accepts_empty_keyword_cache_without_requery
 
     assert hl_keywords == []
     assert ll_keywords == []
+    assert recorder.to_dict()["cache_hits"] == ["keywords"]
 
 
 @pytest.mark.offline

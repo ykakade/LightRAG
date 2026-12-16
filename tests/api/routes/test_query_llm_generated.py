@@ -68,8 +68,20 @@ def _isolate_env(monkeypatch):
     config._initialized = False
 
 
+_TIMINGS = {
+    "total_ms": 812.5,
+    "stages_ms": {"keywords": 300.0, "llm": 500.0},
+    "unattributed_ms": 12.5,
+    "cache_hits": [],
+}
+
+
 def _build_client(llm_response: dict):
-    """A client whose `aquery_llm` returns exactly this `llm_response` block."""
+    """A client whose `aquery_llm` returns exactly this `llm_response` block.
+
+    The result also carries `metadata.timings`, so a route that forwarded it
+    without the request asking would show.
+    """
     original_argv = sys.argv.copy()
     try:
         sys.argv = ["lightrag-server"]
@@ -81,13 +93,19 @@ def _build_client(llm_response: dict):
         mock_rag = MagicMock()
 
         async def _fake_aquery(*_a, **_kw):
-            return {"llm_response": llm_response, "data": {"references": []}}
+            return {
+                "llm_response": llm_response,
+                "data": {"references": []},
+                "metadata": {"timings": _TIMINGS},
+            }
 
         mock_rag.aquery_llm = MagicMock(side_effect=_fake_aquery)
 
         with patch("lightrag.api.lightrag_server.LightRAG", return_value=mock_rag):
             app = create_app(args)
-        return TestClient(app)
+        client = TestClient(app)
+        client.mock_rag = mock_rag
+        return client
     finally:
         sys.argv = original_argv
 
@@ -128,15 +146,23 @@ async def test_canned_no_context_result_is_not_llm_generated():
 # --------------------------------------------------------------------------- #
 # /query
 # --------------------------------------------------------------------------- #
-def test_query_reports_a_generated_answer():
+@pytest.mark.parametrize("include_timings", [None, False, True])
+def test_query_reports_a_generated_answer(include_timings):
     client = _build_client(
         {"is_streaming": False, "content": "A real answer.", "llm_generated": True}
     )
+    request = {"query": "test query", "mode": "mix"}
+    if include_timings is not None:
+        request["include_timings"] = include_timings
 
-    body = client.post("/query", json={"query": "test query", "mode": "mix"}).json()
+    body = client.post("/query", json=request).json()
 
     assert body["response"] == "A real answer."
     assert body["llm_generated"] is True
+    # Timings are returned only on request, and the flag reaches the core.
+    assert body["timings"] == (_TIMINGS if include_timings else None)
+    param = client.mock_rag.aquery_llm.call_args.kwargs["param"]
+    assert param.include_timings is bool(include_timings)
 
 
 def test_query_reports_the_canned_no_context_reply():

@@ -47,6 +47,7 @@ import numpy as np
 from dotenv import load_dotenv
 import json_repair
 
+from lightrag.query_timings import timed_stage
 from lightrag.exceptions import (
     ChunkBlockMatchError,
     CommitBookkeepingError,
@@ -8395,11 +8396,12 @@ async def _rerank_documents(
                 source_by_text[text] = None if text in source_by_text else source
 
         # Call the new rerank function that returns index-based results
-        rerank_results = await rerank_func(
-            query=query,
-            documents=document_texts,
-            top_n=top_n,
-        )
+        with timed_stage("rerank"):
+            rerank_results = await rerank_func(
+                query=query,
+                documents=document_texts,
+                top_n=top_n,
+            )
 
         # Process rerank results based on return format
         if rerank_results and len(rerank_results) > 0:
