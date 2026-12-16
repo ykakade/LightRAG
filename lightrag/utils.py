@@ -8405,11 +8405,11 @@ async def _rerank_documents(
             if isinstance(text, str):
                 source_by_text[text] = None if text in source_by_text else source
 
-        # Call the new rerank function that returns index-based results
-        rerank_results = await rerank_func(
-            query=query,
-            documents=document_texts,
-            top_n=top_n,
+        # Call the new rerank function that returns index-based results.
+        # With the rerank cache on, only documents without a stored score
+        # reach it, and the result covers every document it has a score for.
+        rerank_results = await _call_reranker_with_cache(
+            rerank_func, query, document_texts, top_n, global_config
         )
 
         # Process rerank results based on return format
@@ -8509,6 +8509,186 @@ async def _rerank_documents(
     except Exception as e:
         logger.error(f"Error during reranking: {e}, using original chunks")
         return retrieved_docs, False
+
+
+# Most scores one rerank cache row keeps; the oldest go first past it.
+RERANK_CACHE_MAX_SCORES_PER_QUERY = 2000
+
+
+def default_rerank_cache_identity(func: Any) -> str:
+    """Name a rerank function for rerank cache keys (see ``rerank_cache_identity``).
+
+    Module and qualified name of the function, plus the ``model`` and
+    ``base_url`` keywords bound by ``functools.partial``. Never an API key.
+    """
+    target = func
+    keywords: dict[str, Any] = {}
+    while isinstance(target, partial):
+        # An outer partial's keywords override an inner one's.
+        keywords = {**target.keywords, **keywords}
+        target = target.func
+    name = getattr(target, "__qualname__", None) or type(target).__qualname__
+    parts = [f"{getattr(target, '__module__', None) or '?'}.{name}"]
+    for key in ("model", "base_url"):
+        if keywords.get(key):
+            parts.append(f"{key}={keywords[key]}")
+    return "|".join(parts)
+
+
+def _rerank_score_cache_key(identity: str, query: str) -> str:
+    return generate_cache_key("rerank", "rerank", compute_args_hash(identity, query))
+
+
+async def _load_rerank_scores(kv: Any, key: str) -> dict[str, float]:
+    """Stored ``{content hash: score}`` for one rerank cache row; {} when absent.
+
+    A row that does not parse, or a read that fails, reads as empty: the
+    documents then go to the reranker as if nothing had been cached.
+    """
+    try:
+        entry = await kv.get_by_id(key)
+    except Exception as e:
+        logger.warning(f"Rerank cache read failed, reranking without it: {e}")
+        return {}
+    if not entry:
+        return {}
+    try:
+        raw = entry.get("return")
+        scores = json.loads(raw).get("scores") if isinstance(raw, str) else None
+    except (AttributeError, TypeError, ValueError):
+        scores = None
+    if not isinstance(scores, dict):
+        logger.warning(f"Ignoring unreadable rerank cache row {key}")
+        return {}
+    valid: dict[str, float] = {}
+    for content_hash, score in scores.items():
+        if isinstance(score, bool) or not isinstance(score, (int, float)):
+            continue
+        if math.isfinite(score):
+            valid[content_hash] = float(score)
+    return valid
+
+
+async def _save_rerank_scores(
+    kv: Any,
+    key: str,
+    identity: str,
+    query: str,
+    scores: dict[str, float],
+) -> None:
+    """Write one rerank cache row. A failure is logged, never raised: the
+    query already has its scores, and the next one reranks them again."""
+    if len(scores) > RERANK_CACHE_MAX_SCORES_PER_QUERY:
+        scores = dict(list(scores.items())[-RERANK_CACHE_MAX_SCORES_PER_QUERY:])
+    entry = {
+        "return": json.dumps({"scores": scores}),
+        "cache_type": "rerank",
+        "chunk_id": None,
+        "original_prompt": query,
+        "queryparam": {"rerank_cache_identity": identity},
+    }
+    try:
+        await kv.upsert({key: entry})
+    except Exception as e:
+        logger.warning(f"Rerank cache write failed: {e}")
+
+
+async def _call_reranker_with_cache(
+    rerank_func: Callable[..., Any],
+    query: str,
+    document_texts: list[Any],
+    top_n: int | None,
+    global_config: dict,
+) -> Any:
+    """Call ``rerank_func``, reusing the scores the rerank cache already holds.
+
+    Without ``global_config["rerank_cache_storage"]`` this is one plain call.
+    With it:
+
+    - Scores are keyed by the reranker identity, the query text and a hash of
+      each document text, so a hit needs no corpus version: the score of an
+      unchanged (query, text) pair does not change when documents are added.
+    - Only the documents with no stored score go to the reranker, each
+      distinct text once and with ``top_n=None``, so the reply scores all of
+      them and each score can be stored. The caller applies ``top_n``.
+    - The result is the indexed shape (``{"index", "relevance_score"}``) over
+      ``document_texts``, cached and new scores together. A document the
+      reranker returned no score for is left out, as it would be without the
+      cache.
+    - A reranker that answers in the legacy text format cannot be cached. When
+      nothing was cached its reply is returned as is; after a partial hit the
+      full list is reranked once more with the original ``top_n``.
+    - Pointwise scoring is assumed: a document's score must not depend on the
+      other documents in the request (see ``enable_rerank_cache``).
+    """
+    kv = global_config.get("rerank_cache_storage")
+    if kv is None:
+        return await rerank_func(query=query, documents=document_texts, top_n=top_n)
+
+    identity = global_config.get("rerank_cache_identity") or (
+        default_rerank_cache_identity(rerank_func)
+    )
+    key = _rerank_score_cache_key(identity, query)
+    hashes = [
+        compute_args_hash(text) if isinstance(text, str) else None
+        for text in document_texts
+    ]
+    cached = await _load_rerank_scores(kv, key)
+
+    # Each distinct uncached text once, in first-seen order.
+    to_send: dict[str, Any] = {}
+    for text, content_hash in zip(document_texts, hashes):
+        if content_hash is None:
+            # Not a string: it cannot be hashed stably, so skip the cache.
+            return await rerank_func(query=query, documents=document_texts, top_n=top_n)
+        if content_hash not in cached and content_hash not in to_send:
+            to_send[content_hash] = text
+
+    fresh: dict[str, float] = {}
+    if to_send:
+        sent_hashes = list(to_send)
+        results = await rerank_func(
+            query=query, documents=list(to_send.values()), top_n=None
+        )
+        legacy = False
+        for result in results or []:
+            if not isinstance(result, dict):
+                continue
+            if "index" in result and "relevance_score" in result:
+                normalized, _ = normalize_rerank_result(result, len(sent_hashes))
+                if normalized is None:
+                    continue
+                content_hash = sent_hashes[normalized["index"]]
+                score = normalized["relevance_score"]
+                if content_hash not in fresh or score > fresh[content_hash]:
+                    fresh[content_hash] = score
+            elif isinstance(result.get("content"), str):
+                legacy = True
+                break
+        if legacy or not fresh:
+            if len(to_send) == len(set(hashes)):
+                # Nothing came from the cache: this was the full request.
+                # Return its reply for the caller to read or reject.
+                return results
+            logger.warning(
+                "Rerank cache: the reranker returned no indexed scores for the "
+                "uncached documents; reranking the full list without the cache"
+            )
+            return await rerank_func(query=query, documents=document_texts, top_n=top_n)
+
+    scores = {**cached, **fresh}
+    if fresh:
+        await _save_rerank_scores(kv, key, identity, query, scores)
+    reused = sum(1 for content_hash in hashes if content_hash in cached)
+    logger.info(
+        f"Rerank cache: reused {reused}/{len(document_texts)} scores, "
+        f"reranked {len(to_send)} new documents"
+    )
+    return [
+        {"index": index, "relevance_score": scores[content_hash]}
+        for index, content_hash in enumerate(hashes)
+        if content_hash in scores
+    ]
 
 
 def normalize_rerank_result(

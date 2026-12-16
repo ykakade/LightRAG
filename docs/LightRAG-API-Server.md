@@ -1295,6 +1295,25 @@ The `/query` and `/query/stream` API endpoints include an `enable_rerank` parame
 RERANK_BY_DEFAULT=False
 ```
 
+### Rerank Score Cache
+
+Every query sends its candidate chunks to the reranker, even when the same question was asked a minute ago. The query-answer cache does not help there: it misses whenever anything else differs (another query mode, a `response_type`, conversation history, `/query/data`), and every document upload invalidates it. With a paid reranker such as Cohere, Jina or Aliyun, each of those misses is billed again for the same scores.
+
+The rerank score cache keeps the scores instead:
+
+```bash
+ENABLE_RERANK_CACHE=true
+```
+
+- **What is stored.** One row per reranker and query text, in the LLM response cache storage (`cache_type` `rerank`). It maps a hash of each chunk text to its score. The row never holds chunk text, so deleting a document leaves nothing readable behind.
+- **What is sent.** A query reads the row first and sends only the chunks it has no score for, each distinct text once. When every chunk has a score, the reranker is not called at all. Scores are cached per chunk text, not per document set, so a query that shares only some chunks with an earlier one still reuses those.
+- **When it stays valid.** A score depends only on the reranker, the query and the chunk text. Uploading or deleting documents does not make it stale: a chunk whose text changed has a new hash and is scored again. The key includes `RERANK_BINDING`, `RERANK_MODEL`, `RERANK_BINDING_HOST` and, with Cohere chunking, `RERANK_MAX_TOKENS_PER_DOC`. Changing one of them starts a new set of rows.
+- **Clearing it.** `DELETE /documents/query_cache?cache_type=rerank`. Leaving `cache_type` out still clears only `query` and `keywords`.
+
+Only enable it for a pointwise reranker, one that scores each chunk against the query on its own. The bundled bindings and the cross-encoder models served through them (for example `BAAI/bge-reranker-v2-m3`) work this way. A listwise reranker, whose score for one chunk depends on the other chunks in the request, would get inconsistent scores from mixed cached and new results.
+
+`ENABLE_RERANK_CACHE` is independent of `ENABLE_LLM_CACHE`. A request still calls the reranker with `top_n` left out for the uncached chunks, so the reply scores all of them; `top_n` and `MIN_RERANK_SCORE` are applied afterwards, as before. Programmatic users set `enable_rerank_cache=True` on `LightRAG`, and can set `rerank_cache_identity` when one rerank function serves several models.
+
 ### Include Chunk Content in References
 
 By default, the `/query` and `/query/stream` endpoints return references with only `reference_id` and `file_path`. For evaluation, debugging, or citation purposes, you can request the actual retrieved chunk content to be included in references.

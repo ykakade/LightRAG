@@ -234,6 +234,7 @@ from lightrag.exceptions import (
 )
 from lightrag.utils import (
     Tokenizer,
+    default_rerank_cache_identity,
     cancellation_was_deferred,
     mark_cancellation_deferred,
     TiktokenTokenizer,
@@ -795,9 +796,16 @@ def _run_sync(
 # extraction cache reachability* in ``docs/design/PurgeRecoveryContract.md``.
 _REFERENCE_CARRYING_CACHE_TYPES: frozenset[str] = frozenset({"extract"})
 
-# The query-answer cache: the only types ``aclear_query_cache`` may delete
+# The query-side cache: the only types ``aclear_query_cache`` may delete
 # outside the destructive reservation. Must stay disjoint from the set above.
-QUERY_CACHE_TYPES: frozenset[str] = frozenset({"query", "keywords"})
+# ``rerank`` rows hold rerank scores keyed by content hashes (see
+# ``enable_rerank_cache``); like ``query`` / ``keywords`` they name no chunk.
+QUERY_CACHE_TYPES: frozenset[str] = frozenset({"query", "keywords", "rerank"})
+
+# What ``aclear_query_cache`` deletes when no type is named: the rows that go
+# stale when the corpus changes. Rerank scores depend only on the query and
+# the chunk text, so new documents never make them stale.
+DEFAULT_QUERY_CACHE_TYPES: frozenset[str] = frozenset({"query", "keywords"})
 
 
 def _real_graph_chunk_ids(source_id: Any) -> list[str]:
@@ -1676,6 +1684,32 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     Declared at the end because field order is public API.
     """
 
+    enable_rerank_cache: bool = field(
+        default_factory=lambda: get_env_value("ENABLE_RERANK_CACHE", False, bool)
+    )
+    """Reuse rerank scores across queries. Default False (``ENABLE_RERANK_CACHE``).
+
+    A score is stored in the LLM response cache storage under the reranker
+    identity, the query text and a hash of the chunk text, so a later query
+    with the same text sends only the chunks it has no score for to the
+    reranker. The rows hold hashes and scores, never chunk text. Only enable
+    it for a pointwise reranker (a cross-encoder such as the bundled Cohere,
+    Jina and Aliyun bindings), whose score for one document does not
+    depend on the other documents in the request. Independent of
+    ``enable_llm_cache``. Clear the rows with
+    ``aclear_query_cache({"rerank"})``. Declared at the end because field
+    order is public API.
+    """
+
+    rerank_cache_identity: str | None = field(default=None)
+    """Names the reranker in rerank cache keys; change it to start a fresh cache.
+
+    None derives it from ``rerank_model_func``: its module and qualified name,
+    plus the ``model`` and ``base_url`` keywords of a ``functools.partial``.
+    Set it when one function serves several models, so their scores are not
+    mixed. LightRAG Server sets it from the rerank binding, model and host.
+    """
+
     def _mark_addon_params_dirty(self) -> None:
         self._addon_params_dirty = True
 
@@ -1945,6 +1979,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # state would be lost silently. A plain function is deep-copied
         # atomically and was never affected, which is why this is easy to miss.
         global_config["kg_extraction_validator"] = self.kg_extraction_validator
+        # The rerank score cache lives in the LLM response cache storage, which
+        # asdict cannot carry either. None (cache off, or before the storage
+        # exists) makes every rerank call go to the reranker.
+        global_config["rerank_cache_storage"] = (
+            getattr(self, "llm_response_cache", None)
+            if self.enable_rerank_cache
+            else None
+        )
         global_config.pop("_addon_params", None)
         global_config.pop("_addon_params_dirty", None)
         global_config.pop("_cached_entity_extraction_use_json", None)
@@ -2241,6 +2283,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # same value to the bundled bindings' clients (see embedding_timeout /
         # rerank_timeout in lightrag.utils) without passing it as an argument.
         if self.rerank_model_func is not None:
+            if self.rerank_cache_identity is None:
+                # Before the queue wrapper hides the function's own name.
+                self.rerank_cache_identity = default_rerank_cache_identity(
+                    self.rerank_model_func
+                )
             self.rerank_model_func = priority_limit_async_func_call(
                 self.rerank_model_max_async,
                 llm_timeout=self.default_rerank_timeout,
@@ -7494,19 +7541,20 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         )
 
     async def aclear_query_cache(
-        self, cache_types: Iterable[str] = QUERY_CACHE_TYPES
+        self, cache_types: Iterable[str] = DEFAULT_QUERY_CACHE_TYPES
     ) -> int:
         """Delete the query-answer cache rows of the given types, in every mode.
 
         Unlike ``aclear_cache`` this needs no pipeline reservation and is safe
-        while documents are being ingested: ``query`` / ``keywords`` rows name
-        no chunk, so nothing references them, and the pipeline never writes or
-        reads them. Extraction rows are never touched.
+        while documents are being ingested: ``query`` / ``keywords`` /
+        ``rerank`` rows name no chunk, so nothing references them, and the
+        pipeline never writes or reads them. Extraction rows are never touched.
 
         Caller contract:
             ``cache_types`` must be a non-empty subset of
             ``QUERY_CACHE_TYPES``; anything else raises ``ValueError`` before
-            any row is deleted.
+            any row is deleted. The default, ``DEFAULT_QUERY_CACHE_TYPES``,
+            leaves the rerank scores, which new documents never make stale.
 
         Returns:
             The number of rows deleted. The deletion is committed when this
@@ -7556,7 +7604,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         logger.info(f"Cleared {deleted} {sorted(types)} query cache rows")
         return deleted
 
-    def clear_query_cache(self, cache_types: Iterable[str] = QUERY_CACHE_TYPES) -> int:
+    def clear_query_cache(
+        self, cache_types: Iterable[str] = DEFAULT_QUERY_CACHE_TYPES
+    ) -> int:
         """Synchronous version of aclear_query_cache."""
         return _run_sync(
             lambda: self.aclear_query_cache(cache_types),

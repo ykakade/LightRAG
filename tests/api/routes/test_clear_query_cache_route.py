@@ -64,8 +64,12 @@ async def _busy_workspace() -> tuple[str, dict]:
 
 @pytest.mark.parametrize(
     ("cache_type", "expected_types"),
-    [(None, ["keywords", "query"]), (["query", "query"], ["query"])],
-    ids=["default-both", "explicit"],
+    [
+        (None, ["keywords", "query"]),
+        (["query", "query"], ["query"]),
+        (["rerank"], ["rerank"]),
+    ],
+    ids=["default-both", "explicit", "rerank-scores"],
 )
 async def test_the_route_clears_the_selected_types_while_the_pipeline_is_busy(
     tmp_path, cache_type, expected_types

@@ -93,6 +93,7 @@ export type LightragStatus = {
     rerank_binding_host?: string | null
     rerank_max_async?: number
     rerank_timeout?: number
+    enable_rerank_cache?: boolean
     summary_language: string
     force_llm_summary_on_merge: boolean
     max_parallel_insert: number

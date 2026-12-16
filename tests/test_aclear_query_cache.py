@@ -44,13 +44,15 @@ _QUERY_ROWS = {
     "naive:query:q2": "query",
     "hybrid:keywords:k1": "keywords",
 }
+# Rerank scores: a query-side type, but not cleared unless named.
+_RERANK_ROWS = {"rerank:rerank:r1": "rerank"}
 _SURVIVING_ROWS = {
     "default:extract:e1": "extract",
     "default:summary:s1": "summary",
     "default:smartheading:h1": "smartheading",
     "default:analysis:a1": "analysis",
 }
-_ALL_ROWS = {**_QUERY_ROWS, **_SURVIVING_ROWS}
+_ALL_ROWS = {**_QUERY_ROWS, **_RERANK_ROWS, **_SURVIVING_ROWS}
 
 
 async def _chunk_commit_lands():
@@ -125,8 +127,9 @@ def test_query_cache_types_carry_no_reference():
     [
         (None, set(_QUERY_ROWS)),
         (["query"], {"mix:query:q1", "naive:query:q2"}),
+        (["rerank"], set(_RERANK_ROWS)),
     ],
-    ids=["default-both", "query-only"],
+    ids=["default-both", "query-only", "rerank-only"],
 )
 async def test_deletes_only_the_selected_rows_and_commits_the_ordered_pair(
     tmp_path, _shared_data, cache_types, deleted_keys

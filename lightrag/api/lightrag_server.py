@@ -2555,6 +2555,7 @@ def create_app(args):
 
     # Configure rerank function based on args.rerank_bindingparameter
     rerank_model_func = None
+    rerank_cache_identity = None
     if args.rerank_binding != "null":
         from lightrag.rerank import (
             cohere_rerank,
@@ -2648,6 +2649,15 @@ def create_app(args):
             return await selected_rerank_func(**kwargs, extra_body=extra_body)
 
         rerank_model_func = server_rerank_func
+        # Names this reranker in rerank cache keys (ENABLE_RERANK_CACHE): a
+        # different binding, model, host or Cohere chunking setting scores
+        # differently, so it must not reuse these scores. Never the API key.
+        rerank_cache_identity = (
+            f"{args.rerank_binding}|model={args.rerank_model}"
+            f"|base_url={args.rerank_binding_host}"
+        )
+        if args.rerank_binding == "cohere" and rerank_enable_chunking:
+            rerank_cache_identity += f"|max_tokens_per_doc={rerank_max_tokens_per_doc}"
         logger.info(
             f"Reranking is enabled: {args.rerank_model or 'default model'} using {args.rerank_binding} provider"
         )
@@ -2711,6 +2721,7 @@ def create_app(args):
             enable_llm_cache=args.enable_llm_cache,
             vlm_process_enable=args.vlm_process_enable,
             rerank_model_func=rerank_model_func,
+            rerank_cache_identity=rerank_cache_identity,
             rerank_model_max_async=args.rerank_max_async,
             default_rerank_timeout=args.rerank_timeout,
             max_parallel_insert=args.max_parallel_insert,
@@ -3211,6 +3222,9 @@ def create_app(args):
                         else None,
                         "rerank_max_async": args.rerank_max_async,
                         "rerank_timeout": args.rerank_timeout,
+                        "enable_rerank_cache": bool(
+                            rerank_model_func is not None and rag.enable_rerank_cache
+                        ),
                         # Environment variable status (requested configuration)
                         "summary_language": args.summary_language,
                         "force_llm_summary_on_merge": args.force_llm_summary_on_merge,

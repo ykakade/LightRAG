@@ -621,7 +621,7 @@ class ClearQueryCacheResponse(BaseModel):
 
     status: Literal["success"] = Field(description="Status of the clear operation")
     deleted: int = Field(description="Number of cache rows deleted")
-    cache_types: list[Literal["query", "keywords"]] = Field(
+    cache_types: list[Literal["query", "keywords", "rerank"]] = Field(
         description="The cache types that were cleared"
     )
     message: str = Field(description="Message describing the operation result")
@@ -6778,13 +6778,16 @@ def create_document_routes(
     )
     async def clear_query_cache(
         cache_type: Annotated[
-            list[Literal["query", "keywords"]] | None,
+            list[Literal["query", "keywords", "rerank"]] | None,
             Query(
                 description=(
-                    "Cache types to clear; repeat the parameter for both. "
-                    "Omitted means both. 'query' holds generated answers and "
-                    "is what goes stale after ingestion; 'keywords' holds the "
-                    "keywords extracted from each query."
+                    "Cache types to clear; repeat the parameter for several. "
+                    "Omitted means 'query' and 'keywords'. 'query' holds "
+                    "generated answers and is what goes stale after "
+                    "ingestion; 'keywords' holds the keywords extracted from "
+                    "each query; 'rerank' holds the rerank scores kept when "
+                    "ENABLE_RERANK_CACHE is on, which ingestion never makes "
+                    "stale (clear them after changing the reranker)."
                 )
             ),
         ] = None,
