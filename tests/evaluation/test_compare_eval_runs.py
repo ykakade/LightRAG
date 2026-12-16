@@ -86,6 +86,8 @@ def test_reordered_cases_are_paired_by_question(tmp_path, candidate_has_ids):
 
     summary = compare(tmp_path, baseline, candidate)
 
+    assert "bootstrap" not in summary
+    assert "delta_ci" not in summary["metrics"]["context_recall"]
     assert summary["identity"] == "question"
     assert summary["paired_cases"] == 2
     recall = summary["metrics"]["context_recall"]
@@ -101,6 +103,39 @@ def test_reordered_cases_are_paired_by_question(tmp_path, candidate_has_ids):
     assert by_case["Second?"]["metrics"]["context_recall"] == pytest.approx(
         {"baseline": 0.6, "candidate": 0.8, "delta": 0.2}
     )
+
+
+def test_bootstrap_resamples_paired_changes_per_metric(tmp_path):
+    baseline = [
+        record(str(i), context_recall=i / 40, ragas_score=i / 10) for i in range(8)
+    ]
+    candidate = [
+        record(str(i), context_recall=i / 8, ragas_score=i / 10 + 0.1) for i in range(8)
+    ]
+    baseline.append(record("partial", context_recall=None, ragas_score=0.5))
+    candidate.append(record("partial", context_recall=1, ragas_score=0.6))
+    options = {"bootstrap_samples": 201, "bootstrap_seed": 17}
+
+    metrics = compare(tmp_path, baseline, candidate[::-1], **options)["metrics"]
+    # Changes 0, 0.1, ..., 0.7. With 201 means the percentile cuts land
+    # exactly on the sixth smallest and sixth largest draws.
+    assert metrics["context_recall"]["delta_ci"] == {"lower": 0.175, "upper": 0.5125}
+    assert metrics["ragas_score"]["delta_ci"] == {"lower": 0.1, "upper": 0.1}
+    assert compare(tmp_path, baseline[::-1], candidate, **options)["metrics"] == metrics
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [("bootstrap_samples", 99), ("bootstrap_samples", 100.5), ("bootstrap_seed", True)],
+)
+def test_invalid_bootstrap_options(tmp_path, option, value):
+    with pytest.raises(module.EvaluationComparisonError, match=option):
+        compare(
+            tmp_path,
+            [record("A")],
+            [record("A")],
+            **{"bootstrap_samples": 100, option: value},
+        )
 
 
 def test_stable_case_ids_disambiguate_duplicate_questions(tmp_path):
@@ -127,7 +162,15 @@ def test_unscored_metric_stays_out_of_the_paired_mean(tmp_path, unscored):
     baseline = [record("q", faithfulness=unscored, context_recall=0.9)]
     candidate = [record("q", faithfulness=0.7, context_recall=0.8)]
 
-    summary = compare(tmp_path, baseline, candidate, max_decline={"faithfulness": 0.1})
+    summary = compare(
+        tmp_path,
+        baseline,
+        candidate,
+        max_decline={"faithfulness": 0.1},
+        bootstrap_samples=100,
+    )
+    assert summary["metrics"]["faithfulness"]["delta_ci"] is None
+    assert summary["metrics"]["context_recall"]["delta_ci"] is None
 
     faithfulness = summary["metrics"]["faithfulness"]
     assert faithfulness["paired_cases"] == 0
@@ -214,8 +257,16 @@ def test_configured_metric_decline_fails_the_comparison(tmp_path):
     ]
 
     summary = compare(
-        tmp_path, baseline, candidate, max_decline={"context_recall": 0.1}
+        tmp_path,
+        baseline,
+        candidate,
+        max_decline={"context_recall": 0.1},
+        bootstrap_samples=100,
     )
+    assert summary["metrics"]["context_recall"]["delta_ci"] == {
+        "lower": -0.2,
+        "upper": -0.2,
+    }
 
     assert summary["passed"] is False
     (violation,) = summary["violations"]
@@ -322,6 +373,10 @@ def test_cli_exit_code_and_summary(
         [
             str(baseline),
             str(candidate),
+            "--bootstrap-samples",
+            "500",
+            "--bootstrap-seed",
+            "42",
             "--max-decline",
             "context_recall=0.1",
             "--output",
@@ -342,5 +397,11 @@ def test_cli_exit_code_and_summary(
         assert captured.out == ""
     else:
         written = json.loads(output.read_text(encoding="utf-8"))
+        assert written["bootstrap"] == {
+            "method": "paired_percentile",
+            "confidence_level": 0.95,
+            "samples": 500,
+            "seed": 42,
+        }
         assert written["passed"] is False
         assert json.loads(captured.out) == written

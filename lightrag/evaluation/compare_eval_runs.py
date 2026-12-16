@@ -15,6 +15,8 @@ Usage:
 import argparse
 import json
 import math
+import random
+import statistics
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Sequence
@@ -196,6 +198,25 @@ def _rounded_metric(value: float | None) -> float | None:
     return None if value is None else round(value, 6)
 
 
+def _bootstrap_delta_ci(
+    pairs: Sequence[tuple[float, float]], samples: int, seed: int
+) -> Dict[str, float] | None:
+    """Return the central 95% percentile interval for the paired mean change."""
+    if len(pairs) < 2:
+        return None
+
+    # Canonical order and a private stream per metric keep estimates stable
+    # when exports are reordered or another metric is added.
+    changes = sorted(after - before for before, after in pairs)
+    rng = random.Random(seed)
+    means = (
+        statistics.fmean(rng.choices(changes, k=len(changes))) for _ in range(samples)
+    )
+    # Forty equal probability bins put the outer cuts at 2.5% and 97.5%.
+    cuts = statistics.quantiles(means, n=40, method="inclusive")
+    return {"lower": round(cuts[0], 6), "upper": round(cuts[-1], 6)}
+
+
 def _normalize_max_decline(
     max_decline: Mapping[str, float] | None,
 ) -> Dict[str, float]:
@@ -222,6 +243,8 @@ def compare_eval_runs(
     max_decline: Mapping[str, float] | None = None,
     max_new_failures: int | None = None,
     allow_case_mismatch: bool = False,
+    bootstrap_samples: int | None = None,
+    bootstrap_seed: int = 0,
 ) -> Dict[str, Any]:
     """Compare two JSON result files written by :class:`RAGEvaluator`.
 
@@ -235,7 +258,23 @@ def compare_eval_runs(
     paired mean, measured to six decimal places. ``max_new_failures`` limits
     the net increase in paired failures. ``allow_case_mismatch`` reports baseline-only
     and candidate-only cases as excluded instead of rejecting the files.
+
+    Set ``bootstrap_samples`` to at least 100 to estimate 95% intervals for
+    mean changes with a reproducible ``bootstrap_seed``. Intervals are null
+    for fewer than two scored pairs and never affect thresholds.
     """
+    if bootstrap_samples is not None:
+        if (
+            isinstance(bootstrap_samples, bool)
+            or not isinstance(bootstrap_samples, int)
+            or bootstrap_samples < 100
+        ):
+            raise EvaluationComparisonError(
+                "bootstrap_samples must be an integer >= 100"
+            )
+        if isinstance(bootstrap_seed, bool) or not isinstance(bootstrap_seed, int):
+            raise EvaluationComparisonError("bootstrap_seed must be an integer")
+
     baseline = _load_comparison_run(baseline_path)
     candidate = _load_comparison_run(candidate_path)
     baseline_source = str(baseline_path)
@@ -353,6 +392,11 @@ def compare_eval_runs(
             "unchanged": unchanged,
         }
 
+        if bootstrap_samples is not None:
+            metric_stats[name]["delta_ci"] = _bootstrap_delta_ci(
+                pairs, bootstrap_samples, bootstrap_seed
+            )
+
     transitions = {
         "success_to_failure": [],
         "failure_to_success": [],
@@ -458,7 +502,7 @@ def compare_eval_runs(
         stats["candidate_mean"] = _rounded_metric(stats["candidate_mean"])
         stats["delta"] = _rounded_metric(stats["delta"])
 
-    return {
+    summary = {
         "baseline": file_summary(baseline, baseline_source),
         "candidate": file_summary(candidate, candidate_source),
         "identity": identity,
@@ -479,6 +523,14 @@ def compare_eval_runs(
         "violations": violations,
         "passed": not violations,
     }
+    if bootstrap_samples is not None:
+        summary["bootstrap"] = {
+            "method": "paired_percentile",
+            "confidence_level": 0.95,
+            "samples": bootstrap_samples,
+            "seed": bootstrap_seed,
+        }
+    return summary
 
 
 def compare_eval_runs_cli(argv: Sequence[str] | None = None) -> int:
@@ -515,6 +567,18 @@ def compare_eval_runs_cli(argv: Sequence[str] | None = None) -> int:
         help="Report baseline-only and candidate-only cases instead of failing",
     )
     parser.add_argument(
+        "--bootstrap-samples",
+        type=int,
+        metavar="N",
+        help="Report paired 95%% bootstrap intervals for mean changes (N >= 100)",
+    )
+    parser.add_argument(
+        "--bootstrap-seed",
+        type=int,
+        default=0,
+        help="Random seed for bootstrap resampling (default: 0)",
+    )
+    parser.add_argument(
         "--output",
         "-o",
         help="Also write the comparison JSON to a file separate from the inputs",
@@ -546,6 +610,8 @@ def compare_eval_runs_cli(argv: Sequence[str] | None = None) -> int:
             max_decline=max_decline,
             max_new_failures=args.max_new_failures,
             allow_case_mismatch=args.allow_case_mismatch,
+            bootstrap_samples=args.bootstrap_samples,
+            bootstrap_seed=args.bootstrap_seed,
         )
     except EvaluationComparisonError as exc:
         print(f"Evaluation comparison failed: {exc}", file=sys.stderr)
