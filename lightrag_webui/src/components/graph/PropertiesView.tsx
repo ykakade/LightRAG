@@ -6,6 +6,7 @@ import Button from '@/components/ui/Button'
 import useLightragGraph from '@/hooks/useLightragGraph'
 import { useTranslation } from 'react-i18next'
 import { GitBranchPlus, Scissors, Lock } from 'lucide-react'
+import RelationshipExplorer, { type Relationship } from './RelationshipExplorer'
 import EditablePropertyRow from './EditablePropertyRow'
 import { getPropertyNameTranslation } from './propertyNames'
 
@@ -19,6 +20,8 @@ const PropertiesView = () => {
   const selectedEdge = useGraphStore.use.selectedEdge()
   const focusedEdge = useGraphStore.use.focusedEdge()
   const graphDataVersion = useGraphStore.use.graphDataVersion()
+  // Expansion mutates the graph in place and publishes updated counts.
+  const graphEdgeCount = useGraphStore.use.graphEdgeCount()
   const pipelineBusy = useBackendState.use.pipelineBusy()
 
   const { currentElement, currentType } = useMemo(() => {
@@ -48,7 +51,7 @@ const PropertiesView = () => {
     }
     return { currentElement: null, currentType: null }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focusedNode, selectedNode, focusedEdge, selectedEdge, graphDataVersion, getNode, getEdge])
+  }, [focusedNode, selectedNode, focusedEdge, selectedEdge, graphDataVersion, graphEdgeCount, getNode, getEdge])
 
   if (!currentElement) {
     return <></>
@@ -65,11 +68,7 @@ const PropertiesView = () => {
 }
 
 type NodeType = RawNodeType & {
-  relationships: {
-    type: string
-    id: string
-    label: string
-  }[]
+  relationships: Relationship[]
 }
 
 type EdgeType = RawEdgeType & {
@@ -79,7 +78,7 @@ type EdgeType = RawEdgeType & {
 
 const refineNodeProperties = (node: RawNodeType): NodeType => {
   const state = useGraphStore.getState()
-  const relationships = []
+  const relationships: Relationship[] = []
 
   if (state.sigmaGraph && state.rawGraph) {
     try {
@@ -105,10 +104,14 @@ const refineNodeProperties = (node: RawNodeType): NodeType => {
 
           const neighbour = state.rawGraph.getNode(neighbourId)
           if (neighbour) {
+            const { keywords, weight } = edge.properties ?? {}
+            const numericWeight = typeof weight === 'string' && weight.trim() ? Number(weight) : weight
             relationships.push({
-              type: 'Neighbour',
+              edgeId,
               id: neighbourId,
-              label: neighbour.properties['entity_id'] ? neighbour.properties['entity_id'] : neighbour.labels.join(', ')
+              label: String(neighbour.properties.entity_id || neighbour.labels.join(', ') || neighbourId),
+              keywords: typeof keywords === 'string' ? keywords.replaceAll('<SEP>', ', ') : '',
+              weight: Number.isFinite(numericWeight) ? numericWeight : undefined
             })
           }
         }
@@ -332,25 +335,7 @@ const NodePropertiesView = ({ node, pipelineBusy }: { node: NodeType; pipelineBu
           })}
       </div>
       {node.relationships.length > 0 && (
-        <>
-          <h3 className="text-md pl-1 font-bold tracking-wide text-emerald-700">
-            {t('graphPanel.propertiesView.node.relationships')}
-          </h3>
-          <div className="bg-primary/5 max-h-96 overflow-auto rounded p-1">
-            {node.relationships.map(({ type, id, label }) => {
-              return (
-                <PropertyRow
-                  key={id}
-                  name={type}
-                  value={label}
-                  onClick={() => {
-                    useGraphStore.getState().setSelectedNode(id, true)
-                  }}
-                />
-              )
-            })}
-          </div>
-        </>
+        <RelationshipExplorer key={node.id} relationships={node.relationships} />
       )}
     </div>
   )

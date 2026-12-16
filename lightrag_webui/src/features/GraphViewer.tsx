@@ -285,7 +285,7 @@ const GraphViewer = () => {
         </div>
 
         {showPropertyPanel && (
-          <div className="absolute top-2 right-2 z-10">
+          <div className="absolute top-2 right-2 z-10 max-h-[calc(100%-1rem)] max-w-[calc(100%-1rem)] overflow-y-auto">
             <PropertiesView />
           </div>
         )}
