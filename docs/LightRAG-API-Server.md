@@ -748,6 +748,48 @@ When using LightRAG for content queries, avoid combining the search process with
 /mix[Use mermaid format for diagrams] Please draw a character relationship diagram for Scrooge
 ```
 
+## OpenAI-Compatible Chat API
+
+LightRAG Server also exposes LightRAG as an OpenAI Chat Completions model, so any OpenAI-compatible client can query it with no proxy in between: the `openai` Python and JavaScript SDKs, LangChain `ChatOpenAI`, LlamaIndex `OpenAILike`, LibreChat, Open WebUI's OpenAI connection and similar tools. Point the client's base URL at `http://<host>:9621/v1` and use the model name `lightrag:latest` (`SIMULATED_MODEL_NAME:SIMULATED_MODEL_TAG`).
+
+| Endpoint | Behavior |
+| --- | --- |
+| `GET /v1/models` | Lists the LightRAG model. |
+| `GET /v1/models/{model}` | Describes the LightRAG model; any other name is 404. |
+| `POST /v1/chat/completions` | Answers with a LightRAG query. `stream: true` sends Server-Sent Events (`chat.completion.chunk` objects, then `data: [DONE]`). |
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:9621/v1", api_key="your-lightrag-api-key")
+reply = client.chat.completions.create(
+    model="lightrag:latest",
+    messages=[
+        {"role": "system", "content": "Answer in one paragraph."},
+        {"role": "user", "content": "What are the main themes of the documents?"},
+    ],
+    extra_body={"mode": "hybrid"},  # optional, LightRAG-specific
+)
+print(reply.choices[0].message.content)
+```
+
+How a request maps onto a LightRAG query:
+
+* The **last message** must have the `user` role and is the query. The earlier `user` and `assistant` messages are the conversation history.
+* **`system` and `developer` messages** become the query's user prompt: they guide how the answer is written, not what is retrieved. On `/bypass` they are the LLM's system prompt.
+* **Query mode**: the [query prefixes](#choose-query-mode-in-chat) of the Ollama interface work here too (`/local`, `/bypass`, `/[instruction]`, ...). Without a prefix, the optional `mode` field picks the mode (`naive`, `local`, `global`, `hybrid`, `mix` or `bypass`); OpenAI SDKs send it through `extra_body`. Without either, the mode is `mix`. A prefix in the message wins over the field.
+* **Content** may be a string or a list of `text` parts. Image parts are refused with **400**.
+* **Ignored fields**: `temperature`, `max_tokens`, `top_p`, `tools` and other generation settings are accepted and ignored. The LLM settings come from the server's configuration.
+* **`finish_reason`** is `length` when the answer was cut at the LLM's output token limit, otherwise `stop`.
+* **Usage** (`usage`, and the final stream chunk when `stream_options.include_usage` is true) is a tiktoken estimate of the client's messages and the answer. It does not count the retrieved context.
+* The input size limits of the Ollama chat route apply: **413** for a request that is too large, **400** for one with the wrong shape.
+* A streaming error is sent as a `data: {"error": {...}}` event, which the OpenAI SDKs raise as an `APIError`.
+* Open WebUI's title and tag generation requests are sent directly to the LLM, as on the Ollama interface.
+
+**Authentication.** The `/v1` routes accept `LIGHTRAG_API_KEY` as `Authorization: Bearer <key>`, which is how OpenAI clients send it, as well as `X-API-Key`. Unlike `/api/*`, `/v1/*` is not in the default `WHITELIST_PATHS`. With an API key, the routes require it. With only `AUTH_ACCOUNTS`, they need a login token as the bearer value. With neither, they are open, and any bearer value is accepted (the OpenAI SDKs do not allow an empty key).
+
+Not supported: `/v1/completions`, `/v1/embeddings`, tool calling, `n > 1` and log probabilities.
+
 ## API Key and Authentication
 
 By default, the LightRAG Server can be accessed without any authentication. We can configure the server with an API Key or account credentials to secure it.

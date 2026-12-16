@@ -684,6 +684,11 @@ def get_combined_auth_dependency(
         # JWT. Nothing to renew: no token was issued for it.
         if accept_bearer_api_key and api_key_matches(token, api_key):
             return
+        # On a fully open server these clients still send a bearer value (the
+        # OpenAI SDKs refuse an empty key). Nothing is protected, so it must
+        # not be rejected as a malformed JWT in step 2.
+        if accept_bearer_api_key and not auth_configured and not api_key_configured:
+            return
 
         # 2. Validate token first if provided in the request (Ensure 401 error if token is invalid)
         # Kept in scope for step 4: in API-key-only mode a valid guest token

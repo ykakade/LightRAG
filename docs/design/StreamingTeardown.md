@@ -1,7 +1,8 @@
 # Streaming response teardown
 
-Applies to the NDJSON streaming routes: `/query/stream` (with and without
-`include_progress`) and the Ollama-compatible `/api/generate` and `/api/chat`.
+Applies to the streaming routes: `/query/stream` (with and without
+`include_progress`), the Ollama-compatible `/api/generate` and `/api/chat`
+(NDJSON) and the OpenAI-compatible `/v1/chat/completions` (Server-Sent Events).
 The helpers live in `lightrag/api/utils_api.py`: `ManagedStreamingResponse`,
 `iter_async_stream`, `make_once_stream_closer` and `close_async_stream`.
 
@@ -40,8 +41,8 @@ Starlette does not clean up behind it:
   during that wait is held until the producer finishes, then re-raised, so a
   cancellation or an `asyncio.timeout()` is never turned into a normal end. A `CancelledError` the upstream raises by itself is
   told apart from one aimed at the consumer; the Ollama routes turn the former
-  into their `"Stream was cancelled by server"` + `done: true` frames and
-  re-raise the latter.
+  into their `"Stream was cancelled by server"` + `done: true` frames (the
+  OpenAI route into an `error` event) and re-raise the latter.
 - Every close goes through `make_once_stream_closer`, so the layers above may
   overlap without closing a stream twice; a second caller waits for the first
   close to finish.
