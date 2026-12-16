@@ -106,6 +106,7 @@ from lightrag.parser.routing import (
     resolve_file_parser_directives,
     resolve_stored_document_parser_engine,
 )
+from lightrag.tracing import span as tracing_span, traced
 from lightrag.utils import (
     get_extract_cache_fence,
     CacheData,
@@ -4551,17 +4552,26 @@ class _PipelineMixin:
                             f"engine {effective_key!r} does not support "
                             f".{suffix_w or '<no suffix>'}: doc_id={doc_id_w}"
                         )
-                parsed_data_w = (
-                    await parser.parse(
-                        ParseContext(
-                            self,
-                            doc_id_w,
-                            file_path_w,
-                            content_data_w,
-                            pipeline_cancel_event=ctx.pipeline_cancel_event,
+                with tracing_span(
+                    "lightrag.document.parse",
+                    {
+                        "lightrag.doc_id": doc_id_w,
+                        "lightrag.file_path": file_path_w,
+                        "lightrag.track_id": getattr(status_doc_w, "track_id", None),
+                        "lightrag.parse.engine": effective_key,
+                    },
+                ):
+                    parsed_data_w = (
+                        await parser.parse(
+                            ParseContext(
+                                self,
+                                doc_id_w,
+                                file_path_w,
+                                content_data_w,
+                                pipeline_cancel_event=ctx.pipeline_cancel_event,
+                            )
                         )
-                    )
-                ).to_dict()
+                    ).to_dict()
 
                 # Mirror parse-stage LLM cache keys before the post-parse
                 # cancellation check. A cancellation flushes completed cache
@@ -4985,6 +4995,14 @@ class _PipelineMixin:
     # Single-document state machine
     # ============================================================
 
+    @traced(
+        "lightrag.document.process",
+        lambda a: {
+            "lightrag.doc_id": a.arguments["doc_id"],
+            "lightrag.file_path": getattr(a.arguments["status_doc"], "file_path", None),
+            "lightrag.track_id": getattr(a.arguments["status_doc"], "track_id", None),
+        },
+    )
     async def process_single_document(
         self,
         *,
@@ -6903,6 +6921,13 @@ class _PipelineMixin:
     # Multimodal / VLM
     # ============================================================
 
+    @traced(
+        "lightrag.document.analyze",
+        lambda a: {
+            "lightrag.doc_id": a.arguments["doc_id"],
+            "lightrag.file_path": a.arguments["file_path"],
+        },
+    )
     async def analyze_multimodal(
         self,
         doc_id: str,

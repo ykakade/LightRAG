@@ -957,6 +957,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # /static/swagger-ui mount). When False all five return 404 (one flag). Any route audit must condition the same set on this flag.
     args.enable_api_docs = get_env_value("ENABLE_API_DOCS", True, bool)
 
+    # Opt-in OpenTelemetry tracing. Exporter, endpoint, sampling and service
+    # name come from the standard OTEL_* variables. See docs/Tracing.md.
+    args.enable_tracing = get_env_value("ENABLE_TRACING", False, bool)
+
     # AI-generated content notice shown under every answer in the two query
     # UIs (the admin /webui retrieval panel and the /workspace query entry).
     # Deployments that must label machine-generated output (a regulatory

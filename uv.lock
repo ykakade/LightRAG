@@ -2341,6 +2341,9 @@ hf-tokenizer = [
 ]
 observability = [
     { name = "langfuse" },
+    { name = "opentelemetry-api" },
+    { name = "opentelemetry-exporter-otlp-proto-http" },
+    { name = "opentelemetry-sdk" },
 ]
 offline = [
     { name = "aioboto3" },
@@ -2557,6 +2560,9 @@ requires-dist = [
     { name = "openai", marker = "extra == 'offline-llm'", specifier = ">=2.0.0,<4.0.0" },
     { name = "openpyxl", marker = "extra == 'api'", specifier = ">=3.0.0,<4.0.0" },
     { name = "opensearch-py", marker = "extra == 'offline-storage'", specifier = ">=3.0.0,<4.0.0" },
+    { name = "opentelemetry-api", marker = "extra == 'observability'", specifier = ">=1.27.0,<2" },
+    { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'observability'", specifier = ">=1.27.0,<2" },
+    { name = "opentelemetry-sdk", marker = "extra == 'observability'", specifier = ">=1.27.0,<2" },
     { name = "packaging" },
     { name = "pandas", specifier = ">=2.0.0,<4.0.0" },
     { name = "pandas", marker = "extra == 'api'", specifier = ">=2.0.0,<4.0.0" },

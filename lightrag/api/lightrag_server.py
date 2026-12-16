@@ -40,6 +40,7 @@ from lightrag.api.utils_api import (
 from lightrag.api.admission_middleware import AdmissionMiddleware
 from lightrag.api.startup_errors import StartupErrorMiddleware
 from lightrag.api.body_limit_middleware import BodyLimitMiddleware, resolve_body_limits
+from lightrag.tracing import TracingMiddleware, configure_tracing, shutdown_tracing
 from .config import (
     global_args,
     normalize_api_prefix,
@@ -1779,6 +1780,10 @@ def create_app(args):
                     "Gunicorn Mode: postpone shared storage finalization to master process"
                 )
 
+            # Flush spans still buffered by the exporter.
+            if tracing_enabled:
+                shutdown_tracing()
+
             # Re-raise a shutdown cancellation only after all cleanup is done.
             if shutdown_cancel is not None:
                 raise shutdown_cancel
@@ -1788,6 +1793,12 @@ def create_app(args):
     # mount. All five must stay conditioned on this one flag (one flag) — a route audit that special-cases only the APIRoutes would
     # diverge from the real route table.
     api_docs_enabled = bool(getattr(args, "enable_api_docs", True))
+
+    # Opt-in OpenTelemetry tracing (ENABLE_TRACING). Configured here, before
+    # any span is opened; False when the SDK is missing, which only warns.
+    tracing_enabled = bool(getattr(args, "enable_tracing", False)) and (
+        configure_tracing(service_name="lightrag-server")
+    )
 
     # Whether the two query UIs label every answer as AI-generated
     # (ENABLE_AI_CONTENT_NOTICE). Deployment-level display configuration, so
@@ -1944,9 +1955,15 @@ def create_app(args):
         allow_methods=["*"],
         allow_headers=["*"],
         expose_headers=[
-            "X-New-Token"
-        ],  # Expose token renewal header for cross-origin requests
+            "X-New-Token",  # Token renewal header for cross-origin requests
+            "X-Trace-Id",  # Set by TracingMiddleware when tracing is on
+        ],
     )
+
+    # Added last so it runs outermost: the server span covers every other
+    # middleware, including refusals from auth, admission and body limits.
+    if tracing_enabled:
+        app.add_middleware(TracingMiddleware)
 
     # Create combined auth dependency for all endpoints
     combined_auth = get_combined_auth_dependency(api_key)

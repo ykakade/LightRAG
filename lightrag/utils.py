@@ -53,6 +53,7 @@ from lightrag.exceptions import (
     EmptyTruncatedResponseError,
     ReasoningOnlyResponseError,
 )
+from lightrag.tracing import traced
 from lightrag.constants import (
     DEFAULT_LOG_MAX_BYTES,
     DEFAULT_LOG_BACKUP_COUNT,
@@ -1651,6 +1652,23 @@ def rerank_timeout(timeout: Any = None) -> Any:
     return provider_timeout(timeout)
 
 
+async def _traced_queue_call(
+    coro: Awaitable[Any],
+    queue_name: str,
+    concurrency_group: str | None,
+    queued_s: float,
+) -> Any:
+    """Await ``coro`` inside a ``lightrag.call`` tracing span.
+
+    Runs as the body of the execution task, which is created in the
+    enqueuer's captured context, so the span nests under the caller's span.
+    """
+    from lightrag.tracing import queue_call_span
+
+    with queue_call_span(queue_name, concurrency_group, queued_s):
+        return await coro
+
+
 def priority_limit_async_func_call(
     max_size: int,
     llm_timeout: float = None,
@@ -2045,7 +2063,15 @@ def priority_limit_async_func_call(
             # own context is copied from ctx (works on
             # Python 3.10, unlike create_task's context=
             # kwarg which needs 3.11+).
-            exec_task = ctx.run(asyncio.ensure_future, func(*args, **kwargs))
+            exec_task = ctx.run(
+                asyncio.ensure_future,
+                _traced_queue_call(
+                    func(*args, **kwargs),
+                    queue_name,
+                    concurrency_group,
+                    asyncio.get_running_loop().time() - task_state.start_time,
+                ),
+            )
 
             # A running call has three cancellation sources: the caller
             # abandoning it, the execution timeout, and the worker being
@@ -8315,6 +8341,14 @@ class TokenTracker:
         return summary
 
 
+@traced(
+    "lightrag.query.rerank",
+    lambda a: {
+        "lightrag.rerank.enabled": a.arguments["enable_rerank"],
+        "lightrag.rerank.documents": len(a.arguments["retrieved_docs"] or ()),
+        "lightrag.rerank.top_n": a.arguments["top_n"],
+    },
+)
 async def apply_rerank_if_enabled(
     query: str,
     retrieved_docs: list[dict],

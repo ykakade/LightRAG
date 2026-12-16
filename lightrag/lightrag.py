@@ -172,6 +172,7 @@ from lightrag.operate import (
     rebuild_knowledge_from_chunks,
     validate_query_doc_ids,
 )
+from lightrag.tracing import query_span_attributes, traced
 from lightrag.utils_pipeline import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
     KG_RECOVERY_WARNINGS_METADATA_KEY,
@@ -6806,6 +6807,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             owning_loop=self._owning_loop,
         )
 
+    @traced(
+        "lightrag.query.data",
+        lambda a: query_span_attributes(a.arguments["param"]),
+    )
     async def aquery_data(
         self,
         query: str,
@@ -7039,6 +7044,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         await self._query_done()
         return final_data
 
+    @traced(
+        "lightrag.query",
+        lambda a: query_span_attributes(a.arguments["param"]),
+    )
     async def aquery_llm(
         self,
         query: str,

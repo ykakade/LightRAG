@@ -19,6 +19,7 @@ from lightrag.exceptions import (
     PipelineCancelledException,
     QueryDocFilterError,
 )
+from lightrag.tracing import query_span_attributes, traced
 from lightrag.utils import (
     logger,
     compute_mdhash_id,
@@ -4057,6 +4058,13 @@ def collect_chunk_kg_refs(
     return rows
 
 
+@traced(
+    "lightrag.document.merge",
+    lambda a: {
+        "lightrag.doc_id": a.arguments["doc_id"],
+        "lightrag.chunk_results": len(a.arguments["chunk_results"] or ()),
+    },
+)
 async def merge_nodes_and_edges(
     chunk_results: list,
     knowledge_graph_inst: BaseGraphStorage,
@@ -4642,6 +4650,10 @@ def _inject_multimodal_records(
                 )
 
 
+@traced(
+    "lightrag.document.extract",
+    lambda a: {"lightrag.chunks": len(a.arguments["chunks"] or ())},
+)
 async def extract_entities(
     chunks: dict[str, TextChunkSchema],
     global_config: dict[str, str],
@@ -5441,6 +5453,9 @@ def _start_retrieval_diagnostics(
     return diagnostics
 
 
+@traced(
+    "lightrag.query.kg", lambda a: query_span_attributes(a.arguments["query_param"])
+)
 async def kg_query(
     query: str,
     knowledge_graph_inst: BaseGraphStorage,
@@ -5805,6 +5820,7 @@ async def kg_query(
         )
 
 
+@traced("lightrag.query.keywords")
 async def get_keywords_from_query(
     query: str,
     query_param: QueryParam,
@@ -7437,6 +7453,7 @@ def _record_kg_retrieval(diagnostics: dict | None, search_result: dict) -> None:
         ]
 
 
+@traced("lightrag.query.context")
 async def _build_query_context(
     query: str,
     ll_keywords: str,
@@ -8308,6 +8325,9 @@ async def naive_query(
 ) -> str | AsyncIterator[str]: ...
 
 
+@traced(
+    "lightrag.query.naive", lambda a: query_span_attributes(a.arguments["query_param"])
+)
 async def naive_query(
     query: str,
     chunks_vdb: BaseVectorStorage,
