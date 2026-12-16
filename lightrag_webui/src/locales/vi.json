@@ -505,6 +505,35 @@
       "disableUserPromptPrefixTooltip": "Không nối lời nhắc đầu ra toàn cục của máy chủ vào trước lời nhắc đầu ra bổ sung ở trên. Bật tùy chọn này để kiểm soát hoàn toàn chỉ dẫn cuối cùng từ đây.",
       "enableRerank": "Bật Xếp Hạng Lại",
       "enableRerankTooltip": "Bật xếp hạng lại cho các đoạn văn bản đã truy xuất. Nếu True nhưng không có mô hình rerank nào được cấu hình, một cảnh báo sẽ được đưa ra. Mặc định là True."
+    },
+    "inspector": {
+      "open": "Kiểm tra truy xuất",
+      "title": "Trình kiểm tra truy xuất",
+      "loading": "Đang truy xuất…",
+      "failed": "Không tải được dữ liệu truy xuất",
+      "mode": "Chế độ: {{mode}}",
+      "entitiesKept": "Thực thể {{kept}} / {{found}}",
+      "relationsKept": "Quan hệ {{kept}} / {{found}}",
+      "chunksKept": "Đoạn văn {{count}}",
+      "rerankOn": "Đã xếp hạng lại",
+      "rerankOff": "Chưa xếp hạng lại",
+      "highLevelKeywords": "Từ khóa cấp cao",
+      "lowLevelKeywords": "Từ khóa cấp thấp",
+      "filterPlaceholder": "Lọc kết quả…",
+      "tabs": {
+        "entities": "Thực thể",
+        "relations": "Quan hệ",
+        "chunks": "Đoạn văn",
+        "references": "Tham chiếu"
+      },
+      "empty": "Không có gì để hiển thị.",
+      "showInGraph": "Hiển thị trong đồ thị",
+      "weight": "trọng số {{weight}}",
+      "showMore": "Xem thêm",
+      "showLess": "Thu gọn",
+      "rerun": "Chạy lại",
+      "copyJson": "Sao chép JSON",
+      "copied": "Đã sao chép dữ liệu truy xuất"
     }
   },
   "pagination": {

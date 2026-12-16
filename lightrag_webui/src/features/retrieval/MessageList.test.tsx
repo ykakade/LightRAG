@@ -107,3 +107,39 @@ describe('message list screen-reader announcement', () => {
     expect(screen.getByRole('status').textContent).toBe('')
   })
 })
+
+describe('retrieval inspector entry', () => {
+  const inspectable = (): MessageWithError[] => {
+    const [question, answer] = conversation(ANSWER)
+    return [question, { ...answer, retrievalRequest: { query: USER_QUESTION, mode: 'mix' } }]
+  }
+  const inspectButtons = () =>
+    screen.queryAllByRole('button', { name: en.retrievePanel.inspector.open }).length
+
+  test('is offered only where the page enables it and the answer recorded its retrieval', async () => {
+    const { rerender } = await act(async () =>
+      renderWithProviders(
+        <MessageList messages={inspectable()} isLoading={false} queryProgress={null} />
+      )
+    )
+    // Off unless the page opts in (the workspace page does not).
+    expect(inspectButtons()).toBe(0)
+
+    rerender(
+      <MessageList messages={inspectable()} isLoading={false} queryProgress={null} canInspectRetrieval />
+    )
+    expect(inspectButtons()).toBe(1)
+
+    // Not while that answer is still being produced.
+    rerender(
+      <MessageList messages={inspectable()} isLoading={true} queryProgress={null} canInspectRetrieval />
+    )
+    expect(inspectButtons()).toBe(0)
+
+    // An answer without a recorded retrieval (bypass, or saved before) has none.
+    rerender(
+      <MessageList messages={conversation(ANSWER)} isLoading={false} queryProgress={null} canInspectRetrieval />
+    )
+    expect(inspectButtons()).toBe(0)
+  })
+})

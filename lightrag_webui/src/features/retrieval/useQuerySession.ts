@@ -14,6 +14,7 @@ import {
 import type { RetrievalHistoryStore } from '@/stores/retrievalHistory'
 import { serializeQueryRequest } from './serializeQueryRequest'
 import { streamErrorChunk } from './streamErrorChunk'
+import { retrievalRequestFor } from './retrievalRequest'
 
 /**
  * Shared query-session controller used by BOTH query pages (`RetrievalView`
@@ -430,6 +431,9 @@ export function useQuerySession({
       // The shared serializer: same snapshot + same history + same question
       // ⇒ identical request body, on both pages.
       const queryParams = serializeQueryRequest(snapshot, query, prevMessages)
+      // Keep the retrieval half of this request on the answer, so the
+      // retrieval inspector can replay it later through /query/data.
+      assistantMessage.retrievalRequest = retrievalRequestFor(queryParams)
 
       // 401 termination flag: when authentication is gone the API layer has
       // already navigated to the entry's unauthenticated route, so the PRD's

@@ -347,6 +347,22 @@ Hiding the admin UI from query users is a UX split, **not** a security boundary:
 
 > **`WHITELIST_PATHS` is written without the prefix.** Its entries are internal route paths, exactly as the routes are declared. The mount prefix is removed before matching, in both forwarding styles, so with `LIGHTRAG_API_PREFIX=/site01` the shipped default `WHITELIST_PATHS=/health,/api/*` is already correct and exempts `/site01/health` as the browser sees it. Writing the browser-visible form (`WHITELIST_PATHS=/site01/health`) matches nothing and makes those paths require authentication.
 
+### Inspecting Retrieval in the WebUI
+
+Each answer in the `/webui` retrieval panel has an **Inspect retrieval** button (a magnifier icon above the copy button). It opens a dialog that shows what retrieval found for that answer, without calling the answering LLM again:
+
+- the query mode, the high-level and low-level keywords the query was split into, how many entities and relations were kept out of how many were found, how many chunks reached the context, and whether the chunks are in reranker order;
+- tabs for the **entities**, **relations**, **chunks** and **references**, with a filter box over the active tab. Long descriptions and chunk text start collapsed and expand in place;
+- **Show in graph** on an entity opens the Knowledge Graph tab on that entity;
+- **Run again** fetches the data again, and **Copy JSON** copies the raw `/query/data` response.
+
+The dialog calls `POST /query/data` with the retrieval parameters that the answer was produced with (`mode`, `top_k`, `chunk_top_k`, the three token budgets and `enable_rerank`). The WebUI stores them with the answer in the browser's chat history, so changing the query settings later does not change what is inspected. Generation-only settings (user prompt, response type, streaming) are not sent, because they do not affect retrieval. Keep in mind:
+
+- The retrieval runs again on the current knowledge base. If documents were added or deleted after the answer, the results can differ from the context the answer used.
+- Keyword extraction uses the LLM. With the LLM cache on (the default), the keywords come from the cache of the original query.
+- Answers in `bypass` mode retrieve nothing, so they have no inspector. Answers saved before this feature existed have no recorded parameters and also have no inspector.
+- The button is only in `/webui`. The `/workspace` query entry does not show it.
+
 ### Launching LightRAG Server with Docker
 
 Using Docker Compose is the most convenient way to deploy and run the LightRAG Server.

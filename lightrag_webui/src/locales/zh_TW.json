@@ -505,6 +505,35 @@
       "maxTotalTokens": "總詞元數上限",
       "maxTotalTokensTooltip": "整個查詢上下文的最大總詞元預算（實體+關係+文檔塊+系統提示）",
       "maxTotalTokensPlaceholder": "輸入 max_total_tokens 值"
+    },
+    "inspector": {
+      "open": "檢查檢索結果",
+      "title": "檢索檢查器",
+      "loading": "正在執行檢索…",
+      "failed": "無法載入檢索資料",
+      "mode": "模式：{{mode}}",
+      "entitiesKept": "實體 {{kept}} / {{found}}",
+      "relationsKept": "關係 {{kept}} / {{found}}",
+      "chunksKept": "文字區塊 {{count}}",
+      "rerankOn": "已重新排序",
+      "rerankOff": "未重新排序",
+      "highLevelKeywords": "高層關鍵字",
+      "lowLevelKeywords": "低層關鍵字",
+      "filterPlaceholder": "篩選結果…",
+      "tabs": {
+        "entities": "實體",
+        "relations": "關係",
+        "chunks": "文字區塊",
+        "references": "參考資料"
+      },
+      "empty": "沒有可顯示的內容。",
+      "showInGraph": "在圖譜中顯示",
+      "weight": "權重 {{weight}}",
+      "showMore": "展開",
+      "showLess": "收合",
+      "rerun": "重新執行",
+      "copyJson": "複製 JSON",
+      "copied": "檢索資料已複製到剪貼簿"
     }
   },
   "pagination": {

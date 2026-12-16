@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { act, cleanup, fireEvent, screen } from '@testing-library/react'
 import * as api from '@/api/lightrag'
-import type { QueryRequest } from '@/api/lightrag'
+import type { QueryDataRequest, QueryRequest } from '@/api/lightrag'
 import { ChatMessage } from '@/components/retrieval/ChatMessage'
 import { createRetrievalHistoryStore } from '@/stores/retrievalHistory'
 import type { RetrievalHistoryStore } from '@/stores/retrievalHistory'
@@ -18,13 +18,14 @@ const settings: QuerySettings = { mode: 'bypass', stream: true, history_turns: 0
 // The query the last Send click started; it settles once the answer is final.
 let pendingQuery: Promise<unknown> = Promise.resolve()
 
-function QuerySession({ historyStore, stream = true }: {
+function QuerySession({ historyStore, stream = true, overrides }: {
   historyStore: RetrievalHistoryStore
   stream?: boolean
+  overrides?: Partial<QuerySettings>
 }) {
   const session = useQuerySession({
     historyStore,
-    getQuerySettingsSnapshot: () => ({ ...settings, stream })
+    getQuerySettingsSnapshot: () => ({ ...settings, stream, ...overrides })
   })
   return (
     <>
@@ -142,6 +143,8 @@ describe('query error persistence', () => {
       expect(screen.queryAllByRole('alert')).toHaveLength(0)
       expect(persistedAssistant().isError === true).toBe(false)
       expect(persistedAssistant().content).toBe(ANSWER)
+      // Bypass retrieves nothing, so there is no retrieval to inspect.
+      expect('retrievalRequest' in persistedAssistant()).toBe(false)
 
       view.unmount()
       querySpy?.mockRestore()
@@ -312,4 +315,39 @@ describe('final render', () => {
       expect(screen.queryAllByText('unfinished reasoning')).toHaveLength(1)
     })
   }
+})
+
+describe('retrieval inspector request', () => {
+  test('an answer keeps the retrieval half of its request, across a reload', async () => {
+    querySpy = spyOn(api, 'queryText').mockResolvedValue({ response: ANSWER })
+    const overrides: Partial<QuerySettings> = {
+      mode: 'local',
+      top_k: 7,
+      chunk_top_k: 3,
+      enable_rerank: false,
+      user_prompt: 'Answer in French'
+    }
+    const view = renderWithProviders(
+      <QuerySession
+        historyStore={createRetrievalHistoryStore(HISTORY_KEY)}
+        stream={false}
+        overrides={overrides}
+      />
+    )
+    await send()
+
+    const expected: QueryDataRequest = {
+      query: 'My question',
+      mode: 'local',
+      top_k: 7,
+      chunk_top_k: 3,
+      enable_rerank: false
+    }
+    // Generation-only fields (user_prompt, stream, history) are not kept.
+    expect(persistedAssistant().retrievalRequest).toEqual(expected)
+
+    view.unmount()
+    const restored = createRetrievalHistoryStore(HISTORY_KEY)
+    expect(restored.getState().history[1].retrievalRequest).toEqual(expected)
+  })
 })

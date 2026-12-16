@@ -505,6 +505,35 @@
       "disableUserPromptPrefixTooltip": "不要将服务端的全局输出提示词拼接到上面的附加输出提示词前面。开启后由此处完全控制最终指令。",
       "enableRerank": "启用重排",
       "enableRerankTooltip": "为检索到的文本块启用重排。如果为True但未配置重排模型，将发出警告。默认为True。"
+    },
+    "inspector": {
+      "open": "检查检索结果",
+      "title": "检索检查器",
+      "loading": "正在执行检索…",
+      "failed": "无法加载检索数据",
+      "mode": "模式：{{mode}}",
+      "entitiesKept": "实体 {{kept}} / {{found}}",
+      "relationsKept": "关系 {{kept}} / {{found}}",
+      "chunksKept": "文本块 {{count}}",
+      "rerankOn": "已重排序",
+      "rerankOff": "未重排序",
+      "highLevelKeywords": "高层关键词",
+      "lowLevelKeywords": "低层关键词",
+      "filterPlaceholder": "筛选结果…",
+      "tabs": {
+        "entities": "实体",
+        "relations": "关系",
+        "chunks": "文本块",
+        "references": "引用"
+      },
+      "empty": "没有可显示的内容。",
+      "showInGraph": "在图谱中显示",
+      "weight": "权重 {{weight}}",
+      "showMore": "展开",
+      "showLess": "收起",
+      "rerun": "重新运行",
+      "copyJson": "复制 JSON",
+      "copied": "检索数据已复制到剪贴板"
     }
   },
   "pagination": {

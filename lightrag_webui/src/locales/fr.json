@@ -505,6 +505,35 @@
       "disableUserPromptPrefixTooltip": "Ne pas placer l'invite de sortie globale du serveur avant l'invite de sortie supplémentaire ci-dessus. Activez cette option pour contrôler entièrement les instructions finales depuis ici.",
       "enableRerank": "Activer le Reclassement",
       "enableRerankTooltip": "Active le reclassement pour les fragments de texte récupérés. Si True mais qu'aucun modèle de reclassement n'est configuré, un avertissement sera émis. True par défaut."
+    },
+    "inspector": {
+      "open": "Inspecter la récupération",
+      "title": "Inspecteur de récupération",
+      "loading": "Récupération en cours…",
+      "failed": "Impossible de charger les données de récupération",
+      "mode": "Mode : {{mode}}",
+      "entitiesKept": "Entités {{kept}} / {{found}}",
+      "relationsKept": "Relations {{kept}} / {{found}}",
+      "chunksKept": "Fragments {{count}}",
+      "rerankOn": "Reclassé",
+      "rerankOff": "Non reclassé",
+      "highLevelKeywords": "Mots-clés de haut niveau",
+      "lowLevelKeywords": "Mots-clés de bas niveau",
+      "filterPlaceholder": "Filtrer les résultats…",
+      "tabs": {
+        "entities": "Entités",
+        "relations": "Relations",
+        "chunks": "Fragments",
+        "references": "Références"
+      },
+      "empty": "Rien à afficher.",
+      "showInGraph": "Afficher dans le graphe",
+      "weight": "poids {{weight}}",
+      "showMore": "Voir plus",
+      "showLess": "Voir moins",
+      "rerun": "Relancer",
+      "copyJson": "Copier le JSON",
+      "copied": "Données de récupération copiées"
     }
   },
   "pagination": {

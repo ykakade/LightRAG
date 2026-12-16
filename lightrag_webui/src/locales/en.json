@@ -505,6 +505,35 @@
       "disableUserPromptPrefixTooltip": "Do not prepend the server's global output prompt to the additional output prompt above. Enable this to control the final instructions entirely from here.",
       "enableRerank": "Enable Rerank",
       "enableRerankTooltip": "Enable reranking for retrieved text chunks. If True but no rerank model is configured, a warning will be issued. Default is True."
+    },
+    "inspector": {
+      "open": "Inspect retrieval",
+      "title": "Retrieval inspector",
+      "loading": "Running retrieval…",
+      "failed": "Could not load the retrieval data",
+      "mode": "Mode: {{mode}}",
+      "entitiesKept": "Entities {{kept}} / {{found}}",
+      "relationsKept": "Relations {{kept}} / {{found}}",
+      "chunksKept": "Chunks {{count}}",
+      "rerankOn": "Reranked",
+      "rerankOff": "Not reranked",
+      "highLevelKeywords": "High-level keywords",
+      "lowLevelKeywords": "Low-level keywords",
+      "filterPlaceholder": "Filter results…",
+      "tabs": {
+        "entities": "Entities",
+        "relations": "Relations",
+        "chunks": "Chunks",
+        "references": "References"
+      },
+      "empty": "Nothing to show.",
+      "showInGraph": "Show in graph",
+      "weight": "weight {{weight}}",
+      "showMore": "Show more",
+      "showLess": "Show less",
+      "rerun": "Run again",
+      "copyJson": "Copy JSON",
+      "copied": "Retrieval data copied to clipboard"
     }
   },
   "pagination": {

@@ -505,6 +505,35 @@
       "disableUserPromptPrefixTooltip": "서버의 전역 출력 프롬프트를 위의 추가 출력 프롬프트 앞에 붙이지 않습니다. 활성화하면 최종 지시문을 여기에서 완전히 제어합니다.",
       "enableRerank": "Rerank 활성화",
       "enableRerankTooltip": "검색된 텍스트 청크에 대해 Rerank를 활성화합니다. True이지만 Rerank 모델이 구성되지 않은 경우 경고가 발생합니다. 기본값은 True입니다."
+    },
+    "inspector": {
+      "open": "검색 결과 검사",
+      "title": "검색 검사기",
+      "loading": "검색 실행 중…",
+      "failed": "검색 데이터를 불러올 수 없습니다",
+      "mode": "모드: {{mode}}",
+      "entitiesKept": "엔티티 {{kept}} / {{found}}",
+      "relationsKept": "관계 {{kept}} / {{found}}",
+      "chunksKept": "청크 {{count}}",
+      "rerankOn": "재정렬됨",
+      "rerankOff": "재정렬 안 됨",
+      "highLevelKeywords": "상위 키워드",
+      "lowLevelKeywords": "하위 키워드",
+      "filterPlaceholder": "결과 필터…",
+      "tabs": {
+        "entities": "엔티티",
+        "relations": "관계",
+        "chunks": "청크",
+        "references": "참조"
+      },
+      "empty": "표시할 항목이 없습니다.",
+      "showInGraph": "그래프에서 보기",
+      "weight": "가중치 {{weight}}",
+      "showMore": "더 보기",
+      "showLess": "접기",
+      "rerun": "다시 실행",
+      "copyJson": "JSON 복사",
+      "copied": "검색 데이터를 클립보드에 복사했습니다"
     }
   },
   "pagination": {

@@ -7,7 +7,7 @@
  * rendering component. `ChatMessage` re-exports it for compatibility.
  */
 
-import type { Message } from '@/api/lightrag'
+import type { Message, QueryDataRequest } from '@/api/lightrag'
 
 export type MessageWithError = Message & {
   id: string // Unique identifier for stable React keys
@@ -34,4 +34,12 @@ export type MessageWithError = Message & {
    * Used to prevent red error text during streaming of incomplete LaTeX formulas.
    */
   latexRendered?: boolean
+  /**
+   * The retrieval parameters this answer was produced with, kept on the
+   * assistant message so the retrieval inspector can replay exactly that
+   * retrieval through `POST /query/data` later, even after the query
+   * settings changed. Absent for bypass-mode answers (no retrieval) and for
+   * answers saved before the inspector existed.
+   */
+  retrievalRequest?: QueryDataRequest
 }

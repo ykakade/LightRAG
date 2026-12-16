@@ -505,6 +505,35 @@
       "disableUserPromptPrefixTooltip": "لا تُضِف موجّه الإخراج العام الخاص بالخادم قبل موجّه الإخراج الإضافي أعلاه. فعّل هذا للتحكم الكامل في التعليمات النهائية من هنا.",
       "enableRerank": "تمكين إعادة الترتيب",
       "enableRerankTooltip": "تمكين إعادة ترتيب أجزاء النص المسترجعة. إذا كان True ولكن لم يتم تكوين نموذج إعادة الترتيب، فسيتم إصدار تحذير. افتراضي True."
+    },
+    "inspector": {
+      "open": "فحص الاسترجاع",
+      "title": "فاحص الاسترجاع",
+      "loading": "جارٍ تنفيذ الاسترجاع…",
+      "failed": "تعذر تحميل بيانات الاسترجاع",
+      "mode": "الوضع: {{mode}}",
+      "entitiesKept": "الكيانات {{kept}} / {{found}}",
+      "relationsKept": "العلاقات {{kept}} / {{found}}",
+      "chunksKept": "المقاطع {{count}}",
+      "rerankOn": "أعيد ترتيبها",
+      "rerankOff": "بدون إعادة ترتيب",
+      "highLevelKeywords": "كلمات مفتاحية عالية المستوى",
+      "lowLevelKeywords": "كلمات مفتاحية منخفضة المستوى",
+      "filterPlaceholder": "تصفية النتائج…",
+      "tabs": {
+        "entities": "الكيانات",
+        "relations": "العلاقات",
+        "chunks": "المقاطع",
+        "references": "المراجع"
+      },
+      "empty": "لا يوجد ما يُعرض.",
+      "showInGraph": "عرض في الرسم البياني",
+      "weight": "الوزن {{weight}}",
+      "showMore": "عرض المزيد",
+      "showLess": "عرض أقل",
+      "rerun": "إعادة التشغيل",
+      "copyJson": "نسخ JSON",
+      "copied": "تم نسخ بيانات الاسترجاع"
     }
   },
   "pagination": {

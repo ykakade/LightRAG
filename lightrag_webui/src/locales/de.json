@@ -505,6 +505,35 @@
       "disableUserPromptPrefixTooltip": "Den globalen Ausgabe-Prompt des Servers nicht vor den obigen zusätzlichen Ausgabe-Prompt setzen. Aktivieren, um die endgültigen Anweisungen vollständig hier zu steuern.",
       "enableRerank": "Rerank aktivieren",
       "enableRerankTooltip": "Reranking für abgerufene Text-Chunks aktivieren. Wenn True, aber kein Rerank-Modell konfiguriert ist, wird eine Warnung ausgegeben. Standard ist True."
+    },
+    "inspector": {
+      "open": "Abruf untersuchen",
+      "title": "Abruf-Inspektor",
+      "loading": "Abruf läuft…",
+      "failed": "Abrufdaten konnten nicht geladen werden",
+      "mode": "Modus: {{mode}}",
+      "entitiesKept": "Entitäten {{kept}} / {{found}}",
+      "relationsKept": "Beziehungen {{kept}} / {{found}}",
+      "chunksKept": "Textblöcke {{count}}",
+      "rerankOn": "Neu gerankt",
+      "rerankOff": "Nicht neu gerankt",
+      "highLevelKeywords": "Übergeordnete Schlüsselwörter",
+      "lowLevelKeywords": "Spezifische Schlüsselwörter",
+      "filterPlaceholder": "Ergebnisse filtern…",
+      "tabs": {
+        "entities": "Entitäten",
+        "relations": "Beziehungen",
+        "chunks": "Textblöcke",
+        "references": "Quellen"
+      },
+      "empty": "Nichts anzuzeigen.",
+      "showInGraph": "Im Graphen zeigen",
+      "weight": "Gewicht {{weight}}",
+      "showMore": "Mehr anzeigen",
+      "showLess": "Weniger anzeigen",
+      "rerun": "Erneut ausführen",
+      "copyJson": "JSON kopieren",
+      "copied": "Abrufdaten in die Zwischenablage kopiert"
     }
   },
   "pagination": {

@@ -69,6 +69,7 @@ export default function RetrievalView() {
           isLoading={session.isLoading}
           queryProgress={session.queryProgress}
           isActive={isRetrievalTabActive}
+          canInspectRetrieval
           emptyState={
             <div className="text-muted-foreground text-lg">
               {t('retrievePanel.retrieval.startPrompt')}

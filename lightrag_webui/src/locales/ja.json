@@ -505,6 +505,35 @@
       "disableUserPromptPrefixTooltip": "サーバーのグローバル出力プロンプトを上記の追加出力プロンプトの前に連結しません。有効にすると、最終的な指示をここで完全に制御できます。",
       "enableRerank": "リランクを有効化",
       "enableRerankTooltip": "取得されたテキストチャンクのリランクを有効にします。Trueに設定してもリランクモデルが設定されていない場合、警告が発行されます。デフォルトはTrueです。"
+    },
+    "inspector": {
+      "open": "検索結果を確認",
+      "title": "検索インスペクター",
+      "loading": "検索を実行中…",
+      "failed": "検索データを読み込めませんでした",
+      "mode": "モード: {{mode}}",
+      "entitiesKept": "エンティティ {{kept}} / {{found}}",
+      "relationsKept": "リレーション {{kept}} / {{found}}",
+      "chunksKept": "チャンク {{count}}",
+      "rerankOn": "リランク済み",
+      "rerankOff": "リランクなし",
+      "highLevelKeywords": "高レベルキーワード",
+      "lowLevelKeywords": "低レベルキーワード",
+      "filterPlaceholder": "結果を絞り込む…",
+      "tabs": {
+        "entities": "エンティティ",
+        "relations": "リレーション",
+        "chunks": "チャンク",
+        "references": "参照"
+      },
+      "empty": "表示する項目がありません。",
+      "showInGraph": "グラフで表示",
+      "weight": "重み {{weight}}",
+      "showMore": "もっと見る",
+      "showLess": "閉じる",
+      "rerun": "再実行",
+      "copyJson": "JSON をコピー",
+      "copied": "検索データをクリップボードにコピーしました"
     }
   },
   "pagination": {

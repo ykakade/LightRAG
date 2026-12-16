@@ -2,7 +2,8 @@ import { ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import Button from '@/components/ui/Button'
 import { ChatMessage } from '@/components/retrieval/ChatMessage'
 import type { MessageWithError } from '@/types/retrieval'
-import { ChevronDownIcon, CopyIcon } from 'lucide-react'
+import { ChevronDownIcon, CopyIcon, SearchCodeIcon } from 'lucide-react'
+import RetrievalInspectorDialog from '@/components/retrieval/RetrievalInspectorDialog'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { copyToClipboard } from '@/utils/clipboard'
@@ -40,6 +41,9 @@ export interface MessageListProps {
   isActive?: boolean
   /** Rendered centered when there are no messages. */
   emptyState?: ReactNode
+  /** Offer the retrieval inspector (`POST /query/data`) on answers that
+   * recorded their retrieval. Off by default; the admin page turns it on. */
+  canInspectRetrieval?: boolean
 }
 
 export default function MessageList({
@@ -47,9 +51,12 @@ export default function MessageList({
   isLoading,
   queryProgress,
   isActive = true,
-  emptyState = null
+  emptyState = null,
+  canInspectRetrieval = false
 }: MessageListProps) {
   const { t } = useTranslation()
+  // The answer whose retrieval the inspector dialog is showing.
+  const [inspected, setInspected] = useState<MessageWithError | null>(null)
 
   // Reference to track if we should follow scroll during streaming (ref for
   // synchronous updates); isFollowing mirrors it for rendering.
@@ -405,16 +412,32 @@ export default function MessageList({
                     }
                   />
                   {message.role === 'assistant' && (
-                    <Button
-                      onClick={() => handleCopyMessage(message)}
-                      className="relative mb-2 size-6 shrink-0 rounded-md opacity-60 transition-opacity after:absolute after:-inset-2.5 after:content-[''] hover:opacity-100"
-                      tooltip={t('retrievePanel.chatMessage.copyTooltip')}
-                      aria-label={t('retrievePanel.chatMessage.copyTooltip')}
-                      variant="ghost"
-                      size="icon"
-                    >
-                      <CopyIcon className="size-4" aria-hidden="true" />
-                    </Button>
+                    <div className="flex shrink-0 flex-col items-center gap-5">
+                      {canInspectRetrieval &&
+                      message.retrievalRequest &&
+                      !(isLoading && idx === messages.length - 1) && (
+                        <Button
+                          onClick={() => setInspected(message)}
+                          className="relative size-6 shrink-0 rounded-md opacity-60 transition-opacity after:absolute after:-inset-2.5 after:content-[''] hover:opacity-100"
+                          tooltip={t('retrievePanel.inspector.open')}
+                          aria-label={t('retrievePanel.inspector.open')}
+                          variant="ghost"
+                          size="icon"
+                        >
+                          <SearchCodeIcon className="size-4" aria-hidden="true" />
+                        </Button>
+                      )}
+                      <Button
+                        onClick={() => handleCopyMessage(message)}
+                        className="relative mb-2 size-6 shrink-0 rounded-md opacity-60 transition-opacity after:absolute after:-inset-2.5 after:content-[''] hover:opacity-100"
+                        tooltip={t('retrievePanel.chatMessage.copyTooltip')}
+                        aria-label={t('retrievePanel.chatMessage.copyTooltip')}
+                        variant="ghost"
+                        size="icon"
+                      >
+                        <CopyIcon className="size-4" aria-hidden="true" />
+                      </Button>
+                    </div>
                   )}
                 </div>
               )
@@ -436,6 +459,17 @@ export default function MessageList({
         >
           <ChevronDownIcon className="size-4" aria-hidden="true" />
         </Button>
+      )}
+      {canInspectRetrieval && inspected && (
+        // Keyed per answer: each inspection starts from a fresh dialog state.
+        <RetrievalInspectorDialog
+          key={inspected.id}
+          open
+          onOpenChange={(open) => {
+            if (!open) setInspected(null)
+          }}
+          request={inspected.retrievalRequest}
+        />
       )}
     </div>
   )

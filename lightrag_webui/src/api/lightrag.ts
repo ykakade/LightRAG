@@ -667,6 +667,90 @@ export const queryText = async (
 }
 
 /**
+ * The retrieval-only subset of a query: the fields that decide what
+ * `POST /query/data` retrieves. Generation-only fields (response type, user
+ * prompt, streaming, history) are left out because the endpoint never calls
+ * the answering LLM.
+ */
+export type QueryDataRequest = Pick<
+  QueryRequest,
+  | 'query'
+  | 'mode'
+  | 'top_k'
+  | 'chunk_top_k'
+  | 'max_entity_tokens'
+  | 'max_relation_tokens'
+  | 'max_total_tokens'
+  | 'enable_rerank'
+>
+
+export type QueryDataEntity = {
+  entity_name: string
+  entity_type?: string
+  description?: string
+  source_id?: string
+  file_path?: string
+  reference_id?: string
+}
+
+export type QueryDataRelationship = {
+  src_id: string
+  tgt_id: string
+  description?: string
+  keywords?: string
+  weight?: number
+  source_id?: string
+  file_path?: string
+  reference_id?: string
+}
+
+export type QueryDataChunk = {
+  content: string
+  file_path?: string
+  chunk_id?: string
+  reference_id?: string
+}
+
+export type QueryDataReference = {
+  reference_id: string
+  file_path: string
+}
+
+/** Response of `POST /query/data`: what retrieval found, without an answer. */
+export type QueryDataResponse = {
+  status: 'success' | 'failure' | string
+  message: string
+  data: {
+    entities?: QueryDataEntity[]
+    relationships?: QueryDataRelationship[]
+    chunks?: QueryDataChunk[]
+    references?: QueryDataReference[]
+  }
+  metadata: {
+    query_mode?: string
+    keywords?: { high_level?: string[]; low_level?: string[] }
+    processing_info?: {
+      total_entities_found?: number
+      total_relations_found?: number
+      entities_after_truncation?: number
+      relations_after_truncation?: number
+      final_chunks_count?: number
+      rerank_applied?: boolean
+    }
+    [key: string]: unknown
+  }
+}
+
+/** Runs retrieval only (no answer generation) and returns the raw results. */
+export const queryData = async (
+  request: QueryDataRequest,
+  signal?: AbortSignal
+): Promise<QueryDataResponse> => {
+  const response = await axiosInstance.post('/query/data', request, { signal })
+  return response.data
+}
+
+/**
  * True when an error originates from the user aborting the request (Stop
  * button) rather than a real failure. Used to suppress error rendering and any
  * auth-failure side effects (e.g. redirecting to login) on user cancellation.
