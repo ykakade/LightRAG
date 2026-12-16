@@ -228,6 +228,16 @@ async def test_rebuild_selects_one_workspace_and_preserves_siblings(
         stats = await tool.run_rebuild_chunks()
         assert not stats[0]["errors"]
         assert stats[0]["prepared"] == 1
+        report = await rb.check_vdb_consistency(
+            tool.graph,
+            tool.entities_vdb,
+            tool.relationships_vdb,
+            text_chunks_kv=tool.text_chunks,
+            chunks_vdb=tool.chunks_vdb,
+            expected_dimension=embedding.embedding_dim,
+        )
+        assert report["consistent"], report
+        assert report["targets"]["chunks"]["vector_audit"]["checked"] == 1
         rows = json.loads(
             (tmp_path / expected / "kv_workspace_config.json").read_text()
         )

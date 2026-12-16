@@ -66,6 +66,7 @@ vectors live in exactly the same embedding space.
 import argparse
 import asyncio
 import functools
+import math
 import os
 import sys
 import pickle
@@ -789,6 +790,37 @@ def _relation_has_vector(edge: dict) -> bool:
     )
 
 
+def _vector_problem(vector: list[float], dimension: int) -> str | None:
+    if len(vector) != dimension:
+        return "wrong_dimension"
+    if not all(math.isfinite(value) for value in vector):
+        return "non_finite"
+    # Squaring components to calculate the norm can underflow for small values.
+    if not any(vector):
+        return "zero_vector"
+    return None
+
+
+async def _audit_vector_batch(vdb, found: dict, audit: dict) -> None:
+    """Check only IDs confirmed by the strict metadata probe."""
+    vectors = await vdb.get_vectors_by_ids(list(found))
+    if not isinstance(vectors, dict) or vectors.keys() - found.keys():
+        raise StorageCapabilityError("invalid_vector_response")
+    for record_id in found:
+        vector = vectors.get(record_id)
+        if not isinstance(vector, list):
+            # Unlike get_by_ids_strict, vector reads can silently omit rows.
+            audit["unavailable"] += 1
+            continue
+        problem = _vector_problem(vector, audit["dimension"])
+        audit["checked"] += 1
+        if problem:
+            audit["invalid"] += 1
+            audit["problems"][problem] += 1
+            if len(audit["examples"]) < MAX_REPORTED_MISSING:
+                audit["examples"].append((record_id, problem))
+
+
 async def check_vdb_consistency(
     graph,
     entities_vdb,
@@ -798,8 +830,14 @@ async def check_vdb_consistency(
     chunks_vdb=None,
     batch_size: int = DEFAULT_BATCH_SIZE,
     incompatible: Dict[str, str] | None = None,
+    expected_dimension: int | None = None,
 ) -> Dict[str, Any]:
     """Read-only diagnosis of each vector target against its source.
+
+    Set ``expected_dimension`` to also read stored vectors in batches. A
+    dimension mismatch, non-finite component or zero vector proves drift.
+    Unavailable vectors alone leave the verdict inconclusive. Run against
+    freshly opened stores, since pending upserts can trigger lazy embedding.
 
     Per target (``entities`` from ``graph.iter_labels``, ``relationships``
     from ``graph.iter_edges``, and ``chunks`` from ``text_chunks_kv.iter_rows``
@@ -808,8 +846,9 @@ async def check_vdb_consistency(
     compared with ``vdb.get_exact_count()``. ``report["targets"][label]
     ["status"]`` is one of:
 
-    * ``consistent`` -- no probe missed and the counts are equal;
-    * ``inconsistent`` -- a probe missed, or the counts differ (a count
+    * ``consistent`` -- all requested probes passed and the counts are equal;
+    * ``inconsistent`` -- a probe missed, a vector failed validation,
+      or the counts differ (a count
       above the source is a vector the source no longer has). Repair is the
       matching rebuild, never an in-place fix;
     * ``inconclusive`` -- a read or the count failed or is unsupported
@@ -832,6 +871,8 @@ async def check_vdb_consistency(
     a ``consistent`` verdict rests on the id assumptions listed under
     *Consistency check* in ``lightrag/tools/README_REBUILD_VDB.md``.
     """
+    if expected_dimension is not None and expected_dimension <= 0:
+        raise ValueError("expected_dimension must be positive")
     incompatible = dict(incompatible or {})
     report: Dict[str, Any] = {"targets": {}, "incompatible": incompatible}
 
@@ -868,6 +909,16 @@ async def check_vdb_consistency(
         elif not getattr(vdb, "persists_vectors", True):
             blocked_status = "not_applicable"
             target.update(status=blocked_status, reason="non_persisting_backend")
+        audit = None
+        if expected_dimension is not None and blocked_status is None:
+            audit = target["vector_audit"] = {
+                "dimension": expected_dimension,
+                "checked": 0,
+                "unavailable": 0,
+                "invalid": 0,
+                "problems": {"wrong_dimension": 0, "non_finite": 0, "zero_vector": 0},
+                "examples": [],
+            }
         try:
             async for source_batch in batches:
                 logical = []
@@ -894,6 +945,8 @@ async def check_vdb_consistency(
                         target["missing"] += 1
                         if len(target["missing_examples"]) < MAX_REPORTED_MISSING:
                             target["missing_examples"].append(display)
+                if audit is not None and found:
+                    await _audit_vector_batch(vdb, found, audit)
             if blocked_status is not None:
                 return
             target["target_count"] = await vdb.get_exact_count()
@@ -903,17 +956,20 @@ async def check_vdb_consistency(
                 target["reason"] = f"{target['reason']}; source count failed: {message}"
                 return
             target["reason"] = message
-            # A miss found before the failure is a positive finding: the
-            # failure cannot make it less true.
-            if target["missing"]:
-                target["status"] = "inconsistent"
-            return
-        target["status"] = (
-            "consistent"
-            if target["missing"] == 0
-            and target["source_count"] == target["target_count"]
-            else "inconsistent"
-        )
+        if audit and audit["unavailable"] and not target["reason"]:
+            target["reason"] = "incomplete_vector_response"
+        # A failed read cannot erase an earlier positive finding.
+        if (
+            target["missing"]
+            or (audit and audit["invalid"])
+            or (
+                target["target_count"] is not None
+                and target["source_count"] != target["target_count"]
+            )
+        ):
+            target["status"] = "inconsistent"
+        elif target["reason"] is None and target["target_count"] is not None:
+            target["status"] = "consistent"
 
     await evaluate(
         "entities",
@@ -1777,6 +1833,17 @@ class RebuildTool:
             )
             reason = f" ({target['reason']})" if target["reason"] else ""
             print(f"    - {label}: {target['status']} [{counts}]{reason}")
+            if audit := target.get("vector_audit"):
+                print(
+                    f"      vectors checked={audit['checked']:,}, "
+                    f"unavailable={audit['unavailable']:,}, invalid={audit['invalid']:,} "
+                    f"(expected dimension={audit['dimension']})"
+                )
+                for problem, count in audit["problems"].items():
+                    if count:
+                        print(f"      {problem}: {count:,}")
+                for record_id, problem in audit["examples"]:
+                    print(f"        {record_id!r}: {problem}")
         if report["consistent"]:
             print(f"\n{BOLD_GREEN}✓ Every applicable target is consistent.{RESET}")
             return
@@ -1832,7 +1899,7 @@ class RebuildTool:
     # Menu actions
     # ------------------------------------------------------------------
 
-    async def run_check(self):
+    async def run_check(self, *, check_vectors: bool = False):
         print("\nRunning consistency check (read queries only; no rebuild)...")
         start = time.time()
         report = await check_vdb_consistency(
@@ -1843,6 +1910,9 @@ class RebuildTool:
             chunks_vdb=self.chunks_vdb,
             batch_size=self.batch_size,
             incompatible=self.incompatible_vdbs,
+            expected_dimension=self.embedding_func.embedding_dim
+            if check_vectors
+            else None,
         )
         self.print_check_report(report)
         print(f"\n(check took {time.time() - start:.1f}s)")
@@ -1948,17 +2018,18 @@ class RebuildTool:
                     print("[4] Rebuild ALL vector storages")
                 else:
                     print("[2-4] (unavailable - embedding requires the api extra)")
+                print("[5] Consistency check including stored vector values (slower)")
                 print("[0] Exit")
 
                 choice = input("\nSelect option: ").strip()
                 if choice == "" or choice == "0":
                     print("\n✓ Exiting")
                     return success
-                if choice == "1":
-                    await self.run_check()
+                if choice in ("1", "5"):
+                    await self.run_check(check_vectors=choice == "5")
                     continue
                 if choice not in ("2", "3", "4"):
-                    print("✗ Invalid choice. Please enter 0, 1, 2, 3 or 4")
+                    print("✗ Invalid choice. Please enter 0, 1, 2, 3, 4 or 5")
                     continue
                 if not self.embedding_available:
                     print(

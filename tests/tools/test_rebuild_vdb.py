@@ -17,7 +17,7 @@ import os
 import pytest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import lightrag.tools.rebuild_vdb as rebuild_vdb
 from lightrag.exceptions import StorageCapabilityError, VectorSpaceMismatchError
@@ -539,8 +539,14 @@ async def test_check_accepts_legacy_reverse_relation_id():
     reverse_id = make_relation_vdb_ids("Bob", "Alice")[1]
     relationships_vdb.records[reverse_id] = {"src_id": "Bob", "tgt_id": "Alice"}
 
-    report = await check_vdb_consistency(graph, entities_vdb, relationships_vdb)
+    relationships_vdb.get_vectors_by_ids = AsyncMock(
+        return_value={reverse_id: [1e-200]}
+    )
+    report = await check_vdb_consistency(
+        graph, entities_vdb, relationships_vdb, expected_dimension=1
+    )
 
+    relationships_vdb.get_vectors_by_ids.assert_awaited_once_with([reverse_id])
     assert report["missing_relations"] == 0
     assert report["consistent"] is True
 
@@ -1145,13 +1151,16 @@ async def test_run_returns_true_on_clean_rebuild(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_run_check_only_exits_true(monkeypatch):
-    tool = _runnable_tool(monkeypatch, iter(["1", "0"]))
+    tool = _runnable_tool(monkeypatch, iter(["1", "5", "0"]))
     tool.setup_storages = AsyncMock(return_value=True)
     tool.embedding_available = False
     tool.run_check = AsyncMock()
 
     assert await tool.run() is True
-    tool.run_check.assert_awaited()
+    assert tool.run_check.await_args_list == [
+        call(check_vectors=False),
+        call(check_vectors=True),
+    ]
     # A check reads only, so cached answers stay valid.
     assert tool.configuration_storage.writers == []
 
@@ -1845,17 +1854,27 @@ async def test_check_relationship_verdict(edges, vdb_pairs, status, counts):
         ("short_probe", "incomplete_probe_response", True, "inconclusive"),
         # A failed strict read raises; without one a miss is unprovable.
         ("strict_read", "does not support strict point reads", True, "inconclusive"),
+        ("vectors", "incomplete_vector_response", True, "inconclusive"),
         ("count", "does not support exact persisted counts", True, "inconclusive"),
         # A miss found before the fault is a positive finding and stands.
         ("count", "does not support exact persisted counts", False, "inconsistent"),
     ],
-    ids=["unidentifiable", "short-probe", "no-strict-read", "count", "miss-then-count"],
+    ids=[
+        "unidentifiable",
+        "short-probe",
+        "no-strict-read",
+        "partial-vectors",
+        "count",
+        "miss-then-count",
+    ],
 )
 async def test_check_read_fault_is_never_consistent(fault, reason, seeded, status):
     entities = MockVDB()
     if seeded:
         entities.records[compute_mdhash_id("Alice", prefix="ent-")] = {}
-    if fault == "get_by_ids":
+    if fault == "vectors":
+        entities.get_vectors_by_ids = AsyncMock(return_value={})
+    elif fault == "get_by_ids":
         entities.get_by_ids_strict = AsyncMock(return_value=[{"content": "no id"}])
     elif fault == "short_probe":
         entities.get_by_ids_strict = AsyncMock(return_value=[])
@@ -1873,7 +1892,10 @@ async def test_check_read_fault_is_never_consistent(fault, reason, seeded, statu
         )
 
     report = await check_vdb_consistency(
-        make_graph(nodes=[node("Alice")]), entities, MockVDB()
+        make_graph(nodes=[node("Alice")]),
+        entities,
+        MockVDB(),
+        expected_dimension=2 if fault == "vectors" else None,
     )
 
     target = report["targets"]["entities"]
@@ -1935,3 +1957,40 @@ async def test_check_reports_a_fresh_chunk_rebuild_consistent():
     assert (target["status"], target["skipped"]) == ("consistent", 2)
     assert (target["source_count"], target["target_count"]) == (1, 1)
     assert kv.page_sizes == [2, 2]
+
+
+@pytest.mark.asyncio
+async def test_check_vector_values_with_matching_ids_and_counts(capsys, monkeypatch):
+    # The same index passes the default check. The deeper probe must retain
+    # evidence across batches without printing all the invalid records.
+    monkeypatch.setattr(rebuild_vdb, "MAX_REPORTED_MISSING", 2)
+    vectors = {"a": [0.0, -0.0], "b": [1.0], "c": [float("nan"), 1.0], "d": [3.0, 4.0]}
+    tool = rebuild_vdb.RebuildTool()
+    tool.graph = make_graph()
+    tool.entities_vdb = MockVDB()
+    tool.relationships_vdb = MockVDB()
+    tool.text_chunks = RowKV({key: {"content": key} for key in vectors})
+    tool.chunks_vdb = MockVDB()
+    tool.chunks_vdb.records = {key: {} for key in vectors}
+    tool.chunks_vdb.get_vectors_by_ids = AsyncMock(
+        side_effect=lambda ids: {key: vectors[key] for key in ids}
+    )
+    tool.embedding_func = SimpleNamespace(embedding_dim=2)
+    tool.batch_size = 2
+
+    await tool.run_check()
+    tool.chunks_vdb.get_vectors_by_ids.assert_not_awaited()
+    assert "chunks: consistent" in capsys.readouterr().out
+
+    await tool.run_check(check_vectors=True)
+    out = capsys.readouterr().out
+    assert tool.chunks_vdb.get_vectors_by_ids.await_args_list == [
+        call(["a", "b"]),
+        call(["c", "d"]),
+    ]
+    assert "chunks: inconsistent [source=4, target=4]" in out
+    assert "checked=4, unavailable=0, invalid=3" in out
+    assert "'a': zero_vector" in out and "'b': wrong_dimension" in out
+    assert "non_finite: 1" in out and "'c':" not in out
+    tool.chunks_vdb.drop.assert_not_awaited()
+    tool.chunks_vdb.upsert.assert_not_awaited()
