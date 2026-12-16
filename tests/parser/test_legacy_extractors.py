@@ -1456,3 +1456,81 @@ def test_extract_text_ipynb_without_any_source_extracts_nothing():
 def test_extract_text_ipynb_rejects_malformed(file_bytes, match):
     with pytest.raises(LegacyExtractionError, match=match):
         extract_text(file_bytes, "ipynb")
+
+
+@pytest.mark.offline
+def test_extract_eml_selects_one_body_without_attached_text():
+    from email.message import EmailMessage
+
+    message = EmailMessage()
+    message.set_content("<p>Duplicate</p>", subtype="html")
+    message.add_alternative("Meeting at noon", cte="base64")
+    message.make_mixed()
+    attached = EmailMessage()
+    attached.set_content("Private notes")
+    attached.add_header("Content-Disposition", "attachment")
+    message.get_payload().insert(0, attached)
+    named = EmailMessage()
+    named.set_content("Spreadsheet")
+    named.set_param("name", "sheet.txt")
+    message.get_payload().insert(0, named)
+
+    assert extract_text(message.as_bytes(), "eml") == "Meeting at noon"
+
+
+@pytest.mark.offline
+def test_extract_eml_falls_back_to_related_html_root():
+    data = b"""Content-Type: multipart/mixed; boundary=mix
+
+--mix
+Content-Type: multipart/alternative; boundary=alt
+
+--alt
+Content-Type: text/plain
+
+
+--alt
+Content-Type: multipart/related; boundary=res; start="<body>"
+
+--res
+Content-Type: text/plain
+Content-ID: <resource>
+
+Private resource
+--res
+Content-Type: text/html
+Content-ID: <body>
+
+<head><title>Metadata</title></head><body><style>p {color:red}</style>
+<p>Q1 &amp; <b>Q2</b></p><script>tracking()</script>
+<div>Next<br>steps<img src="https://example.org/pixel"></div></body>
+--res--
+--alt--
+--mix
+Content-Type: text/plain
+
+Trailing disclaimer
+--mix--
+"""
+    assert extract_text(data, ".eml") == "Q1 & Q2\nNext\nsteps"
+
+
+@pytest.mark.parametrize(
+    ("data", "error"),
+    [
+        (b"not a message", "Malformed email"),
+        (b"Content-Transfer-Encoding: unknown\n\nraw", "Unsupported"),
+        (b"Content-Type: multipart/mixed; boundary=missing\n\nraw", "Malformed email"),
+        (b"Subject: Empty\n\n  ", "no usable"),
+        (
+            b"Subject: Fwd\nContent-Type: message/rfc822\n\nSubject: Secret\n\nprivate",
+            "no usable",
+        ),
+        (b"Content-Type: text/plain; charset=bogus\n\nhello", "charset"),
+        (b"Content-Transfer-Encoding: base64\n\n!!!", "encoding"),
+    ],
+)
+@pytest.mark.offline
+def test_extract_eml_rejects_unusable_messages(data, error):
+    with pytest.raises(LegacyExtractionError, match=error):
+        extract_text(data, "eml")

@@ -274,7 +274,7 @@ For Server deployments, `CUSTOM_CHUNKER=<registered-name>` (or `--custom-chunker
 
 | Engine | Description | Supported file formats (extensions) |
 | --- | --- | --- |
-| `legacy` | Legacy extraction; content is centrally extracted before joining the pipeline | `txt` `md` `mdx` `pdf` `docx` `pptx` `xlsx` `rtf` `tex` `html` `htm` `csv` `json` `xml` `yaml` `yml` `log` `conf` `ini` `properties` `sql` `bat` `sh` `c` `h` `cpp` `hpp` `py` `java` `js` `ts` `swift` `go` `rb` `php` `css` `scss` `less` `ipynb` |
+| `legacy` | Legacy extraction; content is centrally extracted before joining the pipeline | `txt` `md` `mdx` `pdf` `docx` `pptx` `xlsx` `rtf` `tex` `html` `htm` `csv` `json` `xml` `yaml` `yml` `log` `conf` `ini` `properties` `sql` `bat` `sh` `c` `h` `cpp` `hpp` `py` `java` `js` `ts` `swift` `go` `rb` `php` `css` `scss` `less` `ipynb` `eml` |
 | `native` | Built-in intelligent structured content extractor | `docx` `md` `textpack` |
 | `mineru` | External MinerU content extraction engine | `pdf` `docx` `pptx` `xlsx` `png` `jpg` `jpeg` `jp2` `webp` `gif` `bmp` (extensible, see `MINERU_ADDITIONAL_SUFFIXES`) |
 | `docling` | External Docling content extraction engine | `pdf` `docx` `pptx` `xlsx` `md` `html` `xhtml` `png` `jpg` `jpeg` `tiff` `webp` `bmp` (extensible, see `DOCLING_ADDITIONAL_SUFFIXES`) |
@@ -293,6 +293,8 @@ LightRAG caches the parsing results of the `mineru` and `docling` engines locall
 - **It has no raw cache directory**, so `LIGHTRAG_FORCE_REPARSE_*` does not apply to it (§3.7).
 - **Its only configuration knob is `PDF_DECRYPT_PASSWORD`**, the password used to open protected PDFs.
 - **A scanned PDF with no text layer fails hard** rather than producing an empty document. Route such files to `mineru` or `docling`, which can OCR them.
+
+**Email (.eml)** — Upload one saved message per file. The legacy engine includes Subject, From, To, Cc and Date when present. It selects the first usable body, preferring plain text within MIME alternatives and extracting text from HTML when needed. It never fetches remote images. Attachments, named files, embedded messages and other headers (including Bcc) are excluded from the extracted text. Quoted replies and signatures in the body remain searchable. The original file still contains all of its parts. Messages without a usable body fail at the parse stage.
 
 ### 3.3 Using the Native File Parsing Engine
 

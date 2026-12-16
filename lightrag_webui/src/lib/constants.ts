@@ -92,6 +92,7 @@ export const supportedFileTypes = {
     '.less', // # Less
     '.ipynb' // # Jupyter Notebook
   ],
+  'message/rfc822': ['.eml'],
   'application/pdf': ['.pdf'],
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
   'application/vnd.openxmlformats-officedocument.presentationml.presentation': ['.pptx'],

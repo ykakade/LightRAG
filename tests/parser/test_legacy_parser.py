@@ -47,20 +47,38 @@ def _ctx(rag, source_path):
     return ParseContext(rag, "doc-legacy", str(source_path), {})
 
 
-async def test_legacy_parse_txt_persists_and_archives(tmp_path, archived):
-    source = tmp_path / "notes.txt"
-    source.write_text("plain text body", encoding="utf-8")
+@pytest.mark.parametrize(
+    ("filename", "data", "expected"),
+    [
+        ("notes.txt", b"plain text body", "plain text body"),
+        (
+            "review.EML",
+            b"From: Alex <alex@example.org>\r\n"
+            b"Subject: =?utf-8?B?Q2Fmw6k=?=\r\n"
+            b"To: Jo <jo@example.org>\r\n"
+            b"Bcc: secret@example.org\r\nReceived: private relay\r\n"
+            b"Content-Type: text/plain; charset=iso-8859-1\r\n"
+            b"Content-Transfer-Encoding: quoted-printable\r\n\r\nR=E9sum=E9",
+            "Subject: Café\nFrom: Alex <alex@example.org>\nTo: Jo <jo@example.org>\n\nRésumé",
+        ),
+    ],
+)
+async def test_legacy_parse_persists_and_archives(
+    tmp_path, archived, filename, data, expected
+):
+    source = tmp_path / filename
+    source.write_bytes(data)
     rag = _FakeRag()
 
     result = await LegacyParser().parse(_ctx(rag, source))
 
     assert result.parse_format == FULL_DOCS_FORMAT_RAW
-    assert result.content == "plain text body"
+    assert result.content == expected
     assert result.parse_engine == "legacy"
     assert result.blocks_path == ""
     doc_id, payload = rag.persisted[0]
     assert doc_id == "doc-legacy"
-    assert payload["content"] == "plain text body"
+    assert payload["content"] == expected
     assert payload["parse_format"] == FULL_DOCS_FORMAT_RAW
     assert archived == [str(source)]
     # to_dict stays byte-compatible: no spurious skip/warning keys.
