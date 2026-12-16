@@ -10,6 +10,7 @@ import logging
 import re
 import json_repair
 from typing import Any, AsyncIterator, overload, Literal, Callable, Awaitable
+from collections.abc import Iterable, Sequence
 from collections import Counter, defaultdict
 
 from lightrag.config_store import CORPUS_VERSION_EMPTY, read_corpus_version
@@ -5529,6 +5530,15 @@ async def kg_query(
     ll_keywords_str = ", ".join(ll_keywords) if ll_keywords else ""
     hl_keywords_str = ", ".join(hl_keywords) if hl_keywords else ""
 
+    # The keywords the entity store is searched with: the low-level ones, or
+    # the high-level ones when the empty-low-level fallback applies.
+    exact_entity_names = (
+        _exact_entity_names(ll_keywords or hl_keywords)
+        if query_param.exact_entity_match
+        and query_param.mode in ("local", "hybrid", "mix")
+        else []
+    )
+
     # Build query context (unified interface)
     context_result = await _build_query_context(
         query,
@@ -5545,6 +5555,7 @@ async def kg_query(
         # will actually render below, not the default one.
         system_prompt=system_prompt,
         user_prompt_prefix=global_config.get("user_prompt_prefix", ""),
+        exact_entity_names=exact_entity_names,
     )
 
     if context_result is None:
@@ -5694,6 +5705,10 @@ async def kg_query(
         # store's context, so it must miss; every other entry keeps hitting,
         # which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
         *(("\n<kg_keyword_fallback>\n", keyword_fallback) if keyword_fallback else ()),
+        # Present only when the option is on, so every existing entry keeps
+        # hitting. The flag, not the matched names: the keywords above already
+        # determine which names are looked up.
+        *(("\n<exact_entity_match>\n",) if query_param.exact_entity_match else ()),
         # Read from `retrieval_config`, the dict the chunk processing reads.
         *_rerank_cache_key(
             context_result.raw_data.get("metadata", {})
@@ -6384,10 +6399,14 @@ async def _perform_kg_search(
     query_param: QueryParam,
     chunks_vdb: BaseVectorStorage = None,
     progress_callback: ProgressCallback | None = None,
+    exact_entity_names: Sequence[str] = (),
 ) -> dict[str, Any]:
     """
     Pure search logic that retrieves raw entities, relations, and vector chunks.
     No token truncation or formatting - just raw search results.
+
+    ``exact_entity_names`` go to the entity search (see ``_get_node_data``);
+    the result's ``exact_entity_matches`` lists those that were found.
     """
 
     # Pre-compute embeddings needed by the selected mode in a single batch call.
@@ -6465,6 +6484,7 @@ async def _perform_kg_search(
                 entities_vdb,
                 query_param,
                 query_embedding=ll_embedding,
+                exact_names=exact_entity_names,
             )
         )
     if relation_query:
@@ -6566,12 +6586,16 @@ async def _perform_kg_search(
         f"Raw search results: {len(final_entities)} entities, {len(final_relations)} relations, {len(vector_chunks)} vector chunks"
     )
 
+    local_names = {entity.get("entity_name") for entity in local_entities}
     return {
         "final_entities": final_entities,
         "final_relations": final_relations,
         "vector_chunks": vector_chunks,
         "chunk_tracking": chunk_tracking,
         "query_embedding": query_embedding,
+        "exact_entity_matches": [
+            name for name in exact_entity_names if name in local_names
+        ],
     }
 
 
@@ -7421,6 +7445,7 @@ async def _build_query_context(
     progress_callback: ProgressCallback | None = None,
     system_prompt: str | None = None,
     user_prompt_prefix: str | None = None,
+    exact_entity_names: Sequence[str] = (),
 ) -> QueryContextResult | None:
     """
     Main query context building function using the new 4-stage architecture:
@@ -7445,6 +7470,7 @@ async def _build_query_context(
         query_param,
         chunks_vdb,
         progress_callback=progress_callback,
+        exact_entity_names=exact_entity_names,
     )
 
     if not search_result["final_entities"] and not search_result["final_relations"]:
@@ -7538,6 +7564,10 @@ async def _build_query_context(
 
     if diagnostics is not None:
         raw_data["metadata"]["retrieval_diagnostics"] = diagnostics
+    if query_param.exact_entity_match:
+        raw_data["metadata"]["exact_entity_matches"] = list(
+            search_result.get("exact_entity_matches", [])
+        )
 
     # update, not assign: _build_context_str already set "rerank_applied".
     raw_data["metadata"].setdefault("processing_info", {}).update(
@@ -7565,13 +7595,34 @@ async def _build_query_context(
     return QueryContextResult(context=context, raw_data=raw_data)
 
 
+def _exact_entity_names(keywords: Iterable[str]) -> list[str]:
+    """Keywords as graph entity names: normalized, nonblank, first-seen order.
+
+    Uses ``normalize_entity_name``, the rule extraction names nodes with, so a
+    keyword spelled the way an entity was extracted finds that node.
+    """
+    names: dict[str, None] = {}
+    for keyword in keywords:
+        name = normalize_entity_name(str(keyword))
+        if name and name.strip():
+            names[name] = None
+    return list(names)
+
+
 async def _get_node_data(
     query: str,
     knowledge_graph_inst: BaseGraphStorage,
     entities_vdb: BaseVectorStorage,
     query_param: QueryParam,
     query_embedding=None,
+    exact_names: Sequence[str] = (),
 ):
+    """Entities for the local branch: vector hits, plus exact-name hits.
+
+    ``exact_names`` (from ``_exact_entity_names``) are read in the same graph
+    batch as the vector hits; those that exist rank first, in keyword order,
+    and the merged list keeps ``top_k`` entities. Empty: vector hits only.
+    """
     logger.info(
         f"Query nodes: {query} (top_k:{query_param.top_k}, cosine:{entities_vdb.cosine_better_than_threshold})"
     )
@@ -7580,34 +7631,46 @@ async def _get_node_data(
         query, top_k=query_param.top_k, query_embedding=query_embedding
     )
 
-    if not len(results):
+    if not len(results) and not exact_names:
         return [], []
 
     # Extract all entity IDs from your results list
-    node_ids = [r["entity_name"] for r in results]
+    vector_ids = [r["entity_name"] for r in results]
+    # One read covers both sources; a name already among the vector hits is
+    # read once.
+    read_ids = (
+        list(dict.fromkeys([*exact_names, *vector_ids])) if exact_names else vector_ids
+    )
 
     # Neither read may outlive the local branch if the other fails.
-    nodes = asyncio.create_task(knowledge_graph_inst.get_nodes_batch(node_ids))
-    degrees = asyncio.create_task(knowledge_graph_inst.node_degrees_batch(node_ids))
+    nodes = asyncio.create_task(knowledge_graph_inst.get_nodes_batch(read_ids))
+    degrees = asyncio.create_task(knowledge_graph_inst.node_degrees_batch(read_ids))
     await wait_tasks_with_drain([nodes, degrees], context="local graph reads")
     nodes_dict, degrees_dict = nodes.result(), degrees.result()
 
-    # Now, if you need the node data and degree in order:
-    node_datas = [nodes_dict.get(nid) for nid in node_ids]
-    node_degrees = [degrees_dict.get(nid, 0) for nid in node_ids]
-
-    if not all([n is not None for n in node_datas]):
+    # A vector hit names a node that must exist; an exact-name candidate is a
+    # guess, so its absence is expected and not a storage problem.
+    if not all(nodes_dict.get(nid) is not None for nid in vector_ids):
         logger.warning("Some nodes are missing, maybe the storage is damaged")
+
+    created_at = {r["entity_name"]: r.get("created_at") for r in results}
+    if exact_names:
+        matched = [name for name in exact_names if nodes_dict.get(name) is not None]
+        ordered_ids = list(dict.fromkeys([*matched, *vector_ids]))[: query_param.top_k]
+        if matched:
+            logger.info(f"Exact entity-name matches: {matched}")
+    else:
+        ordered_ids = vector_ids
 
     node_datas = [
         {
-            **n,
-            "entity_name": k["entity_name"],
-            "rank": d,
-            "created_at": k.get("created_at"),
+            **nodes_dict[nid],
+            "entity_name": nid,
+            "rank": degrees_dict.get(nid, 0),
+            "created_at": created_at.get(nid, nodes_dict[nid].get("created_at")),
         }
-        for k, n, d in zip(results, node_datas, node_degrees)
-        if n is not None
+        for nid in ordered_ids
+        if nodes_dict.get(nid) is not None
     ]
 
     use_relations = await _find_most_related_edges_from_entities(

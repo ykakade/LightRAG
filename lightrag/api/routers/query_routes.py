@@ -171,6 +171,11 @@ class QueryRequest(BaseModel):
         description="If True, /query/data adds metadata.retrieval_diagnostics: the chunk IDs that survive each retrieval stage of this same query (merged, after_rerank_top_n, after_rerank, after_top_k, after_token_truncation, final_context). A stage missing from the object was not reached; an empty list means it ran and kept nothing. Only /query/data returns it; /query and /query/stream accept the field but never return the diagnostics. Costs no extra retrieval or LLM call.",
     )
 
+    exact_entity_match: Optional[bool] = Field(
+        default=None,
+        description="If True, the entity search of local, hybrid and mix mode also looks up its keywords as exact entity names (normalized like extracted names, case-sensitive); entities found that way rank first, within top_k. /query/data lists them in metadata.exact_entity_matches. Costs no extra embedding or LLM call. Default: QUERY_EXACT_ENTITY_MATCH (false).",
+    )
+
     include_progress: Optional[bool] = Field(
         default=False,
         description="If True, emits retrieval pipeline progress events (e.g. "

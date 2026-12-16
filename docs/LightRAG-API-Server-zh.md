@@ -1301,6 +1301,26 @@ RERANK_BY_DEFAULT=False
 - 只有 `/query/data` 会返回诊断信息。`/query` 和 `/query/stream` 接受该字段，但不返回。
 - 在 `naive` 模式以及 `mix` 的向量部分，向量检索本身最多返回 `chunk_top_k` 个 chunk，排在该上限之外的 chunk 不会出现在任何阶段中。
 
+### 实体名精确匹配
+
+在 `local`、`hybrid` 和 `mix` 模式下，实体检索把低层关键词合并成一个字符串，只做一次向量检索。查询中提到多个实体，或实体名很短、像代码（`ISO 27001`、`CVE-2024-3094`、产品编号）时，图中以该名称存在的实体可能检索不到。
+
+`/query`、`/query/stream` 和 `/query/data` 接受可选参数 `exact_entity_match`，默认值取自 `QUERY_EXACT_ENTITY_MATCH`（`false`）。设为 `true` 时，实体检索所用的每个关键词（低层关键词；没有低层关键词时为高层关键词）还会作为实体名直接查找：
+
+- 关键词按抽取实体名时的同一规则规范化，因此与抽取时写法相同的关键词能找到该实体。匹配是精确且区分大小写的：`acme corp` 找不到 `Acme Corp`。
+- 这些名称与向量命中在同一次图批量读取中读取，不增加 embedding 调用、LLM 调用或额外往返。
+- 按名称找到的实体排在前面（按关键词顺序），其后是向量命中，去重后最多保留 `top_k` 个实体。之后照常选取它们的关系和 chunk。
+- `/query/data` 在 `metadata.exact_entity_matches` 中列出按名称找到的实体。
+- 答案缓存区分开启和关闭该选项的请求；关闭时使用与以前相同的缓存条目。
+
+```json
+{
+  "query": "CVE-2024-3094 与 xz-utils 有什么关系？",
+  "mode": "mix",
+  "exact_entity_match": true
+}
+```
+
 ### 按文档限定查询
 
 `/query`、`/query/stream` 和 `/query/data` 接受可选的 `doc_ids` 列表（最多 1000 个 id）。在 `"mode": "naive"` 下，向量检索只读取这些文档的 chunk，并返回所选文档自身最相近的 `chunk_top_k` 个 chunk。

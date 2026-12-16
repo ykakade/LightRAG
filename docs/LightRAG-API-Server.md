@@ -1364,6 +1364,26 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 - Only `/query/data` returns the diagnostics. `/query` and `/query/stream` accept the field but do not return them.
 - In `naive` mode and for the vector part of `mix`, vector search itself returns at most `chunk_top_k` chunks, so chunks ranked below that limit never appear in any stage.
 
+### Exact Entity-Name Match
+
+In `local`, `hybrid` and `mix` mode the entity search embeds the low-level keywords as one string and runs one vector search. A query that names several entities, or a short or code-like name (`ISO 27001`, `CVE-2024-3094`, a product code), can then miss an entity that exists in the graph under exactly that name.
+
+`/query`, `/query/stream` and `/query/data` accept an optional `exact_entity_match` flag. The default comes from `QUERY_EXACT_ENTITY_MATCH` (`false`). When it is `true`, each keyword the entity store is searched with (the low-level keywords, or the high-level ones when there are no low-level ones) is also looked up as an entity name:
+
+- The keyword is normalized with the same rule that extraction uses to name entities, so a keyword spelled the way the entity was extracted finds it. The match is exact and case-sensitive: `acme corp` does not find `Acme Corp`.
+- The names are read in the same graph batch as the vector hits, so the option adds no embedding call, no LLM call and no extra round-trip.
+- Entities found by name come first, in keyword order, then the vector hits, without duplicates. The list still holds at most `top_k` entities. Their relations and chunks are then selected as usual.
+- `/query/data` lists the entities found by name in `metadata.exact_entity_matches`.
+- The answer cache keeps requests with the option on and off apart. Requests with the option off use the same cache entries as before.
+
+```json
+{
+  "query": "How is CVE-2024-3094 related to xz-utils?",
+  "mode": "mix",
+  "exact_entity_match": true
+}
+```
+
 ### Restricting a Query to Documents
 
 `/query`, `/query/stream` and `/query/data` accept an optional `doc_ids` list (at most 1000 ids). With `"mode": "naive"`, the vector search reads only the chunks of those documents and returns the selection's own `chunk_top_k` nearest chunks.

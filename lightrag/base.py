@@ -229,6 +229,19 @@ class QueryParam:
     retrieved, and workspaces remain the isolation mechanism.
     """
 
+    # Declared last for the same reason as ``disable_user_prompt_prefix``.
+    exact_entity_match: bool = get_env_value("QUERY_EXACT_ENTITY_MATCH", False, bool)
+    """Also look up the entity-search keywords as exact entity names.
+
+    Applies to ``local``, ``hybrid`` and ``mix``. Each keyword the entity store
+    is searched with is normalized with ``normalize_entity_name`` (the rule
+    extraction names graph nodes with); the names that exist in the graph are
+    read in the same batch as the vector hits and rank first, still within
+    ``top_k``. The match is exact and case-sensitive. ``/query/data`` lists
+    them in ``metadata.exact_entity_matches``. Default False: retrieval and the
+    answer-cache key are unchanged.
+    """
+
 
 @dataclass
 class StorageNameSpace(ABC):

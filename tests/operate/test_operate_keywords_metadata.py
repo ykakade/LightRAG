@@ -99,3 +99,67 @@ async def test_keyword_lists_are_searched_and_reported_whole(
         "high_level": high_level,
         "low_level": low_level,
     }
+
+
+@pytest.mark.parametrize(
+    "mode, low_level, enabled, looked_up",
+    [
+        pytest.param("hybrid", ["Hamilton  Fish"], True, ["Hamilton Fish"], id="ll"),
+        # No low-level keywords: the entity store is searched with the
+        # high-level ones, so those are the names looked up.
+        pytest.param("local", [], True, ["Treaty of Washington"], id="hl-fallback"),
+        pytest.param(
+            "global", ["Hamilton Fish"], True, [], id="global-no-entity-search"
+        ),
+        pytest.param("hybrid", ["Hamilton Fish"], False, [], id="off"),
+    ],
+)
+async def test_exact_entity_match_looks_up_the_entity_search_keywords(
+    monkeypatch, mode, low_level, enabled, looked_up
+):
+    config = {
+        "tokenizer": Tokenizer("characters", _Characters()),
+        "role_llm_funcs": {"query": AsyncMock(), "keyword": AsyncMock()},
+    }
+    search = {
+        "final_entities": [
+            {
+                "entity_name": "Hamilton Fish",
+                "entity_type": "person",
+                "description": "Secretary of State",
+                "source_id": "chunk-1",
+            }
+        ],
+        "final_relations": [],
+        "vector_chunks": [],
+        "chunk_tracking": {},
+        "query_embedding": None,
+        "exact_entity_matches": ["Hamilton Fish"],
+    }
+    search_store = AsyncMock(return_value=search)
+    monkeypatch.setattr(operate, "_perform_kg_search", search_store)
+    monkeypatch.setattr(operate, "_merge_all_chunks", AsyncMock(return_value=[]))
+
+    result = await operate.kg_query(
+        "Who negotiated the treaty?",
+        None,
+        None,
+        None,
+        SimpleNamespace(global_config=config),
+        QueryParam(
+            mode=mode,
+            only_need_context=True,
+            enable_rerank=False,
+            hl_keywords=["Treaty of Washington"],
+            ll_keywords=low_level,
+            exact_entity_match=enabled,
+        ),
+        config,
+    )
+
+    assert search_store.await_args.kwargs["exact_entity_names"] == looked_up
+    metadata = result.raw_data["metadata"]
+    if enabled:
+        assert metadata["exact_entity_matches"] == ["Hamilton Fish"]
+    else:
+        assert "exact_entity_matches" not in metadata
