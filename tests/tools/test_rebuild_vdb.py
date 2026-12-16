@@ -1935,3 +1935,212 @@ async def test_check_reports_a_fresh_chunk_rebuild_consistent():
     assert (target["status"], target["skipped"]) == ("consistent", 2)
     assert (target["source_count"], target["target_count"]) == (1, 1)
     assert kv.page_sizes == [2, 2]
+
+
+# ---------------------------------------------------------------------------
+# Stored-vector reuse (--reuse-vectors / --reuse-vectors-from)
+# ---------------------------------------------------------------------------
+
+
+def _counting_embedding(dim=8):
+    """Embedding whose vector encodes the text length, plus the texts it saw."""
+    import numpy as np
+
+    from lightrag.utils import EmbeddingFunc
+
+    seen: list[str] = []
+
+    async def embed(texts, **_kwargs):
+        seen.extend(texts)
+        return np.array(
+            [[float(len(text)), *range(1, dim)] for text in texts], dtype=np.float32
+        )
+
+    return EmbeddingFunc(embedding_dim=dim, func=embed, model_name="reuse-model"), seen
+
+
+def _nano_chunks(tmp_path, workspace, embedding_func):
+    from lightrag.kg.nano_vector_db_impl import NanoVectorDBStorage
+
+    return NanoVectorDBStorage(
+        namespace=NameSpace.VECTOR_STORE_CHUNKS,
+        workspace=workspace,
+        global_config={
+            "working_dir": str(tmp_path),
+            "embedding_batch_num": 10,
+            "vector_db_storage_cls_kwargs": {"cosine_better_than_threshold": 0.2},
+        },
+        embedding_func=embedding_func,
+        meta_fields={"full_doc_id", "content", "file_path"},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["other_backend", "target_itself"])
+async def test_rebuild_reuses_stored_vectors_for_unchanged_content(tmp_path, source):
+    """Only records whose stored content changed or is absent reach the
+    embedder; the rest keep the vector the source stored, across several
+    batches and flushes of a deferred-embedding target."""
+    from lightrag.kg.shared_storage import initialize_share_data
+
+    initialize_share_data(workers=1)
+    embedding, seen = _counting_embedding()
+    rows = {f"c{i}": {"content": f"text {i}", "full_doc_id": "d"} for i in range(25)}
+    old = _nano_chunks(tmp_path, "old", embedding)
+    target = _nano_chunks(tmp_path, "new", embedding)
+    seeded = old if source == "other_backend" else target
+    for storage in (old, target):
+        await storage.initialize()
+    await seeded.upsert(rows)
+    await seeded.index_done_callback()
+    stored = await seeded.get_vectors_by_ids(["c5"])
+    seen.clear()
+
+    current = {key: dict(value) for key, value in rows.items()}
+    current["c3"]["content"] = "edited three"  # stale stored copy
+    current["c-new"] = {"content": "brand new chunk", "full_doc_id": "d"}
+
+    stats = await rebuild_chunks_vdb(
+        RowKV(current), target, batch_size=4, reuse_from=seeded
+    )
+
+    assert stats["errors"] == []
+    assert stats["rebuilt"] == 26
+    assert sorted(seen) == ["brand new chunk", "edited three"]
+    assert stats["reuse"]["vectors_reused"] == 24
+    assert stats["reuse"]["vectors_embedded"] == 2
+    assert stats["reuse"]["stale"] == 1
+    vectors = await target.get_vectors_by_ids(["c5", "c3", "c-new"])
+    assert vectors["c5"] == stored["c5"]
+    assert vectors["c3"][0] == len("edited three")
+    assert vectors["c-new"][0] == len("brand new chunk")
+    # The target's own embedding function is restored once the rebuild ends.
+    assert target.embedding_func is embedding
+
+
+class _ReuseSource:
+    def __init__(self, rows, vectors, strict=True):
+        self.rows, self.vectors, self.strict = rows, vectors, strict
+
+    async def get_by_ids_strict(self, ids):
+        if not self.strict:
+            raise StorageCapabilityError("no strict reads")
+        return [self.rows.get(i) for i in ids]
+
+    async def get_by_ids(self, ids):
+        return [{"id": i, **self.rows[i]} for i in ids if i in self.rows]
+
+    async def get_vectors_by_ids(self, ids):
+        return {i: self.vectors[i] for i in ids if i in self.vectors}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [True, False], ids=["strict", "lenient"])
+@pytest.mark.parametrize(
+    "row, vector, reused",
+    [
+        ({"content": "same"}, [1.0, 2.0], True),
+        ({"content": "older"}, [1.0, 2.0], False),
+        ({"content": "same"}, [1.0, 2.0, 3.0], False),
+        ({"content": "same"}, [1.0, float("nan")], False),
+        ({"full_doc_id": "d"}, [1.0, 2.0], False),
+        (None, None, False),
+    ],
+    ids=["match", "stale", "wrong-dim", "non-finite", "no-content", "absent"],
+)
+async def test_reuse_collect_only_serves_a_valid_vector_of_identical_content(
+    strict, row, vector, reused
+):
+    from lightrag.tools.vector_reuse import StoredVectorReuse
+
+    source = _ReuseSource(
+        {"a": row} if row else {}, {"a": vector} if vector else {}, strict
+    )
+    reuse = StoredVectorReuse(source)
+
+    found = await reuse.collect({"a": {"content": "same"}}, embedding_dim=2)
+
+    assert list(found) == (["same"] if reused else [])
+    assert reuse.stats["reusable"] == int(reused)
+    assert reuse.stats["stale"] == int(row == {"content": "older"})
+
+
+@pytest.mark.asyncio
+async def test_reuse_wrapper_embeds_misses_in_order_and_never_serves_queries():
+    import numpy as np
+
+    from lightrag.tools.vector_reuse import StoredVectorReuse
+
+    from dataclasses import replace
+
+    embedding, seen = _counting_embedding(dim=2)
+    # Asymmetric, so the query context reaches the wrapper; a symmetric
+    # function drops it and embeds queries exactly like documents.
+    embedding = replace(embedding, supports_asymmetric=True)
+    reuse = StoredVectorReuse(source=None)
+    reuse.offer({"kept": np.array([-7.0, -7.0], dtype=np.float32)})
+    wrapped = reuse.wrap(embedding)
+
+    result = await wrapped(["new", "kept", "fresh!"], context="document")
+    assert result[:, 0].tolist() == [3.0, -7.0, 6.0]
+    assert seen == ["new", "fresh!"]
+
+    query = await wrapped(["kept"], context="query")
+    assert query[0, 0] == 4.0
+    assert seen[-1] == "kept"
+    assert wrapped.model_name == embedding.model_name
+    assert wrapped.embedding_dim == embedding.embedding_dim
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend, message",
+    [
+        ("NanoVectorDBStorage", "use --reuse-vectors"),
+        ("NoopVectorDBStorage", "not a vector storage that keeps vectors"),
+        ("JsonKVStorage", "not a vector storage that keeps vectors"),
+    ],
+)
+async def test_reuse_vectors_from_refuses_an_unusable_backend(capsys, backend, message):
+    tool = rebuild_vdb.RebuildTool(reuse_vectors_from=backend)
+    tool.storage_names = {"vector": "NanoVectorDBStorage"}
+    tool.embedding_available = True
+
+    assert await tool.setup_reuse_sources(vector_cls=None) is False
+    assert message in capsys.readouterr().out
+    assert tool.reuse_sources == {}
+
+
+def test_reuse_source_skips_a_target_that_refused_to_attach():
+    tool = rebuild_vdb.RebuildTool(reuse_vectors=True)
+    tool.entities_vdb, tool.chunks_vdb = MockVDB(), MockVDB()
+    tool.incompatible_vdbs = {"entities": "other embedding space"}
+
+    assert tool.reuse_source("entities") is None
+    assert tool.reuse_source("chunks") is tool.chunks_vdb
+    assert rebuild_vdb.RebuildTool().reuse_source("chunks") is None
+
+
+@pytest.mark.parametrize(
+    "argv, expected",
+    [
+        ([], (False, None)),
+        (["--reuse-vectors"], (True, None)),
+        (
+            ["--reuse-vectors-from", "NanoVectorDBStorage"],
+            (False, "NanoVectorDBStorage"),
+        ),
+    ],
+)
+def test_cli_passes_reuse_options(monkeypatch, argv, expected):
+    received = []
+
+    async def fake_main(**kwargs):
+        received.append((kwargs["reuse_vectors"], kwargs["reuse_vectors_from"]))
+        return True
+
+    monkeypatch.setattr(rebuild_vdb, "async_main", fake_main)
+    monkeypatch.setattr(rebuild_vdb, "load_dotenv", lambda **kwargs: None)
+    monkeypatch.setattr(rebuild_vdb, "setup_logger", lambda *a, **k: None)
+    rebuild_vdb.main(argv)
+    assert received == [expected]

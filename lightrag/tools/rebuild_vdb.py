@@ -124,6 +124,7 @@ from lightrag.kg.working_dir_lock import (
     uses_working_dir,
 )
 from lightrag.namespace import NameSpace
+from lightrag.tools.vector_reuse import StoredVectorReuse
 from lightrag.utils import (
     EmbeddingFunc,
     WorkerTimeoutError,
@@ -447,12 +448,15 @@ async def _spool_prepared(
     stats: Dict[str, Any],
     prepare_batch,
     spool_path: str,
+    collect_vectors: Callable[[Dict[str, Dict[str, Any]]], Awaitable[dict]]
+    | None = None,
 ) -> int:
     """Read and prepare the whole source into a private spool file.
 
     Returns the number of non-empty payload batches written. Every source read
-    (the iterator and whatever ``prepare_batch`` fetches) happens here, before
-    the target is dropped.
+    (the iterator, whatever ``prepare_batch`` fetches, and the stored vectors
+    ``collect_vectors`` reads for reuse) happens here, before the target is
+    dropped. Each spool entry is ``(payload, reusable vectors by content)``.
     """
     written = 0
     with open_private_file(spool_path) as spool:
@@ -461,7 +465,10 @@ async def _spool_prepared(
             payload = await prepare_batch(source_batch, stats)
             stats["prepared"] += len(payload)
             if payload:
-                pickle.dump(payload, spool, protocol=pickle.HIGHEST_PROTOCOL)
+                reusable = await collect_vectors(payload) if collect_vectors else {}
+                pickle.dump(
+                    (payload, reusable), spool, protocol=pickle.HIGHEST_PROTOCOL
+                )
                 written += 1
     return written
 
@@ -498,8 +505,14 @@ async def _stream_upsert(
     progress_callback: ProgressCallback | None = None,
     before_drop: BeforeDrop | None = None,
     enumerate_first: bool = False,
+    reuse_from=None,
 ) -> Dict[str, Any]:
     """Spool the prepared source to disk, then drop the target and upsert.
+
+    ``reuse_from`` is a vector storage, opened in the target's embedding space,
+    whose stored vectors are copied for every record whose stored content is
+    unchanged; only the rest is embedded (``lightrag/tools/vector_reuse.py``).
+    It is read while spooling, before the drop, so it may be the target itself.
 
     ``enumerate_first`` drains the source iterator to its own spool before
     ``prepare_batch`` runs, for a ``prepare_batch`` that reads the same store
@@ -522,24 +535,51 @@ async def _stream_upsert(
     and is private to this user and removed when the rebuild returns or fails.
     """
     spool_dir = tempfile.mkdtemp(prefix=f"lightrag-rebuild-{stats['label']}-")
+    reuse = None
+    collect_vectors = None
+    if reuse_from is not None:
+        reuse = StoredVectorReuse(reuse_from, label=stats["label"])
+        embedding_dim = vdb.embedding_func.embedding_dim
+
+        async def collect_vectors(payload):
+            return await reuse.collect(payload, embedding_dim)
+
+    original_embedding_func = vdb.embedding_func if reuse is not None else None
     try:
         spool_path = os.path.join(spool_dir, "payloads.pickle")
         if enumerate_first:
             source_path = os.path.join(spool_dir, "source.pickle")
             await _drain_to_spool(source_batches, source_path)
             source_batches = _replay_spool(source_path)
-        total = await _spool_prepared(source_batches, stats, prepare_batch, spool_path)
+        total = await _spool_prepared(
+            source_batches, stats, prepare_batch, spool_path, collect_vectors
+        )
         if before_drop is not None:
             await before_drop()
         await _drop_vdb(vdb, stats["label"])
-        for batch_no, payload in enumerate(_read_spool(spool_path), start=1):
+        if reuse is not None:
+            # Deferred-embedding backends embed at flush time, so offered
+            # vectors stay available until the flush that consumes them.
+            vdb.embedding_func = reuse.wrap(original_embedding_func)
+        for batch_no, (payload, reusable) in enumerate(
+            _read_spool(spool_path), start=1
+        ):
+            if reuse is not None:
+                reuse.offer(reusable)
             await _upsert_batch(vdb, payload, batch_no, total, stats)
+            if reuse is not None and stats["batches"] % FLUSH_EVERY_N_BATCHES == 0:
+                reuse.release()
             if progress_callback:
                 progress_callback(batch_no, total)
         if progress_callback and total == 0:
             progress_callback(0, 0)
         await _flush(vdb, stats)
     finally:
+        if reuse is not None:
+            vdb.embedding_func = original_embedding_func
+            reuse.release()
+            stats["reuse"] = dict(reuse.stats)
+            reuse.log_summary()
         try:
             shutil.rmtree(spool_dir)
         except OSError as e:
@@ -558,6 +598,7 @@ async def rebuild_entities_vdb(
     batch_size: int = DEFAULT_BATCH_SIZE,
     progress_callback: ProgressCallback | None = None,
     before_drop: BeforeDrop | None = None,
+    reuse_from=None,
 ) -> Dict[str, Any]:
     """Rebuild the entities vector storage from graph nodes (authoritative source).
 
@@ -618,6 +659,7 @@ async def rebuild_entities_vdb(
         before_drop=before_drop,
         # prepare() calls get_nodes_batch on the graph being enumerated.
         enumerate_first=True,
+        reuse_from=reuse_from,
     )
 
 
@@ -629,6 +671,7 @@ async def rebuild_relationships_vdb(
     batch_size: int = DEFAULT_BATCH_SIZE,
     progress_callback: ProgressCallback | None = None,
     before_drop: BeforeDrop | None = None,
+    reuse_from=None,
 ) -> Dict[str, Any]:
     """Rebuild the relationships vector storage from graph edges (authoritative source).
 
@@ -687,6 +730,7 @@ async def rebuild_relationships_vdb(
         prepare,
         progress_callback=progress_callback,
         before_drop=before_drop,
+        reuse_from=reuse_from,
     )
 
 
@@ -697,6 +741,7 @@ async def rebuild_chunks_vdb(
     batch_size: int = DEFAULT_BATCH_SIZE,
     progress_callback: ProgressCallback | None = None,
     before_drop: BeforeDrop | None = None,
+    reuse_from=None,
 ) -> Dict[str, Any]:
     """Rebuild the chunks vector storage from the text_chunks KV store.
 
@@ -743,6 +788,7 @@ async def rebuild_chunks_vdb(
         prepare,
         progress_callback=progress_callback,
         before_drop=before_drop,
+        reuse_from=reuse_from,
     )
 
 
@@ -968,8 +1014,21 @@ async def check_vdb_consistency(
 class RebuildTool:
     """Interactive CLI for the offline VDB rebuild."""
 
-    def __init__(self, *, workspace: str | None = None):
+    def __init__(
+        self,
+        *,
+        workspace: str | None = None,
+        reuse_vectors: bool = False,
+        reuse_vectors_from: str | None = None,
+    ):
         self._workspace_override = workspace
+        # Stored-vector reuse (``lightrag/tools/vector_reuse.py``): from each
+        # target itself, or from the vector backend named here. Source
+        # storages of that backend, keyed by label, are opened in
+        # ``setup_reuse_sources``.
+        self.reuse_vectors = reuse_vectors or reuse_vectors_from is not None
+        self.reuse_vectors_from = reuse_vectors_from
+        self.reuse_sources: Dict[str, Any] = {}
         self.graph = None
         self.entities_vdb = None
         self.relationships_vdb = None
@@ -1290,8 +1349,16 @@ class RebuildTool:
                     print(f"  {storage_name} requires: {', '.join(required)}")
             return False
 
+        if not await self.setup_reuse_sources(vector_cls):
+            return False
+
         print(f"- Graph Storage:  {self.storage_names['graph']}")
         print(f"- Vector Storage: {self.storage_names['vector']}")
+        if self.reuse_vectors:
+            print(
+                f"- Reuse vectors:  from "
+                f"{self.reuse_vectors_from or 'each target (before its drop)'}"
+            )
         print(f"- KV Storage:     {self.storage_names['kv']}")
         print(
             f"- Configuration:  "
@@ -1315,6 +1382,93 @@ class RebuildTool:
                 "  authoritative sources; nothing else can repair them."
             )
         return True
+
+    def _vector_namespaces(self) -> Dict[str, tuple[str, set[str]]]:
+        """Label -> (namespace, meta_fields), as LightRAG sets them up."""
+        return {
+            "entities": (
+                NameSpace.VECTOR_STORE_ENTITIES,
+                {"entity_name", "source_id", "content", "file_path"},
+            ),
+            "relationships": (
+                NameSpace.VECTOR_STORE_RELATIONSHIPS,
+                {"src_id", "tgt_id", "source_id", "content", "file_path"},
+            ),
+            "chunks": (
+                NameSpace.VECTOR_STORE_CHUNKS,
+                {"full_doc_id", "content", "file_path"},
+            ),
+        }
+
+    async def setup_reuse_sources(self, vector_cls) -> bool:
+        """Open the ``--reuse-vectors-from`` backend's three vector storages.
+
+        They are opened with the configured embedding function, so a source
+        written in another embedding space refuses to attach and the run
+        stops before anything is dropped: its vectors cannot be reused.
+        """
+        if self.reuse_vectors_from is None:
+            return True
+        from lightrag.kg import STORAGE_IMPLEMENTATIONS
+        from lightrag.kg.factory import get_storage_class
+
+        backend = self.reuse_vectors_from
+        known = STORAGE_IMPLEMENTATIONS["VECTOR_STORAGE"]["implementations"]
+        if backend not in known or backend == "NoopVectorDBStorage":
+            print(
+                f"✗ --reuse-vectors-from: {backend!r} is not a vector storage "
+                f"that keeps vectors"
+            )
+            return False
+        if backend == self.storage_names["vector"]:
+            print(
+                f"✗ --reuse-vectors-from: {backend} is the rebuild target; "
+                f"use --reuse-vectors to reuse the target's own vectors"
+            )
+            return False
+        if not self.embedding_available:
+            print("✗ --reuse-vectors-from needs the embedding function (api extra)")
+            return False
+        self.check_env_vars(backend)
+        source_cls = get_storage_class(backend)
+        source_config = {**self.global_config, "vector_storage": backend}
+        for label, (namespace, meta_fields) in self._vector_namespaces().items():
+            source = source_cls(
+                namespace=namespace,
+                workspace=self.workspace,
+                global_config=source_config,
+                embedding_func=self.embedding_func,
+                meta_fields=meta_fields,
+            )
+            self.reuse_sources[label] = source
+            try:
+                await source.initialize()
+            except Exception as e:
+                print(
+                    f"✗ Could not open {backend} {label} to reuse its vectors: {e}\n"
+                    f"  A source embedded with another model or dimension "
+                    f"refuses to attach; its vectors cannot be reused."
+                )
+                return False
+        return True
+
+    def reuse_source(self, label: str):
+        """The storage ``label``'s rebuild copies stored vectors from, or None.
+
+        A target that refused to attach or is corrupt cannot serve its own
+        vectors, so it is rebuilt by embedding everything.
+        """
+        if not self.reuse_vectors:
+            return None
+        if self.reuse_vectors_from is not None:
+            return self.reuse_sources.get(label)
+        if label in self.incompatible_vdbs:
+            print(
+                f"  ⚠️  {label}: the target refused to attach, so its vectors "
+                f"cannot be reused; every record is embedded"
+            )
+            return None
+        return self.vector_targets()[label]
 
     def preflight_anchor(self) -> bool:
         """Take the shared anchor lock and refuse on a backend-type mismatch.
@@ -1656,6 +1810,7 @@ class RebuildTool:
             self.chunks_vdb,
             self.text_chunks,
             self.configuration_storage,
+            *self.reuse_sources.values(),
         ]
 
     # ------------------------------------------------------------------
@@ -1725,6 +1880,13 @@ class RebuildTool:
             print(f"    Skipped (dirty): {stats['skipped']:,}")
         if stats["duplicates"]:
             print(f"    Deduplicated:    {stats['duplicates']:,}")
+        reuse = stats.get("reuse")
+        if reuse is not None:
+            print(f"    Vectors reused:  {reuse['vectors_reused']:,}")
+            print(
+                f"    Embedded:        {reuse['vectors_embedded']:,} "
+                f"({reuse['stale']:,} with changed content)"
+            )
         if stats["errors"]:
             print(f"    {BOLD_RED}Failed batches:  {stats['failed_batches']}{RESET}")
             for err in stats["errors"][:5]:
@@ -1815,8 +1977,15 @@ class RebuildTool:
         print("\n" + "=" * 60)
         print(f"{BOLD_RED}⚠️  WARNING: {targets} will be DROPPED and rebuilt!{RESET}")
         print("=" * 60)
-        print("\nAll affected records will be re-embedded, which may incur")
-        print("significant embedding API cost and time on large datasets.")
+        if self.reuse_vectors:
+            print(
+                f"\nStored vectors are copied from "
+                f"{self.reuse_vectors_from or 'each target'} where the stored"
+            )
+            print("content is unchanged; every other record is re-embedded.")
+        else:
+            print("\nAll affected records will be re-embedded, which may incur")
+            print("significant embedding API cost and time on large datasets.")
         print("If interrupted, simply re-run this tool (sources are read-only).")
         if self.corrupt_vdbs:
             print("Selected corrupt files will be backed up before deletion.")
@@ -1871,6 +2040,7 @@ class RebuildTool:
             batch_size=self.batch_size,
             progress_callback=self.make_progress_printer("entities"),
             before_drop=self._recovery_before_drop("entities"),
+            reuse_from=self.reuse_source("entities"),
         )
         await self.commit_baseline("entities", stats)
         all_stats.append(stats)
@@ -1882,6 +2052,7 @@ class RebuildTool:
             batch_size=self.batch_size,
             progress_callback=self.make_progress_printer("relationships"),
             before_drop=self._recovery_before_drop("relationships"),
+            reuse_from=self.reuse_source("relationships"),
         )
         await self.commit_baseline("relationships", stats)
         all_stats.append(stats)
@@ -1895,6 +2066,7 @@ class RebuildTool:
             batch_size=self.batch_size,
             progress_callback=self.make_progress_printer("chunks"),
             before_drop=self._recovery_before_drop("chunks"),
+            reuse_from=self.reuse_source("chunks"),
         )
         await self.commit_baseline("chunks", stats)
         return [stats]
@@ -2031,9 +2203,18 @@ class RebuildTool:
             self.release_anchor_lock()
 
 
-async def async_main(*, workspace: str | None = None) -> bool:
+async def async_main(
+    *,
+    workspace: str | None = None,
+    reuse_vectors: bool = False,
+    reuse_vectors_from: str | None = None,
+) -> bool:
     """Async main entry point. Returns True on success, False on failure."""
-    tool = RebuildTool(workspace=workspace)
+    tool = RebuildTool(
+        workspace=workspace,
+        reuse_vectors=reuse_vectors,
+        reuse_vectors_from=reuse_vectors_from,
+    )
     return await tool.run()
 
 
@@ -2066,11 +2247,33 @@ def main(argv: list[str] | None = None):
         help="Exact workspace name (no character replacement); use an empty string "
         "for the default workspace. If omitted, WORKSPACE is normalized as by the server.",
     )
+    reuse = parser.add_mutually_exclusive_group()
+    reuse.add_argument(
+        "--reuse-vectors",
+        action="store_true",
+        help="Copy each target's own stored vectors (read before the drop) for "
+        "records whose content is unchanged; embed only the rest.",
+    )
+    reuse.add_argument(
+        "--reuse-vectors-from",
+        metavar="VECTOR_STORAGE",
+        default=None,
+        help="Copy stored vectors from another vector backend of this workspace "
+        "(e.g. NanoVectorDBStorage when moving to PGVectorStorage) for records "
+        "whose content is unchanged; embed only the rest. The source must hold "
+        "the configured embedding model and dimension.",
+    )
     args = parser.parse_args(argv)
     # Load environment and configure logging only when run as a tool, never on import.
     load_dotenv(dotenv_path=".env", override=False)
     setup_logger("lightrag", level="INFO")
-    success = asyncio.run(async_main(workspace=args.workspace))
+    success = asyncio.run(
+        async_main(
+            workspace=args.workspace,
+            reuse_vectors=args.reuse_vectors,
+            reuse_vectors_from=args.reuse_vectors_from,
+        )
+    )
     if not success:
         raise SystemExit(1)
 
