@@ -12,6 +12,15 @@ the ingestion/retry/delete/scan hot paths never do this), maps every node and
 edge back to its owning documents via its chunk provenance → ``text_chunks`` →
 ``full_doc_id``, and:
 
+- reads the graph through bounded iteration (``iter_labels`` /
+  ``get_nodes_batch`` / ``iter_edges``) and keeps its per-object state in a
+  private temporary SQLite file, so memory does not grow with the graph. A
+  backend without bounded iteration is refused; there is no fallback to
+  ``get_all_nodes`` / ``get_all_edges``;
+- reports dangling edges and self-loops (the write paths rule both out, so
+  either means a backend defect or hand-edited data). Report-only: never
+  repaired;
+
 - reports per-document anchor gaps (graph contributions missing from
   ``full_entities`` / ``full_relations``);
 - reports irrecoverable orphans (contributions whose source chunks no longer
@@ -40,10 +49,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
-from typing import Any
+from typing import Any, Iterable
 
 from lightrag.base import DocStatus
 from lightrag.constants import DEFAULT_WORKING_DIR, GRAPH_FIELD_SEP
+from lightrag.tools.export_graph import MAX_REPORTED_EXAMPLES, LabelSpool, _drain
 from lightrag.utils import has_chunk_tracking_row, logger, make_relation_chunk_key
 
 
@@ -111,19 +121,303 @@ async def _read_chunk_tracking(
     return tracked
 
 
-async def _map_chunks_to_docs(
-    rag, chunk_ids: set[str], batch_size: int
+class _AuditSpool(LabelSpool):
+    """``LabelSpool`` plus the audit's own on-disk state.
+
+    Everything the scan accumulates per graph object lives here rather than
+    in Python dicts, so the audit's memory is bounded by ``batch_size`` (plus
+    the set of document ids) instead of growing with the graph:
+
+    - ``edge_rows``: one row per stored edge (pair, tracking key, graph
+      ``source_id``), so duplicate and reversed rows can be unioned per pair;
+    - ``chunk_docs``: chunk id -> owning document (NULL when unresolvable),
+      a cache so a chunk shared by many objects is read from ``text_chunks``
+      once;
+    - ``entity_docs`` / ``relation_docs``: the attributions the scan found,
+      compared with the anchor rows one document at a time.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._db.executescript(
+            """
+            CREATE TABLE edge_rows (a TEXT NOT NULL, b TEXT NOT NULL,
+                                    key TEXT NOT NULL, sources TEXT NOT NULL);
+            CREATE INDEX edge_rows_pair ON edge_rows (a, b);
+            CREATE TABLE chunk_docs (chunk TEXT PRIMARY KEY, doc TEXT);
+            CREATE TABLE entity_docs (doc TEXT NOT NULL, name TEXT NOT NULL,
+                                      PRIMARY KEY (doc, name)) WITHOUT ROWID;
+            CREATE TABLE relation_docs (doc TEXT NOT NULL, a TEXT NOT NULL,
+                                        b TEXT NOT NULL,
+                                        PRIMARY KEY (doc, a, b)) WITHOUT ROWID;
+            """
+        )
+
+    def add_edge_rows(self, rows: Iterable[tuple[str, str, str, str]]) -> None:
+        self._db.executemany(
+            "INSERT INTO edge_rows (a, b, key, sources) VALUES (?, ?, ?, ?)", rows
+        )
+
+    def shared_keys(self) -> dict[str, list[tuple[str, str]]]:
+        """Tracking keys that several distinct pairs map to, with those pairs."""
+        shared: dict[str, list[tuple[str, str]]] = {}
+        for key, a, b in self._db.execute(
+            "SELECT key, a, b FROM (SELECT DISTINCT key, a, b FROM edge_rows)"
+            " WHERE key IN (SELECT key FROM (SELECT DISTINCT key, a, b FROM"
+            " edge_rows) GROUP BY key HAVING COUNT(*) > 1) ORDER BY key, a, b"
+        ):
+            shared.setdefault(key, []).append((a, b))
+        return shared
+
+    def pair_batches(
+        self, batch_size: int
+    ) -> Iterable[list[tuple[tuple[str, str], str, list[str]]]]:
+        """Distinct pairs in key order, each with its key and unioned sources."""
+        # Endpoints are never empty (the scan skips such rows), so every pair
+        # sorts after the empty one.
+        last: tuple[str, str] = ("", "")
+        while True:
+            rows = self._db.execute(
+                "SELECT a, b, key, group_concat(sources, ?) FROM edge_rows"
+                " WHERE (a, b) > (?, ?) GROUP BY a, b ORDER BY a, b LIMIT ?",
+                (GRAPH_FIELD_SEP, last[0], last[1], batch_size),
+            ).fetchall()
+            if not rows:
+                return
+            last = (rows[-1][0], rows[-1][1])
+            yield [
+                ((a, b), key, _union_ids(None, (sources or "").split(GRAPH_FIELD_SEP)))
+                for a, b, key, sources in rows
+            ]
+
+    def cached_docs(self, chunk_ids: list[str]) -> dict[str, str | None]:
+        found: dict[str, str | None] = {}
+        for i in range(0, len(chunk_ids), 900):
+            chunk = chunk_ids[i : i + 900]
+            marks = ",".join("?" * len(chunk))
+            found.update(
+                self._db.execute(
+                    f"SELECT chunk, doc FROM chunk_docs WHERE chunk IN ({marks})",
+                    chunk,
+                )
+            )
+        return found
+
+    def cache_docs(self, rows: Iterable[tuple[str, str | None]]) -> None:
+        self._db.executemany(
+            "INSERT OR REPLACE INTO chunk_docs (chunk, doc) VALUES (?, ?)", rows
+        )
+
+    def add_entity_docs(self, rows: Iterable[tuple[str, str]]) -> None:
+        self._db.executemany(
+            "INSERT OR IGNORE INTO entity_docs (doc, name) VALUES (?, ?)", rows
+        )
+
+    def add_relation_docs(self, rows: Iterable[tuple[str, str, str]]) -> None:
+        self._db.executemany(
+            "INSERT OR IGNORE INTO relation_docs (doc, a, b) VALUES (?, ?, ?)", rows
+        )
+
+    def entity_docs(self) -> Iterable[tuple[str, set[str]]]:
+        """``(doc_id, names)`` per attributed document, one document at a time."""
+        for (doc_id,) in self._db.execute(
+            "SELECT DISTINCT doc FROM entity_docs ORDER BY doc"
+        ).fetchall():
+            yield (
+                doc_id,
+                {
+                    name
+                    for (name,) in self._db.execute(
+                        "SELECT name FROM entity_docs WHERE doc = ?", (doc_id,)
+                    )
+                },
+            )
+
+    def relation_docs(self) -> Iterable[tuple[str, set[tuple[str, str]]]]:
+        for (doc_id,) in self._db.execute(
+            "SELECT DISTINCT doc FROM relation_docs ORDER BY doc"
+        ).fetchall():
+            yield (
+                doc_id,
+                {
+                    (a, b)
+                    for a, b in self._db.execute(
+                        "SELECT a, b FROM relation_docs WHERE doc = ?", (doc_id,)
+                    )
+                },
+            )
+
+
+async def _resolve_docs(
+    rag, spool: _AuditSpool, chunk_ids: set[str], batch_size: int
 ) -> dict[str, str]:
-    """chunk_id -> full_doc_id for every resolvable chunk."""
-    mapping: dict[str, str] = {}
-    ordered = sorted(chunk_ids)
-    for start in range(0, len(ordered), batch_size):
-        batch = ordered[start : start + batch_size]
+    """chunk_id -> full_doc_id for the resolvable ids of one batch.
+
+    Each chunk is read from ``text_chunks`` at most once per audit: the
+    answer, resolvable or not, is cached in the spool.
+    """
+    wanted = sorted(chunk_ids)
+    known = spool.cached_docs(wanted)
+    unknown = [c for c in wanted if c not in known]
+    for start in range(0, len(unknown), batch_size):
+        batch = unknown[start : start + batch_size]
         rows = await rag.text_chunks.get_by_ids(batch)
-        for chunk_id, row in zip(batch, rows):
-            if isinstance(row, dict) and row.get("full_doc_id"):
-                mapping[chunk_id] = row["full_doc_id"]
-    return mapping
+        resolved = [
+            (
+                chunk_id,
+                row["full_doc_id"]
+                if isinstance(row, dict) and row.get("full_doc_id")
+                else None,
+            )
+            for chunk_id, row in zip(batch, rows)
+        ]
+        spool.cache_docs(resolved)
+        known.update(resolved)
+    return {chunk_id: doc for chunk_id, doc in known.items() if doc}
+
+
+def _note(findings: dict[str, Any], kind: str, example: Any) -> None:
+    """Count a report-only finding, keeping the first few as examples."""
+    findings[f"{kind}_count"] += 1
+    if len(findings[f"{kind}s"]) < MAX_REPORTED_EXAMPLES:
+        findings[f"{kind}s"].append(example)
+
+
+async def _scan_graph(rag, spool: _AuditSpool, batch_size: int) -> dict[str, Any]:
+    """Attribute every graph object to its documents, one batch at a time.
+
+    Three bounded passes, as ``lightrag-export-graph`` makes them: labels are
+    drained into the spool first (closing the backend cursor before any node
+    read), then node rows are read per spooled batch, then edges are streamed.
+    The attributions land in the spool; the returned dict holds the counts,
+    the orphans, the report-only findings and the attributed document ids.
+
+    Provenance: chunk tracking outranks the graph ``source_id`` (capped by
+    ``apply_source_ids_limit``), so each object's chunks are the UNION of its
+    tracking row and every stored row's ``source_id``. A purge must not act
+    on stale ids, but an audit only reports, and here a miss is the expensive
+    error: a document whose chunks all fall outside the capped window would
+    otherwise be certified as owning nothing. An id no longer resolvable
+    through ``text_chunks`` costs nothing; it simply resolves to no document.
+    """
+    graph = rag.chunk_entity_relation_graph
+    scan: dict[str, Any] = {
+        "entities_total": 0,
+        "relations_total": 0,
+        "duplicate_entity_rows": 0,
+        "vanished_entities": 0,
+        "orphan_entities": [],
+        "orphan_relations": [],
+        "dangling_edge_count": 0,
+        "dangling_edges": [],
+        "self_loop_count": 0,
+        "self_loops": [],
+        "entity_doc_ids": set(),
+        "relation_doc_ids": set(),
+    }
+
+    # Pass 1: labels. A label yielded twice is a node name stored as several
+    # rows; get_nodes_batch returns one of them, so the scan cannot see the
+    # others' source_id (see ``apply_withheld`` in audit_kg_integrity).
+    async for labels in _drain(graph.iter_labels(batch_size)):
+        scan["duplicate_entity_rows"] += spool.add(labels)
+
+    # Pass 2: node rows, attributed batch by batch.
+    for labels in spool.batches(batch_size):
+        nodes = await graph.get_nodes_batch(labels)
+        present = [label for label in labels if label in nodes]
+        scan["vanished_entities"] += len(labels) - len(present)
+        spool.mark_exported(present)
+        scan["entities_total"] += len(present)
+        tracked = await _read_chunk_tracking(
+            getattr(rag, "entity_chunks", None), present, batch_size
+        )
+        sources = {
+            name: _union_ids(tracked.get(name), _split_sources(nodes[name]))
+            for name in present
+        }
+        chunk_to_doc = await _resolve_docs(
+            rag, spool, {c for ids in sources.values() for c in ids}, batch_size
+        )
+        rows: list[tuple[str, str]] = []
+        for name in present:
+            docs = {chunk_to_doc[c] for c in sources[name] if c in chunk_to_doc}
+            if not docs:
+                scan["orphan_entities"].append(name)
+            rows.extend((doc_id, name) for doc_id in docs)
+            scan["entity_doc_ids"].update(docs)
+        spool.add_entity_docs(rows)
+
+    # Pass 3: edge rows. Every stored row is spooled, so duplicate and
+    # reversed rows of one pair are unioned when the pairs are attributed.
+    # Dangling edges and self-loops are report-only: the write paths rule
+    # both out, so either means a backend defect or hand-edited data, and
+    # neither is ever repaired here.
+    async for edges in _drain(graph.iter_edges(batch_size)):
+        rows4: list[tuple[str, str, str, str]] = []
+        endpoints: set[str] = set()
+        for edge in edges:
+            src, tgt = edge.get("source"), edge.get("target")
+            if not src or not tgt:
+                continue
+            src, tgt = str(src), str(tgt)
+            endpoints.update((src, tgt))
+            if src == tgt:
+                _note(scan, "self_loop", src)
+            a, b = sorted((src, tgt))
+            rows4.append(
+                (
+                    a,
+                    b,
+                    make_relation_chunk_key(a, b),
+                    GRAPH_FIELD_SEP.join(_split_sources(edge)),
+                )
+            )
+        missing = endpoints - spool.exported_subset(endpoints)
+        if missing:
+            for a, b, _key, _sources in rows4:
+                if a in missing or b in missing:
+                    _note(scan, "dangling_edge", [a, b])
+        spool.add_edge_rows(rows4)
+
+    # A key shared by several pairs (an entity name contains the separator)
+    # names one tracking row for all of them, which cannot say which edge a
+    # chunk belongs to. Unioning it into each pair would attribute one edge
+    # to another edge's document, so those pairs fall back to their own graph
+    # ``source_id``: what the audit read before tracking was consulted.
+    shared = spool.shared_keys()
+    if shared:
+        logger.warning(
+            f"[kg-integrity] {len(shared)} relation tracking key(s) are "
+            f"shared by several entity pairs (an entity name contains the field "
+            f"separator); those relations are resolved from their graph "
+            f"source_id only: {sorted(p for pairs in shared.values() for p in pairs)}"
+        )
+
+    for batch in spool.pair_batches(batch_size):
+        scan["relations_total"] += len(batch)
+        tracked = await _read_chunk_tracking(
+            getattr(rag, "relation_chunks", None),
+            sorted({key for _pair, key, _ids in batch if key not in shared}),
+            batch_size,
+        )
+        sources = {
+            pair: _union_ids(None if key in shared else tracked.get(key), ids)
+            for pair, key, ids in batch
+        }
+        chunk_to_doc = await _resolve_docs(
+            rag, spool, {c for ids in sources.values() for c in ids}, batch_size
+        )
+        rows3: list[tuple[str, str, str]] = []
+        for pair, ids in sources.items():
+            docs = {chunk_to_doc[c] for c in ids if c in chunk_to_doc}
+            if not docs:
+                scan["orphan_relations"].append(list(pair))
+            rows3.extend((doc_id, *pair) for doc_id in docs)
+            scan["relation_doc_ids"].update(docs)
+        spool.add_relation_docs(rows3)
+
+    return scan
 
 
 async def audit_kg_integrity(
@@ -145,7 +439,15 @@ async def audit_kg_integrity(
       resolvable source chunk (reported, never modified);
     - ``anchorless_docs``: documents with no anchor rows that own nothing in
       the graph — see below;
-    - ``repaired_docs``: doc ids whose anchors were updated (``apply=True``).
+    - ``repaired_docs``: doc ids whose anchors were updated (``apply=True``);
+    - ``dangling_edge_count`` / ``dangling_edges`` and ``self_loop_count`` /
+      ``self_loops``: report-only findings (the first 20 as examples), never
+      repaired;
+    - ``duplicate_entity_rows`` / ``vanished_entities``: node rows the
+      bounded scan could not read (a name stored as several rows, a node
+      deleted between passes). Either one sets ``apply_withheld`` to the
+      reason, and then nothing is written: every anchor write asserts that
+      the scan saw the document's whole contribution.
 
     **Certifying absence.** A document can legitimately own nothing in the
     graph — ``skip_kg`` (``process_options`` ``'!'``) skips extraction and the
@@ -159,143 +461,35 @@ async def audit_kg_integrity(
     graph — something the hot paths deliberately never do — and resolves each
     object's provenance from its chunk-tracking row unioned with the graph
     ``source_id``, so the scan sees the authoritative chunk list rather than
-    the capped view. A document absent from both ``doc_entities`` and
-    ``doc_relations`` is therefore not merely unproven but *proven empty*.
+    the capped view. A document the scan attributes nothing to is therefore not merely unproven but *proven empty*.
     With ``apply=True`` those documents get written empty anchor rows, which
     is simply the truth about them and restores the normal ``anchors`` proof.
     """
-    graph = rag.chunk_entity_relation_graph
+    spool = _AuditSpool()
+    try:
+        scan = await _scan_graph(rag, spool, batch_size)
 
-    all_nodes = await graph.get_all_nodes()
-    all_edges = await graph.get_all_edges()
+        # Compare with the stored anchor rows, one document at a time.
+        missing_entity_anchors: dict[str, list[str]] = {}
+        for doc_id, names in spool.entity_docs():
+            row = await rag.full_entities.get_by_id(doc_id)
+            anchored = set((row or {}).get("entity_names") or [])
+            missing = sorted(names - anchored)
+            if missing:
+                missing_entity_anchors[doc_id] = missing
 
-    # Node/edge -> owning docs via their chunk provenance.
-    #
-    # Chunk tracking outranks the graph ``source_id``: the latter is capped by
-    # ``apply_source_ids_limit``, so on any object that accumulated more source
-    # chunks than the cap it names a subset. A document whose chunks all fall
-    # outside that window would then be absent from the scan and certified as
-    # owning nothing, which is the one conclusion this audit must never reach
-    # wrongly.
-    #
-    # UNION rather than the purge's tracking-first-then-fallback: a purge must
-    # not act on stale ids, but an audit only reports, and here a miss is the
-    # expensive error. The union is a superset of what resolving from
-    # ``source_id`` alone produced, so it cannot attribute less than before,
-    # and an id no longer resolvable through ``text_chunks`` costs nothing —
-    # it is dropped by the chunk-to-doc mapping.
-    #
-    # Every backend returns each stored node and edge once, but one name or
-    # pair can still be stored as several rows (e.g. duplicate edges left by
-    # an old concurrent write, in either direction). Their source_ids are
-    # unioned too, so the row read first never hides chunks carried only on
-    # another.
-    graph_node_sources: dict[str, list[str]] = {}
-    for node in all_nodes:
-        name = node.get("entity_id") or node.get("id")
-        if not name:
-            continue
-        graph_node_sources[name] = _union_ids(
-            graph_node_sources.get(name), _split_sources(node)
-        )
+        missing_relation_anchors: dict[str, list[list[str]]] = {}
+        for doc_id, pairs in spool.relation_docs():
+            row = await rag.full_relations.get_by_id(doc_id)
+            anchored = {tuple(p) for p in ((row or {}).get("relation_pairs") or [])}
+            missing = sorted(pairs - anchored)
+            if missing:
+                missing_relation_anchors[doc_id] = [list(p) for p in missing]
+    finally:
+        spool.close()
 
-    graph_edge_sources: dict[tuple[str, str], list[str]] = {}
-    for edge in all_edges:
-        src, tgt = edge.get("source"), edge.get("target")
-        if not src or not tgt:
-            continue
-        pair = tuple(sorted((src, tgt)))
-        graph_edge_sources[pair] = _union_ids(
-            graph_edge_sources.get(pair), _split_sources(edge)
-        )
-
-    tracked_entities = await _read_chunk_tracking(
-        getattr(rag, "entity_chunks", None), sorted(graph_node_sources), batch_size
-    )
-    # Keyed BY PAIR, never the reverse: two distinct pairs can share one
-    # relation chunk key (an entity name may contain the separator), and a
-    # key-to-pair dict would drop one of those edges from the scan entirely.
-    edge_keys = {pair: make_relation_chunk_key(*pair) for pair in graph_edge_sources}
-    # A key shared by several pairs names one tracking row for all of them, so
-    # that row cannot say which edge a chunk belongs to. Unioning it into each
-    # pair would attribute one edge to another edge's document, and the purge
-    # of that document would then delete an edge whose own chunk is still live.
-    # Those pairs fall back to their own graph ``source_id`` -- exactly what the
-    # audit read before tracking was consulted, so they are never worse off.
-    pairs_by_key: dict[str, list[tuple[str, str]]] = {}
-    for pair, key in edge_keys.items():
-        pairs_by_key.setdefault(key, []).append(pair)
-    ambiguous_keys = {key for key, pairs in pairs_by_key.items() if len(pairs) > 1}
-    if ambiguous_keys:
-        logger.warning(
-            f"[kg-integrity] {len(ambiguous_keys)} relation tracking key(s) are "
-            f"shared by several entity pairs (an entity name contains the field "
-            f"separator); those relations are resolved from their graph "
-            f"source_id only: "
-            f"{sorted(pair for key in ambiguous_keys for pair in pairs_by_key[key])}"
-        )
-    tracked_relations = await _read_chunk_tracking(
-        getattr(rag, "relation_chunks", None),
-        sorted(set(edge_keys.values()) - ambiguous_keys),
-        batch_size,
-    )
-
-    referenced_chunks: set[str] = set()
-    node_sources: dict[str, list[str]] = {}
-    for name, graph_sources in graph_node_sources.items():
-        sources = _union_ids(tracked_entities.get(name), graph_sources)
-        node_sources[name] = sources
-        referenced_chunks.update(sources)
-
-    edge_sources: dict[tuple[str, str], list[str]] = {}
-    for pair, graph_sources in graph_edge_sources.items():
-        sources = _union_ids(tracked_relations.get(edge_keys[pair]), graph_sources)
-        edge_sources[pair] = sources
-        referenced_chunks.update(sources)
-
-    # The merged lists are what the rest of the audit reads; the tracking rows
-    # are the unbounded half, so releasing them here keeps peak memory at or
-    # below what resolving from ``source_id`` alone used.
-    del tracked_entities, tracked_relations, graph_node_sources, graph_edge_sources
-
-    chunk_to_doc = await _map_chunks_to_docs(rag, referenced_chunks, batch_size)
-
-    doc_entities: dict[str, set[str]] = {}
-    orphan_entities: list[str] = []
-    for name, sources in node_sources.items():
-        docs = {chunk_to_doc[c] for c in sources if c in chunk_to_doc}
-        if not docs:
-            orphan_entities.append(name)
-            continue
-        for doc_id in docs:
-            doc_entities.setdefault(doc_id, set()).add(name)
-
-    doc_relations: dict[str, set[tuple[str, str]]] = {}
-    orphan_relations: list[list[str]] = []
-    for pair, sources in edge_sources.items():
-        docs = {chunk_to_doc[c] for c in sources if c in chunk_to_doc}
-        if not docs:
-            orphan_relations.append(list(pair))
-            continue
-        for doc_id in docs:
-            doc_relations.setdefault(doc_id, set()).add(pair)
-
-    # Compare with the stored anchor rows.
-    missing_entity_anchors: dict[str, list[str]] = {}
-    for doc_id, names in doc_entities.items():
-        row = await rag.full_entities.get_by_id(doc_id)
-        anchored = set((row or {}).get("entity_names") or [])
-        missing = sorted(names - anchored)
-        if missing:
-            missing_entity_anchors[doc_id] = missing
-
-    missing_relation_anchors: dict[str, list[list[str]]] = {}
-    for doc_id, pairs in doc_relations.items():
-        row = await rag.full_relations.get_by_id(doc_id)
-        anchored = {tuple(p) for p in ((row or {}).get("relation_pairs") or [])}
-        missing = sorted(pairs - anchored)
-        if missing:
-            missing_relation_anchors[doc_id] = [list(p) for p in missing]
+    doc_entities: set[str] = scan["entity_doc_ids"]
+    doc_relations: set[str] = scan["relation_doc_ids"]
 
     # A populated side was checked above. For each terminal document, check
     # row presence on the sides where the graph scan found no contributions.
@@ -311,24 +505,40 @@ async def audit_kg_integrity(
     missing_empty_entities = await _missing_anchor_rows(
         rag.full_entities,
         "entity_names",
-        unchecked_docs - doc_entities.keys(),
+        unchecked_docs - doc_entities,
         batch_size,
     )
     missing_empty_relations = await _missing_anchor_rows(
         rag.full_relations,
         "relation_pairs",
-        unchecked_docs - doc_relations.keys(),
+        unchecked_docs - doc_relations,
         batch_size,
     )
-    for doc_id in missing_empty_entities & doc_relations.keys():
+    for doc_id in missing_empty_entities & doc_relations:
         missing_entity_anchors[doc_id] = []
-    for doc_id in missing_empty_relations & doc_entities.keys():
+    for doc_id in missing_empty_relations & doc_entities:
         missing_relation_anchors[doc_id] = []
     anchorless_docs = sorted(
         (missing_empty_entities | missing_empty_relations)
-        - doc_entities.keys()
-        - doc_relations.keys()
+        - doc_entities
+        - doc_relations
     )
+
+    # Every write below asserts that the scan saw the document's WHOLE
+    # contribution (a created row, or an empty one, is a completeness claim).
+    # A node name stored as several rows, or a node that vanished between the
+    # label and node passes, breaks that premise, so nothing is written.
+    apply_withheld = None
+    if scan["duplicate_entity_rows"] or scan["vanished_entities"]:
+        apply_withheld = (
+            f"{scan['duplicate_entity_rows']} entity name(s) stored as several "
+            f"rows and {scan['vanished_entities']} entity row(s) gone between "
+            f"passes; the node scan is not complete, so no anchor is written. "
+            f"Stop writers (and fix duplicate node rows) and run again."
+        )
+        if apply:
+            logger.warning(f"[kg-integrity] --apply withheld: {apply_withheld}")
+            apply = False
 
     repaired_docs: list[str] = []
     if apply and (missing_entity_anchors or missing_relation_anchors):
@@ -361,14 +571,21 @@ async def audit_kg_integrity(
         )
 
     return {
-        "entities_total": len(node_sources),
-        "relations_total": len(edge_sources),
+        "entities_total": scan["entities_total"],
+        "relations_total": scan["relations_total"],
         "missing_entity_anchors": missing_entity_anchors,
         "missing_relation_anchors": missing_relation_anchors,
-        "orphan_entities": sorted(orphan_entities),
-        "orphan_relations": sorted(orphan_relations),
+        "orphan_entities": sorted(scan["orphan_entities"]),
+        "orphan_relations": sorted(scan["orphan_relations"]),
         "anchorless_docs": anchorless_docs,
         "repaired_docs": sorted(set(repaired_docs)),
+        "duplicate_entity_rows": scan["duplicate_entity_rows"],
+        "vanished_entities": scan["vanished_entities"],
+        "dangling_edge_count": scan["dangling_edge_count"],
+        "dangling_edges": scan["dangling_edges"],
+        "self_loop_count": scan["self_loop_count"],
+        "self_loops": scan["self_loops"],
+        "apply_withheld": apply_withheld,
     }
 
 
@@ -407,6 +624,12 @@ def _print_report(report: dict[str, Any], verbose: bool) -> None:
         f"{len(report['orphan_entities'])} entities, "
         f"{len(report['orphan_relations'])} relations"
     )
+    print(
+        f"Report-only: {report['dangling_edge_count']} dangling edges, "
+        f"{report['self_loop_count']} self-loops"
+    )
+    if report["apply_withheld"]:
+        print(f"Anchors NOT written: {report['apply_withheld']}")
     if report["repaired_docs"]:
         print(f"Repaired anchors for: {', '.join(report['repaired_docs'])}")
     if verbose:
@@ -424,6 +647,10 @@ def _print_report(report: dict[str, Any], verbose: bool) -> None:
             print(f"  orphan entity: {name}")
         for pair in report["orphan_relations"]:
             print(f"  orphan relation: {pair}")
+        for pair in report["dangling_edges"]:
+            print(f"  dangling edge: {pair}")
+        for name in report["self_loops"]:
+            print(f"  self-loop: {name}")
 
 
 async def _async_main(apply: bool, verbose: bool) -> bool:
