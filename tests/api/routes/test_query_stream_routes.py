@@ -320,6 +320,73 @@ class TestQueryStreamProtocolOrder:
             sys.argv = original_argv
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("include_progress", [False, True])
+    async def test_batch_answer_fragments(self, include_progress):
+        from lightrag.api.routers.query_routes import QueryRequest, create_query_routes
+
+        async def fragments():
+            yield ""
+            yield "first"
+            yield "界" * 1023
+            yield "\n"
+            yield "a"
+            yield "🙂"
+
+        class Rag:
+            async def aquery_llm(self, *args, **kwargs):
+                if callback := kwargs.get("progress_callback"):
+                    await callback("extracting_keywords")
+                return {
+                    "data": {"references": [{"reference_id": "7", "file_path": "a"}]},
+                    "llm_response": {
+                        "is_streaming": True,
+                        "response_iterator": fragments(),
+                    },
+                }
+
+        router = create_query_routes(Rag())
+        endpoint = next(
+            route.endpoint for route in router.routes if route.path == "/query/stream"
+        )
+        response = await endpoint(
+            QueryRequest(
+                query="test", include_progress=include_progress, stream_batch_ms=250
+            )
+        )
+        lines = [json.loads(line) async for line in response.body_iterator]
+        if include_progress:
+            assert lines.pop(0) == {"progress": "extracting_keywords"}
+            assert "response_time" in lines.pop()
+        assert lines == [
+            {"references": [{"reference_id": "7", "file_path": "a"}]},
+            {"response": "first"},
+            {"response": "界" * 1023 + "\n"},
+            {"response": "a🙂"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_batch_flush_preserves_inflight_read(self):
+        from lightrag.api.utils_api import iter_async_stream
+
+        resume = asyncio.Event()
+
+        async def fragments():
+            yield "first"
+            yield "pending"
+            await resume.wait()
+            yield "last"
+
+        # Only the timer can release pending text while the provider is stalled.
+        chunks = iter_async_stream(fragments(), text_batch_ms=1)
+        try:
+            assert await anext(chunks) == "first"
+            assert await asyncio.wait_for(anext(chunks), timeout=2) == "pending"
+            resume.set()
+            assert [chunk async for chunk in chunks] == ["last"]
+        finally:
+            await chunks.aclose()
+
+    @pytest.mark.asyncio
     async def test_disconnect_awaits_background_query_cancellation(self):
         """Closing the response generator must finish query-task cleanup."""
         from lightrag.api.routers.query_routes import QueryRequest, create_query_routes
@@ -400,9 +467,11 @@ class TestQueryStreamProtocolOrder:
             try:
                 yield "chunk-1"
                 if disconnect_mode == "asgi_23_upstream_wait":
+                    yield "buffered"
                     waiting_for_next.set()
                     await asyncio.Event().wait()
                 yield "chunk-2"
+                yield "chunk-3"
             finally:
                 # Yield control to verify async cleanup finishes even under
                 # Starlette's level-triggered anyio cancel scope.
@@ -469,6 +538,9 @@ class TestQueryStreamProtocolOrder:
                     "mode": "mix",
                     "include_references": True,
                     "include_progress": include_progress,
+                    "stream_batch_ms": 250
+                    if disconnect_mode == "asgi_23_upstream_wait"
+                    else 0,
                 }
             ).encode()
             disconnected = asyncio.Event()
@@ -539,7 +611,11 @@ class TestQueryStreamProtocolOrder:
                 return
 
             if disconnect_mode == "normal_complete":
-                assert {"response": "chunk-2"} in [json.loads(b) for b in received]
+                assert [
+                    line["response"]
+                    for line in map(json.loads, received)
+                    if "response" in line
+                ] == ["chunk-1", "chunk-2", "chunk-3"]
             elif disconnect_mode != "asgi_24_start_oserror":
                 assert json.loads(received[-1]) == {"response": "chunk-1"}
             assert close_count == 1

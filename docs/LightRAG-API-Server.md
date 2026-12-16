@@ -1389,6 +1389,28 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 - Only `/query/data` returns the diagnostics. `/query` and `/query/stream` accept the field but do not return them.
 - In `naive` mode and for the vector part of `mix`, vector search itself returns at most `chunk_top_k` chunks, so chunks ranked below that limit never appear in any stage.
 
+### Batching streamed answer text
+
+If your client parses and redraws once per NDJSON line, try a short batching
+window on `POST /query/stream` when the model produces many tiny fragments.
+
+```json
+{"query": "How do the reports differ?", "stream_batch_ms": 25}
+```
+
+The first nonempty answer fragment goes out immediately. Each subsequent
+batch starts its own timer with its first fragment. The server flushes when
+the timer expires (even during a pause), when the batch reaches 1,024
+characters, or before completion or a provider error. It keeps individual
+fragments intact, so a batch can exceed the threshold. The timer limits
+intentional buffering only. A slow client or proxy can still delay delivery.
+
+Use an integer from 0 to 250 milliseconds. The default of 0 preserves one
+record per nonempty fragment. Concatenate the `response` values in order
+without adding separators. References, progress events, timing metadata and
+complete answers keep their usual format and order. This setting has no
+effect on retrieval, model calls, or non-streaming answers.
+
 ### Restricting a Query to Documents
 
 `/query`, `/query/stream` and `/query/data` accept an optional `doc_ids` list (at most 1000 ids), in every mode except `bypass`. Every chunk and reference in the answer comes from those documents.

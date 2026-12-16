@@ -171,6 +171,16 @@ class QueryRequest(BaseModel):
         description="If True, /query/data adds metadata.retrieval_diagnostics: the chunk IDs that survive each retrieval stage of this same query (merged, after_rerank_top_n, after_rerank, after_top_k, after_token_truncation, final_context). If retrieval runs but returns no results, the failure metadata includes the stages reached. A missing stage was skipped. An empty list means the stage ran and kept nothing. Only /query/data returns diagnostics. /query and /query/stream accept the field but never return them. Costs no extra retrieval or LLM call.",
     )
 
+    stream_batch_ms: int = Field(
+        default=0,
+        ge=0,
+        le=250,
+        strict=True,
+        description="Only for /query/stream. Send the first answer fragment immediately, "
+        "then combine text for up to this many milliseconds or until 1024 characters "
+        "accumulate. Zero (default) sends each fragment separately.",
+    )
+
     include_progress: Optional[bool] = Field(
         default=False,
         description="If True, emits retrieval pipeline progress events (e.g. "
@@ -307,7 +317,12 @@ class QueryRequest(BaseModel):
         # Exclude API-level parameters that don't belong in QueryParam
         request_data = self.model_dump(
             exclude_none=True,
-            exclude={"query", "include_chunk_content", "include_progress"},
+            exclude={
+                "query",
+                "include_chunk_content",
+                "include_progress",
+                "stream_batch_ms",
+            },
         )
 
         # Ensure `mode` and `stream` are set explicitly
@@ -733,6 +748,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
         include_references: bool,
         include_chunk_content: bool,
         include_response_time: bool,
+        stream_batch_ms: int,
         start_time: float,
         close_response_stream: Callable[[], Awaitable[None]] | None = None,
     ):
@@ -774,6 +790,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                         chunks = iter_async_stream(
                             response_stream,
                             close_stream=close_upstream,
+                            text_batch_ms=stream_batch_ms,
                         )
                         try:
                             async for chunk in chunks:
@@ -1189,6 +1206,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                             include_references=include_references,
                             include_chunk_content=include_chunk_content,
                             include_response_time=True,
+                            stream_batch_ms=request.stream_batch_ms,
                             start_time=start_time,
                             close_response_stream=close_response_stream,
                         )
@@ -1235,6 +1253,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     include_references=request.include_references,
                     include_chunk_content=request.include_chunk_content,
                     include_response_time=False,
+                    stream_batch_ms=request.stream_batch_ms,
                     start_time=start_time,
                     close_response_stream=close_response_stream,
                 )

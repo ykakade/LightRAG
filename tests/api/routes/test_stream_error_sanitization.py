@@ -45,8 +45,11 @@ class _ProviderError(RuntimeError):
     pass
 
 
-async def _failing_stream(*_args, **_kwargs):
+async def _failing_stream(*_args, buffered=False, **_kwargs):
     yield "partial "
+    if buffered:
+        yield "still "
+        yield "here"
     raise _ProviderError(_SECRET)
 
 
@@ -120,7 +123,7 @@ class _QueryRAG:
         return {
             "llm_response": {
                 "is_streaming": True,
-                "response_iterator": _failing_stream(),
+                "response_iterator": _failing_stream(buffered=True),
             },
             "data": {"references": []},
         }
@@ -138,13 +141,20 @@ def test_query_stream_mid_stream_failure_is_sanitized(
 ):
     response = _query_client(_QueryRAG()).post(
         "/query/stream",
-        json={"query": "test", "mode": "mix", "include_progress": include_progress},
+        json={
+            "query": "test",
+            "mode": "mix",
+            "include_progress": include_progress,
+            "stream_batch_ms": 250,
+        },
     )
 
     assert response.status_code == 200
     _assert_no_secret(response.text)
     lines = _ndjson(response.text)
-    assert {"response": "partial "} in lines
+    start = lines.index({"response": "partial "})
+    assert lines[start + 1] == {"response": "still here"}
+    assert "error" in lines[start + 2]
     errors = [line["error"] for line in lines if "error" in line]
     assert len(errors) == 1
     _assert_logged_under(lightrag_log_records, _error_id(errors[0]))

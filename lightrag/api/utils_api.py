@@ -157,10 +157,13 @@ async def iter_async_stream(
     *,
     close_stream: Callable[[], Awaitable[None]] | None = None,
     wrap_upstream_cancel: bool = False,
+    text_batch_ms: int = 0,
 ) -> AsyncGenerator[Any, None]:
     """Iterate ``stream`` in an isolated task so disconnect cancellation cannot
     abort unshielded async cleanup inside the upstream generator's ``finally``.
 
+    For text streams only, positive ``text_batch_ms`` combines fragments after
+    the first nonempty one. The window starts with the oldest pending text.
     Close it explicitly (``aclose()`` in a ``finally``, or
     ``contextlib.aclosing``): a bare ``async for`` does not close this generator
     when the consumer is closed at a ``yield``, leaving the producer task and the
@@ -220,12 +223,29 @@ async def iter_async_stream(
             in_producer_cleanup = True
             await _close_all()
 
+    first_text = True
+    pending: list[str] = []
+    pending_chars = 0
+    deadline = 0.0
     producer_task = asyncio.create_task(_producer())
     try:
         while True:
             ready_future = loop.create_future()
             want_next.set()
+            if pending:
+                # A timeout must leave the same read alive. Cancelling it would
+                # interrupt the provider and lose the next fragment.
+                remaining = deadline - loop.time()
+                if remaining > 0:
+                    await asyncio.wait((ready_future,), timeout=remaining)
+                if not ready_future.done():
+                    yield "".join(pending)
+                    pending.clear()
+                    pending_chars = 0
+
             kind, payload = await ready_future
+            if pending and kind in ("stop", "error"):
+                yield "".join(pending)
             if kind == "stop":
                 break
             if kind == "upstream_cancel":
@@ -234,6 +254,21 @@ async def iter_async_stream(
                 raise payload
             if kind == "error":
                 raise payload
+            if text_batch_ms:
+                if not payload:
+                    continue
+                if first_text:
+                    first_text = False
+                else:
+                    if not pending:
+                        deadline = loop.time() + text_batch_ms / 1000
+                    pending.append(payload)
+                    pending_chars += len(payload)
+                    if pending_chars < 1024 and loop.time() < deadline:
+                        continue
+                    payload = "".join(pending)
+                    pending.clear()
+                    pending_chars = 0
             yield payload
     finally:
         stop_requested = True
