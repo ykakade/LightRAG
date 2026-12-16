@@ -77,6 +77,7 @@ def _make_storage(*, namespace="entities", workspace="test_ws"):
     storage._pending_vector_deletes = set()
     storage._flush_lock = asyncio.Lock()
     storage._client = MagicMock()
+    storage._search_params = None
     return storage
 
 
@@ -504,26 +505,41 @@ def _chunks_storage(recorder=None):
     return s
 
 
+_TUNED_SEARCH = models.SearchParams(
+    hnsw_ef=96,
+    quantization=models.QuantizationSearchParams(rescore=True, oversampling=2.5),
+)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "doc_ids, conditions",
+    "doc_ids, conditions, search_params",
     [
-        pytest.param(None, ["workspace_id"], id="unfiltered"),
+        pytest.param(None, ["workspace_id"], None, id="unfiltered"),
         pytest.param(
-            ["doc-b", "doc-a", "doc-a"], ["workspace_id", "full_doc_id"], id="filtered"
+            ["doc-b", "doc-a", "doc-a"],
+            ["workspace_id", "full_doc_id"],
+            None,
+            id="filtered",
         ),
+        # QDRANT_SEARCH_* set: the params ride on every query; unset, the
+        # kwarg is not sent at all, so the server defaults apply.
+        pytest.param(None, ["workspace_id"], _TUNED_SEARCH, id="tuned"),
     ],
 )
 async def test_query_runs_in_the_qdrant_pool_and_filters_the_selection(
-    doc_ids, conditions
+    doc_ids, conditions, search_params
 ):
     rec = _ThreadRecorder()
     s = _chunks_storage(rec)
+    s._search_params = search_params
 
     rows = await s.query("q", top_k=3, query_embedding=[0.1] * 4, doc_ids=doc_ids)
 
     rec.assert_all_in_pool(1)
-    must = s._client.query_points.call_args.kwargs["query_filter"].must
+    kwargs = s._client.query_points.call_args.kwargs
+    assert kwargs.get("search_params", "absent") == (search_params or "absent")
+    must = kwargs["query_filter"].must
     assert [c.key for c in must] == conditions
     if doc_ids:
         assert must[1].match == models.MatchAny(any=["doc-a", "doc-b"])

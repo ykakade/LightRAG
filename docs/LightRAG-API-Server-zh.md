@@ -1085,6 +1085,8 @@ PostgreSQL 存储默认在启动时建表并执行迁移，因此所配置的数
 
 **Milvus 索引配置:** LightRAG 现在可通过环境变量支持对 Milvus 向量存储的可配置索引类型（AUTOINDEX、HNSW、HNSW_SQ、IVF_FLAT 等）。HNSW_SQ 需要 Milvus 2.6.8 或更高版本，并能显著节省内存。有关完整的配置选项，请参阅 [MilvusConfigurationGuide.md](./MilvusConfigurationGuide.md) 文件。
 
+**Qdrant 量化配置:** `QdrantVectorDBStorage` 可以量化存储向量（`QDRANT_QUANTIZATION=scalar` 或 `binary`），将原始向量放在磁盘上（`QDRANT_VECTORS_ON_DISK=true`），并为每次查询传递 `hnsw_ef`、重新打分和过采样参数（`QDRANT_SEARCH_*`）。这些设置均为可选。有关变量说明、对已有集合的生效方式以及内存、延迟和召回率的实测数据，请参阅 [QdrantConfigurationGuide.md](./QdrantConfigurationGuide.md) 文件。
+
 您可以通过环境变量选择存储实现。例如，在首次启动 API 服务器之前，您可以将以下环境变量设置为特定的存储实现名称：
 
 ```

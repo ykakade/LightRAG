@@ -1121,6 +1121,8 @@ The table above lists only the connection parameters required at startup. Each s
 
 **Milvus Index Configuration:** LightRAG now supports configurable index types for Milvus vector storage (AUTOINDEX, HNSW, HNSW_SQ, IVF_FLAT, etc.) through environment variables. HNSW_SQ requires Milvus 2.6.8+ and provides significant memory savings. For the complete configuration options, see [MilvusConfigurationGuide.md](./MilvusConfigurationGuide.md).
 
+**Qdrant Quantization:** `QdrantVectorDBStorage` can store its vectors quantized (`QDRANT_QUANTIZATION=scalar` or `binary`), keep the original vectors on disk (`QDRANT_VECTORS_ON_DISK=true`) and pass `hnsw_ef`, rescoring and oversampling to every query (`QDRANT_SEARCH_*`). All of it is opt-in. For the variables, how they reach an existing collection and measured RAM, latency and recall, see [QdrantConfigurationGuide.md](./QdrantConfigurationGuide.md).
+
 You can select the storage implementation by configuring environment variables. For instance, prior to the initial launch of the API server, you can set the following environment variable to specify your desired storage implementation:
 
 ```

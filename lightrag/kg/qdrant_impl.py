@@ -23,6 +23,8 @@ from ..exceptions import (
 from ..kg.shared_storage import get_data_init_lock, get_namespace_lock
 from ..namespace import NameSpace
 from ..utils import (
+    ENV_BOOL_FALSE_WORDS,
+    ENV_BOOL_TRUE_WORDS,
     _bounded_submit_impl,
     _cooperative_yield,
     bounded_submit,
@@ -221,6 +223,184 @@ def _ensure_payload_indexes(
         )
 
 
+_QDRANT_QUANTIZATION_KINDS = ("none", "scalar", "binary")
+
+
+def _tuning_env(name: str) -> str | None:
+    """The stripped value of ``name``, or ``None`` when unset or blank."""
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return None
+    return value.strip()
+
+
+def _tuning_bool(name: str) -> bool | None:
+    value = _tuning_env(name)
+    if value is None:
+        return None
+    lowered = value.lower()
+    if lowered in ENV_BOOL_TRUE_WORDS:
+        return True
+    if lowered in ENV_BOOL_FALSE_WORDS:
+        return False
+    raise ValueError(f"{name}={value!r} is not a boolean (use true or false)")
+
+
+@dataclass(frozen=True)
+class QdrantTuning:
+    """Opt-in collection and search settings read from ``QDRANT_*`` variables.
+
+    ``None`` means "unset": a new collection gets the server default and an
+    existing collection keeps what it has, so a server started without the
+    variable never undoes a setting another one applied to the shared
+    collection. Invalid values raise ``ValueError`` naming the variable.
+    See ``docs/QdrantConfigurationGuide.md``.
+    """
+
+    quantization: str | None = None
+    quantization_always_ram: bool = True
+    vectors_on_disk: bool | None = None
+    search_hnsw_ef: int | None = None
+    search_rescore: bool | None = None
+    search_oversampling: float | None = None
+
+    @classmethod
+    def from_env(cls) -> "QdrantTuning":
+        quantization = _tuning_env("QDRANT_QUANTIZATION")
+        if quantization is not None:
+            quantization = quantization.lower()
+            if quantization not in _QDRANT_QUANTIZATION_KINDS:
+                raise ValueError(
+                    f"QDRANT_QUANTIZATION={quantization!r} is not one of "
+                    f"{', '.join(_QDRANT_QUANTIZATION_KINDS)}"
+                )
+
+        hnsw_ef = _tuning_env("QDRANT_SEARCH_HNSW_EF")
+        if hnsw_ef is not None:
+            try:
+                hnsw_ef = int(hnsw_ef)
+            except ValueError:
+                hnsw_ef = 0
+            if hnsw_ef <= 0:
+                raise ValueError(
+                    f"QDRANT_SEARCH_HNSW_EF={_tuning_env('QDRANT_SEARCH_HNSW_EF')!r}"
+                    " must be a positive integer"
+                )
+
+        oversampling = _tuning_env("QDRANT_SEARCH_OVERSAMPLING")
+        if oversampling is not None:
+            try:
+                oversampling = float(oversampling)
+            except ValueError:
+                oversampling = 0.0
+            # ``not >=`` also rejects NaN.
+            if not oversampling >= 1.0:
+                raise ValueError(
+                    "QDRANT_SEARCH_OVERSAMPLING="
+                    f"{_tuning_env('QDRANT_SEARCH_OVERSAMPLING')!r} must be a "
+                    "number >= 1"
+                )
+
+        always_ram = _tuning_bool("QDRANT_QUANTIZATION_ALWAYS_RAM")
+        return cls(
+            quantization=quantization,
+            quantization_always_ram=True if always_ram is None else always_ram,
+            vectors_on_disk=_tuning_bool("QDRANT_VECTORS_ON_DISK"),
+            search_hnsw_ef=hnsw_ef,
+            search_rescore=_tuning_bool("QDRANT_SEARCH_RESCORE"),
+            search_oversampling=oversampling,
+        )
+
+    def quantization_config(
+        self,
+    ) -> models.ScalarQuantization | models.BinaryQuantization | None:
+        """The config for ``create_collection``; ``None`` for unset or ``none``."""
+        if self.quantization == "scalar":
+            return models.ScalarQuantization(
+                scalar=models.ScalarQuantizationConfig(
+                    type=models.ScalarType.INT8,
+                    always_ram=self.quantization_always_ram,
+                )
+            )
+        if self.quantization == "binary":
+            return models.BinaryQuantization(
+                binary=models.BinaryQuantizationConfig(
+                    always_ram=self.quantization_always_ram,
+                )
+            )
+        return None
+
+    def search_params(self) -> models.SearchParams | None:
+        """``search_params`` for ``query_points``; ``None`` when none is set."""
+        quantization = None
+        if self.search_rescore is not None or self.search_oversampling is not None:
+            quantization = models.QuantizationSearchParams(
+                rescore=self.search_rescore,
+                oversampling=self.search_oversampling,
+            )
+        if self.search_hnsw_ef is None and quantization is None:
+            return None
+        return models.SearchParams(
+            hnsw_ef=self.search_hnsw_ef, quantization=quantization
+        )
+
+
+def _quantization_state(config: Any) -> tuple[str, bool | None]:
+    """``(kind, always_ram)`` of a collection's stored quantization config."""
+    if isinstance(config, models.ScalarQuantization):
+        return "scalar", config.scalar.always_ram
+    if isinstance(config, models.BinaryQuantization):
+        return "binary", config.binary.always_ram
+    if config is None:
+        return "none", None
+    # Product quantization, or a type this client does not know: name it so
+    # a configured kind never compares equal to it.
+    return type(config).__name__, None
+
+
+def _apply_collection_tuning(
+    client: QdrantClient, collection_name: str, tuning: QdrantTuning
+) -> None:
+    """Bring an existing collection's quantization and on-disk setting in line
+    with ``tuning``, touching only what is set and differs.
+
+    Qdrant applies the change in the background: the collection keeps serving
+    while it re-quantizes or moves vectors, so this does not block startup on
+    the rebuild.
+    """
+    if tuning.quantization is None and tuning.vectors_on_disk is None:
+        return
+
+    info = client.get_collection(collection_name)
+    update: dict[str, Any] = {}
+
+    if tuning.quantization is not None:
+        current = _quantization_state(info.config.quantization_config)
+        if tuning.quantization == "none":
+            if current[0] != "none":
+                update["quantization_config"] = models.Disabled.DISABLED
+        elif current != (tuning.quantization, tuning.quantization_always_ram):
+            update["quantization_config"] = tuning.quantization_config()
+
+    if tuning.vectors_on_disk is not None:
+        vectors = info.config.params.vectors
+        # A named-vector collection is not one this storage created: leave it.
+        if isinstance(vectors, models.VectorParams) and bool(vectors.on_disk) != bool(
+            tuning.vectors_on_disk
+        ):
+            update["vectors_config"] = {
+                "": models.VectorParamsDiff(on_disk=tuning.vectors_on_disk)
+            }
+
+    if not update:
+        return
+    client.update_collection(collection_name=collection_name, **update)
+    logger.info(
+        f"Qdrant: updated collection '{collection_name}' "
+        f"({', '.join(sorted(update))}); Qdrant applies it in the background"
+    )
+
+
 def workspace_filter_condition(workspace: str) -> models.FieldCondition:
     """
     Create a workspace filter condition for Qdrant queries.
@@ -339,6 +519,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         vectors_config: models.VectorParams,
         hnsw_config: models.HnswConfigDiff,
         model_suffix: str,
+        tuning: QdrantTuning | None = None,
     ):
         """
         Setup Qdrant collection with migration support from legacy collections.
@@ -355,6 +536,10 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             workspace: Workspace identifier for data isolation
             vectors_config: Vector configuration parameters for the collection
             hnsw_config: HNSW index configuration diff for the collection
+            tuning: Quantization and on-disk settings. A new collection is
+                created with the quantization (the on-disk setting rides on
+                ``vectors_config``); an existing one is updated where a setting
+                is set and differs (``_apply_collection_tuning``).
         """
         if not namespace or not workspace:
             raise ValueError("namespace and workspace must be provided")
@@ -367,6 +552,10 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         legacy_collection = _find_legacy_collection(
             client, namespace, workspace, model_suffix
         )
+        if tuning is None:
+            tuning = QdrantTuning()
+        if new_collection_exists:
+            _apply_collection_tuning(client, collection_name, tuning)
 
         # Case 1: Only new collection exists or  new collection is the same as legacy collection
         #         No data migration needed,  and ensuring index is created then return
@@ -452,8 +641,15 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                                 ),
                             )
 
+            create_kwargs: dict[str, Any] = {}
+            quantization_config = tuning.quantization_config()
+            if quantization_config is not None:
+                create_kwargs["quantization_config"] = quantization_config
             client.create_collection(
-                collection_name, vectors_config=vectors_config, hnsw_config=hnsw_config
+                collection_name,
+                vectors_config=vectors_config,
+                hnsw_config=hnsw_config,
+                **create_kwargs,
             )
             logger.info(f"Qdrant: Collection '{collection_name}' created successfully")
             if not legacy_collection:
@@ -687,6 +883,10 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                 "cosine_better_than_threshold must be specified in vector_db_storage_cls_kwargs"
             )
         self.cosine_better_than_threshold = cosine_threshold
+        # Read here, not in initialize(), so a bad value fails when LightRAG
+        # is constructed rather than at the first storage call.
+        self._tuning = QdrantTuning.from_env()
+        self._search_params = self._tuning.search_params()
 
         # Initialize client as None - will be created in initialize() method
         self._client = None
@@ -864,12 +1064,14 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                     vectors_config=models.VectorParams(
                         size=self.embedding_func.embedding_dim,
                         distance=models.Distance.COSINE,
+                        on_disk=self._tuning.vectors_on_disk,
                     ),
                     hnsw_config=models.HnswConfigDiff(
                         payload_m=16,
                         m=0,
                     ),
                     model_suffix=self.model_suffix,
+                    tuning=self._tuning,
                 )
 
                 # Removed duplicate max batch size initialization
@@ -961,6 +1163,9 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             )  # higher priority for query
             embedding = embedding_result[0]
 
+        search_kwargs: dict[str, Any] = {}
+        if self._search_params is not None:
+            search_kwargs["search_params"] = self._search_params
         response = await run_in_qdrant_executor(
             self._client.query_points,
             collection_name=self.final_namespace,
@@ -969,6 +1174,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             with_payload=True,
             score_threshold=self.cosine_better_than_threshold,
             query_filter=models.Filter(must=conditions),
+            **search_kwargs,
         )
         results = response.points
 
