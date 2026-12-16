@@ -212,6 +212,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_gsub.add_argument("--max-depth", type=int, default=None)
     p_gsub.add_argument("--max-nodes", type=int, default=None)
 
+    p_gpath = graph_sub.add_parser(
+        "path", help="Find a shortest relation path between two entities"
+    )
+    p_gpath.add_argument("source", help="Start entity name")
+    p_gpath.add_argument("target", help="End entity name")
+    p_gpath.add_argument("--max-depth", type=int, default=None)
+    p_gpath.add_argument("--max-visited", type=int, default=None)
+
     # documents
     p_docs = subparsers.add_parser(
         "documents", help="List, track, insert, or upload documents"
@@ -615,6 +623,14 @@ async def dispatch_command(
             )
             return DispatchOutcome(
                 await client.get_knowledge_graph(args.label, **kwargs)
+            )
+        if args.graph_command == "path":
+            kwargs = _omit_none(
+                max_depth=args.max_depth,
+                max_visited=args.max_visited,
+            )
+            return DispatchOutcome(
+                await client.find_graph_path(args.source, args.target, **kwargs)
             )
 
     if cmd == "documents":

@@ -82,6 +82,12 @@ class _RecordingClient:
         self.calls.append(("get_knowledge_graph", (label,), kwargs))
         return {"nodes": [], "edges": []}
 
+    async def find_graph_path(
+        self, source: str, target: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        self.calls.append(("find_graph_path", (source, target), kwargs))
+        return {"status": "found", "path": [source, target]}
+
     async def list_documents(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("list_documents", (), kwargs))
         return {
@@ -199,6 +205,21 @@ class _RecordingClient:
             "get_knowledge_graph",
             ("LightRAG",),
             {"max_depth": 3, "max_nodes": 50},
+        ),
+        (
+            [
+                "graph",
+                "path",
+                "Alice",
+                "Bob",
+                "--max-depth",
+                "6",
+                "--max-visited",
+                "90",
+            ],
+            "find_graph_path",
+            ("Alice", "Bob"),
+            {"max_depth": 6, "max_visited": 90},
         ),
         (["documents", "list"], "list_documents", (), {}),
         (

@@ -305,6 +305,26 @@ def create_mcp_server(
         return await _run_call(_get_client().get_knowledge_graph(label, **kwargs))
 
     @server.tool(
+        name="lightrag_graph_path",
+        title="Find How Two Entities Are Connected",
+        description=(
+            "Find a shortest chain of relations between two entity labels "
+            "(use 'lightrag_graph_search' to get canonical names). 'status' is "
+            "found, not_connected, depth_limit (no path within max_depth hops) "
+            "or budget_exhausted (search stopped early; a path may exist)."
+        ),
+        annotations=read_only,
+    )
+    async def lightrag_graph_path(
+        source: str,
+        target: str,
+        max_depth: int | None = None,
+        max_visited: int | None = None,
+    ) -> dict[str, Any]:
+        kwargs = _omit_none(max_depth=max_depth, max_visited=max_visited)
+        return await _run_call(_get_client().find_graph_path(source, target, **kwargs))
+
+    @server.tool(
         name="lightrag_documents_list",
         title="List Indexed Documents",
         description="List documents with pagination, status filters, and sorting.",

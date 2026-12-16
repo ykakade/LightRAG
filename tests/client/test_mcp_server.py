@@ -33,6 +33,7 @@ _READ_ONLY_TOOLS = {
     "lightrag_retrieve",
     "lightrag_graph_search",
     "lightrag_graph_subgraph",
+    "lightrag_graph_path",
     "lightrag_documents_list",
     "lightrag_documents_status",
     "lightrag_documents_failed",
@@ -120,6 +121,12 @@ class _RecordingClient:
     async def get_knowledge_graph(self, label: str, **kwargs: Any) -> dict[str, Any]:
         self._record("get_knowledge_graph", label, **kwargs)
         return {"nodes": [{"id": label}], "edges": []}
+
+    async def find_graph_path(
+        self, source: str, target: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        self._record("find_graph_path", source, target, **kwargs)
+        return {"status": "found", "path": [source, target]}
 
     async def list_documents(self, **kwargs: Any) -> dict[str, Any]:
         self._record("list_documents", **kwargs)
@@ -322,6 +329,14 @@ async def test_write_tools_disabled_by_default_and_never_exposes_destructive_too
             ("LightRAG",),
             {"max_depth": 3, "max_nodes": 50},
             {"nodes": [{"id": "LightRAG"}], "edges": []},
+        ),
+        (
+            "lightrag_graph_path",
+            {"source": "Alice", "target": "Bob", "max_depth": 5, "max_visited": 40},
+            "find_graph_path",
+            ("Alice", "Bob"),
+            {"max_depth": 5, "max_visited": 40},
+            {"status": "found", "path": ["Alice", "Bob"]},
         ),
         ("lightrag_documents_list", {}, "list_documents", (), {}, _DOCUMENTS_RAW),
         (

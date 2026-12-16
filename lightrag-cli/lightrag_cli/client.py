@@ -562,6 +562,23 @@ class LightRAGClient:
             params={"label": cleaned, "max_depth": depth, "max_nodes": nodes},
         )
 
+    async def find_graph_path(
+        self,
+        source: str,
+        target: str,
+        *,
+        max_depth: int = 4,
+        max_visited: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "source": _require_non_empty_str(source, "source"),
+            "target": _require_non_empty_str(target, "target"),
+            "max_depth": _validate_int(max_depth, "max_depth"),
+        }
+        if max_visited is not None:
+            params["max_visited"] = _validate_int(max_visited, "max_visited")
+        return await self._request("GET", "/graph/path", params=params)
+
     async def list_documents(
         self,
         *,

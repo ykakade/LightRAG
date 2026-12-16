@@ -45,6 +45,7 @@ All tools delegate directly to `lightrag_cli.LightRAGClient` and mirror the CLI 
 | `lightrag_retrieve` | No | Raw entities, relationships, chunks, and references via `/query/data` |
 | `lightrag_graph_search` | No | Fuzzy-search canonical entity labels |
 | `lightrag_graph_subgraph` | No | Fetch a connected subgraph around an entity label |
+| `lightrag_graph_path` | No | Find a shortest relation path between two entity labels, with a `status` that tells "not connected" apart from a search that stopped at its limits |
 | `lightrag_documents_list` | No | Paginated document listing with status filters and sorting |
 | `lightrag_documents_status` | No | Track ingestion status by `track_id` |
 | `lightrag_documents_failed` | No | List failed documents and their error messages |

@@ -3322,6 +3322,44 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             node_label, max_depth, max_nodes
         )
 
+    async def aget_entity_path(
+        self,
+        source: str,
+        target: str,
+        max_depth: int = 4,
+        max_visited: int = 10_000,
+    ) -> dict[str, Any]:
+        """Find a shortest relation path between two entities.
+
+        Both names are resolved like the graph edit APIs resolve them
+        (``resolve_entity_name_for_lookup``). Raises ``EntityNotFoundError``
+        (a ``ValueError``) when either entity does not exist and
+        ``ValueError`` when a limit is out of range; the returned
+        dict is ``EntityPathResult.to_dict()`` from ``lightrag.graph_path``,
+        whose ``status`` tells a definite "not connected" apart from a search
+        cut short by ``max_depth`` or ``max_visited``.
+        """
+        from lightrag.graph_path import EntityNotFoundError, find_entity_path
+        from lightrag.utils_graph import resolve_entity_name_for_lookup
+
+        graph = self.chunk_entity_relation_graph
+        resolved: list[str] = []
+        for role, name in (("source", source), ("target", target)):
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"{role} entity name must be a non-empty string")
+            stored = await resolve_entity_name_for_lookup(graph, name)
+            if not await graph.has_node(stored):
+                raise EntityNotFoundError(f"{role} entity '{name}' does not exist")
+            resolved.append(stored)
+        result = await find_entity_path(
+            graph,
+            resolved[0],
+            resolved[1],
+            max_depth=max_depth,
+            max_visited=max_visited,
+        )
+        return result.to_dict()
+
     def insert(
         self,
         input: str | list[str],

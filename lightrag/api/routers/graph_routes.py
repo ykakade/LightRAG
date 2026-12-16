@@ -12,6 +12,7 @@ from lightrag.exceptions import (
     AdminWriteHoldExceededError,
     PipelineReservationConflictError,
 )
+from lightrag.graph_path import EntityNotFoundError
 from lightrag.utils import logger
 from lightrag.utils_graph import resolve_entity_name_for_lookup
 from ..utils_api import get_combined_auth_dependency, internal_server_error
@@ -332,6 +333,51 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             )
         except Exception as e:
             logger.error(f"Error getting knowledge graph for label '{label}': {str(e)}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+
+    @router.get("/graph/path", dependencies=[Depends(combined_auth)])
+    async def get_entity_path(
+        source: str = Query(..., min_length=1, description="Start entity name"),
+        target: str = Query(..., min_length=1, description="End entity name"),
+        max_depth: int = Query(
+            4, ge=1, le=10, description="Maximum number of hops in the path"
+        ),
+        max_visited: int = Query(
+            10_000,
+            ge=2,
+            le=1_000_000,
+            description="Stop the search after discovering this many entities",
+        ),
+    ):
+        """
+        Find a shortest relation path between two entities.
+
+        Relations are undirected. The search is a bidirectional breadth-first
+        search bounded by ``max_depth`` hops and ``max_visited`` discovered
+        entities. ``status`` tells the outcomes apart:
+
+        * ``found``: ``path``, ``nodes`` and ``edges`` hold the path, in order;
+          ``nodes`` and ``edges`` use the same shape as ``GET /graphs``.
+        * ``not_connected``: no path of any length exists.
+        * ``depth_limit``: no path of at most ``max_depth`` hops exists.
+        * ``budget_exhausted``: the search stopped at ``max_visited``; a
+          path may still exist.
+
+        Returns 404 when either entity does not exist.
+        """
+        try:
+            return await rag.aget_entity_path(
+                source, target, max_depth=max_depth, max_visited=max_visited
+            )
+        except EntityNotFoundError as missing:
+            raise HTTPException(status_code=404, detail=str(missing))
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        except Exception as e:
+            logger.error(
+                f"Error finding a path from '{source}' to '{target}': {str(e)}"
+            )
             logger.error(traceback.format_exc())
             raise internal_server_error(e)
 

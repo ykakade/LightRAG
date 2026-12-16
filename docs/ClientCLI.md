@@ -48,6 +48,7 @@ lightrag retrieve "graph indexing" --mode hybrid --chunk-top-k 8
 # Knowledge graph exploration
 lightrag graph search "LightRAG" --limit 10
 lightrag graph subgraph "LightRAG" --max-depth 2 --max-nodes 50
+lightrag graph path "Marie Curie" "Nobel Prize" --max-depth 4
 
 # Document listing, tracking, text insertion, and local file uploads
 lightrag documents list --page 1 --page-size 20 --status processed --status failed

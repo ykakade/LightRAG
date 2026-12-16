@@ -1588,6 +1588,34 @@ You can test the API endpoints using the provided curl commands or through the S
 
 The `/health` endpoint reports operational state and selected configuration, including role LLM configuration, LLM/embedding/rerank queue status, workspace/storage workspace mapping, VLM enablement, rerank enablement, and pipeline busy/scanning/destructive status. It always returns HTTP 200 so it stays usable as a liveness probe, but the configuration and operational diagnostics are returned **only to authenticated callers** (valid JWT or `X-API-Key`). Unauthenticated callers receive only liveness signals (`status`, `auth_mode`, `core_version`, `api_version`, `pipeline_busy`/`pipeline_active`, and the WebUI title/availability fields — all of which are also exposed by the unauthenticated `/auth-status` endpoint or are plain booleans). Provide credentials to retrieve the full payload, e.g. `curl -H "X-API-Key: <key>" http://localhost:9621/health`.
 
+### Finding How Two Entities Are Connected
+
+`GET /graph/path` returns a shortest chain of relations between two entities. Relations are undirected, and both names are resolved the same way as the graph edit endpoints resolve them.
+
+```bash
+curl -H "X-API-Key: <key>" \
+  "http://localhost:9621/graph/path?source=Marie%20Curie&target=Nobel%20Prize&max_depth=4"
+```
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `source`, `target` | required | Entity names. An unknown name returns 404. |
+| `max_depth` | `4` | Longest path to look for, in hops (1-10). |
+| `max_visited` | `10000` | Stop after discovering this many entities (2-1000000). |
+
+The response holds `path` (entity ids from source to target), `hops`, and `nodes` / `edges` with their stored properties in path order. The node and edge shape is the same as `GET /graphs`. Read `status` before you use the path:
+
+| `status` | Meaning |
+|---|---|
+| `found` | `path` holds a shortest path. |
+| `not_connected` | No path of any length exists. |
+| `depth_limit` | No path of at most `max_depth` hops exists. A longer path can exist. |
+| `budget_exhausted` | The search stopped at `max_visited`. A path can still exist. |
+
+`stats` reports the work done (`visited_nodes`, `expanded_nodes`, `neighbor_queries`). The search reads neighbours through `get_nodes_edges_batch`, so it works on every graph backend. See [EntityPathSearch.md](design/EntityPathSearch.md) for the algorithm and its measured cost.
+
+The same search is available as `LightRAG.aget_entity_path()`, as `lightrag graph path` in the CLI and as the `lightrag_graph_path` MCP tool.
+
 ## Asynchronous Document Indexing with Progress Tracking
 
 LightRAG implements asynchronous document indexing to enable frontend monitoring and querying of document processing progress. Upon uploading files or inserting text through designated endpoints, a unique Track ID is returned to facilitate real-time progress monitoring.
