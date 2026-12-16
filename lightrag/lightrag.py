@@ -52,6 +52,7 @@ from lightrag.constants import (
     DEFAULT_MAX_EXTRACTION_RECORDS,
     DEFAULT_MAX_EXTRACTION_ENTITIES,
     DEFAULT_FORCE_LLM_SUMMARY_ON_MERGE,
+    DEFAULT_SUMMARY_MAX_PARALLEL_GROUPS,
     DEFAULT_TOP_K,
     DEFAULT_CHUNK_TOP_K,
     DEFAULT_MAX_ENTITY_TOKENS,
@@ -1676,6 +1677,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     Declared at the end because field order is public API.
     """
 
+    summary_max_parallel_groups: int = field(
+        default=get_env_value(
+            "SUMMARY_MAX_PARALLEL_GROUPS", DEFAULT_SUMMARY_MAX_PARALLEL_GROUPS, int
+        )
+    )
+    """How many map-phase groups of one entity/relation description summary
+    run at the same time. Each group is one LLM call, still bounded by the
+    extract role's own concurrency limit; ``1`` summarizes them one after
+    another. Values below 1 are raised to 1 with a warning.
+    Declared at the end because field order is public API."""
+
     def _mark_addon_params_dirty(self) -> None:
         self._addon_params_dirty = True
 
@@ -2228,6 +2240,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             logger.warning(
                 f"force_llm_summary_on_merge should be at least 3, got {self.force_llm_summary_on_merge}"
             )
+        if self.summary_max_parallel_groups < 1:
+            logger.warning(
+                f"summary_max_parallel_groups must be at least 1, got {self.summary_max_parallel_groups}; using 1"
+            )
+            self.summary_max_parallel_groups = 1
         if self.summary_context_size > self.max_total_tokens:
             logger.warning(
                 f"summary_context_size({self.summary_context_size}) should not be greater than max_total_tokens({self.max_total_tokens})"

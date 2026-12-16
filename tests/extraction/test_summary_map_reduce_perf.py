@@ -177,3 +177,125 @@ async def test_oversize_descriptions_left_out_of_the_prompt_are_logged(
         "Summarizing Entity:TEST_ENTITY: 1 of 2 descriptions exceed "
         "summary_context_size (30 tokens) and are left out of the summary"
     ]
+
+
+def _make_parallel_config(llm, max_parallel: int) -> dict:
+    """Eight descriptions ``q0``..``q7`` whose prompt lines are 22 tokens
+    each: two fit the 50-token window, three do not, so the map phase makes
+    four groups of two. A merge count of 5 joins the four short summaries
+    without another LLM call."""
+    global_config, _ = _make_chunking_config(llm)
+    global_config["force_llm_summary_on_merge"] = 5
+    global_config["summary_max_parallel_groups"] = max_parallel
+    return global_config
+
+
+def _group_of(prompt: str) -> str:
+    """The descriptions a summary prompt carries, e.g. ``q0+q1``."""
+    import re
+
+    return "+".join(re.findall(r'"Description": "(q\d)"', prompt))
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("max_parallel", "expected_peak"), [(1, 1), (2, 2), (8, 4)])
+async def test_map_groups_run_concurrently_up_to_the_limit_in_group_order(
+    max_parallel, expected_peak
+):
+    """The groups of one level are summarized at most ``max_parallel`` at a
+    time, and the summaries keep the group order even though the first group
+    finishes last."""
+    import asyncio
+
+    from lightrag.operate import _handle_entity_relation_summary
+
+    in_flight = 0
+    peak = 0
+    all_admitted = asyncio.Event()
+
+    async def llm(prompt, **kwargs):
+        nonlocal in_flight, peak
+        group = _group_of(prompt)
+        in_flight += 1
+        peak = max(peak, in_flight)
+        if in_flight == expected_peak:
+            all_admitted.set()
+        # Hold each call until the limit is reached, so the peak does not
+        # depend on how often the code before the LLM call yields. The timeout
+        # turns a limit that is never reached into a failure, not a hang.
+        await asyncio.wait_for(all_admitted.wait(), timeout=5)
+        # Earlier groups yield more often, so they complete later.
+        for _ in range(10 - int(group[1])):
+            await asyncio.sleep(0)
+        in_flight -= 1
+        return f"S[{group}]"
+
+    global_config = _make_parallel_config(llm, max_parallel)
+
+    result = await _handle_entity_relation_summary(
+        "Entity",
+        "TEST_ENTITY",
+        [f"q{i}" for i in range(8)],
+        "<SEP>",
+        global_config,
+        llm_response_cache=None,
+    )
+
+    assert peak == expected_peak
+    assert result == (
+        "S[q0+q1]<SEP>S[q2+q3]<SEP>S[q4+q5]<SEP>S[q6+q7]",
+        True,
+    )
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_failed_map_group_cancels_its_siblings_and_reraises():
+    """A group that fails stops the merge with its own exception, and the
+    groups still running are cancelled rather than left in the background."""
+    import asyncio
+
+    from lightrag.exceptions import EmptySummaryResponseError
+    from lightrag.operate import _handle_entity_relation_summary
+
+    started: list[str] = []
+    cancelled: list[str] = []
+    siblings_waiting = asyncio.Event()
+
+    async def llm(prompt, **kwargs):
+        group = _group_of(prompt)
+        started.append(group)
+        if len(started) == 4:
+            siblings_waiting.set()
+        if group == "q6+q7":
+            # Fail only once all four are in flight, so the other three are
+            # the ones the failure has to cancel.
+            await siblings_waiting.wait()
+            return ""  # empty answer -> EmptySummaryResponseError
+        try:
+            await asyncio.Event().wait()  # never set: only cancellation ends it
+        except asyncio.CancelledError:
+            cancelled.append(group)
+            raise
+        return "unreachable"
+
+    global_config = _make_parallel_config(llm, 4)
+
+    # The timeout only turns a regression (groups run one after another, so
+    # the first group waits forever) into a failure instead of a hang.
+    with pytest.raises(EmptySummaryResponseError, match="TEST_ENTITY"):
+        await asyncio.wait_for(
+            _handle_entity_relation_summary(
+                "Entity",
+                "TEST_ENTITY",
+                [f"q{i}" for i in range(8)],
+                "<SEP>",
+                global_config,
+                llm_response_cache=None,
+            ),
+            timeout=5,
+        )
+
+    assert sorted(started) == ["q0+q1", "q2+q3", "q4+q5", "q6+q7"]
+    assert sorted(cancelled) == ["q0+q1", "q2+q3", "q4+q5"]

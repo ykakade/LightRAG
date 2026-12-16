@@ -104,6 +104,7 @@ from lightrag.constants import (
     DEFAULT_MAX_TOTAL_TOKENS,
     DEFAULT_QUERY_PRIORITY,
     DEFAULT_SUMMARY_PRIORITY,
+    DEFAULT_SUMMARY_MAX_PARALLEL_GROUPS,
     DEFAULT_RELATED_CHUNK_NUMBER,
     DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT,
     RELATION_CANDIDATE_LIMIT_FLOOR,
@@ -588,32 +589,89 @@ async def _handle_entity_relation_summary(
         if current_chunk:
             chunks.append(current_chunk)
 
+        max_parallel = max(
+            1,
+            int(
+                global_config.get(
+                    "summary_max_parallel_groups", DEFAULT_SUMMARY_MAX_PARALLEL_GROUPS
+                )
+            ),
+        )
         logger.info(
             f"   Summarizing {entity_or_relation_name}: Map {len(current_list)} descriptions into {len(chunks)} groups"
+            f" (up to {max_parallel} in parallel)"
         )
 
-        # Reduce phase: summarize each group from chunks
-        new_summaries = []
-        for i, chunk in enumerate(chunks, start=1):
-            if len(chunk) == 1:
-                # Optimization: single description chunks don't need LLM summarization
-                new_summaries.append(chunk[0])
-            else:
-                # Multiple descriptions need LLM summarization
-                summary = await _summarize_descriptions(
-                    description_type,
-                    entity_or_relation_name,
-                    chunk,
-                    global_config,
-                    llm_response_cache,
-                    truncation_tally=truncation_tally,
-                    truncation_write_ahead=truncation_write_ahead,
-                )
-                new_summaries.append(summary)
-                llm_was_used = True  # Mark that LLM was used in reduce phase
+        # Reduce phase: summarize the groups of this level concurrently.
+        new_summaries, level_used_llm = await _summarize_groups_concurrently(
+            description_type,
+            entity_or_relation_name,
+            chunks,
+            global_config,
+            llm_response_cache,
+            max_parallel=max_parallel,
+            truncation_tally=truncation_tally,
+            truncation_write_ahead=truncation_write_ahead,
+        )
+        llm_was_used = llm_was_used or level_used_llm
 
         # Update current list with new summaries for next iteration
         current_list = new_summaries
+
+
+async def _summarize_groups_concurrently(
+    description_type: str,
+    entity_or_relation_name: str,
+    groups: list[list[str]],
+    global_config: dict,
+    llm_response_cache: BaseKVStorage | None,
+    *,
+    max_parallel: int,
+    truncation_tally: TokenLimitTruncationTally | None = None,
+    truncation_write_ahead: Callable[[TokenLimitTruncationTally], Awaitable[None]]
+    | None = None,
+) -> tuple[list[str], bool]:
+    """Summarize one map-reduce level's groups, at most ``max_parallel`` at once.
+
+    Returns the summaries in group order and whether any LLM call was made.
+    The groups and their prompts are the ones the sequential loop built, and
+    the next level reads the summaries in the same order, so the result (and
+    every LLM cache key) is the same as summarizing the groups one after
+    another. A group of one description is passed through without a call.
+
+    If one group fails, the groups still running are cancelled and drained
+    before the first failure is re-raised unchanged, so a failed merge leaves
+    no summary call running in the background.
+    """
+    # A group of one is its own summary; the others are filled in below.
+    summaries = [group[0] if len(group) == 1 else "" for group in groups]
+    llm_indexes = [index for index, group in enumerate(groups) if len(group) > 1]
+    if not llm_indexes:
+        return summaries, False
+
+    semaphore = asyncio.Semaphore(max_parallel)
+
+    async def _summarize_group(index: int) -> None:
+        async with semaphore:
+            summaries[index] = await _summarize_descriptions(
+                description_type,
+                entity_or_relation_name,
+                groups[index],
+                global_config,
+                llm_response_cache,
+                truncation_tally=truncation_tally,
+                truncation_write_ahead=truncation_write_ahead,
+            )
+
+    if max_parallel == 1 or len(llm_indexes) == 1:
+        for index in llm_indexes:
+            await _summarize_group(index)
+    else:
+        tasks = [asyncio.create_task(_summarize_group(index)) for index in llm_indexes]
+        await wait_tasks_with_drain(
+            tasks, context=f"summary {description_type}:{entity_or_relation_name}"
+        )
+    return summaries, True
 
 
 async def _summarize_descriptions(
