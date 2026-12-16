@@ -855,7 +855,8 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
         Note:
             - The target entity may already exist or may be a new canonical name
             - Source entities will be permanently deleted after the merge
-            - This operation cannot be undone, so verify entity names before merging
+            - This operation cannot be undone: call POST /graph/entities/merge/preview
+              with the same body first to see exactly what it will change
         """
         try:
             await check_pipeline_busy_or_raise(rag)
@@ -891,6 +892,62 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
         except Exception as e:
             logger.error(
                 f"Error merging entities {request.entities_to_change} into '{request.entity_to_change_into}': {str(e)}"
+            )
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+
+    @router.post("/graph/entities/merge/preview", dependencies=[Depends(combined_auth)])
+    async def preview_merge_entities(request: EntityMergeRequest):
+        """
+        Show what merging entities would do, without changing anything
+
+        Takes the same body as POST /graph/entities/merge, resolves the names the
+        same way and rejects the same requests, but only reads the graph. Use it
+        to review a merge before running it, since a merge cannot be undone.
+
+        Response Schema:
+            {
+                "status": "success",
+                "data": {
+                    "target_entity": "Elon Musk",
+                    "target_exists": true,
+                    "entities_to_remove": ["Elon Msk", "Ellon Musk"],
+                    "merged_entity": {"entity_type": "PERSON", "description": "...", ...},
+                    "input_entity_types": ["PERSON"],
+                    "relations": [
+                        {"src_id": "Elon Musk", "tgt_id": "Tesla", "change": "collapsed",
+                         "merged_from": [["Elon Msk", "Tesla"], ["Elon Musk", "Tesla"]],
+                         "input_weights": [1.0, 2.0], "weight": 2.0, ...}
+                    ],
+                    "dropped_self_loops": [{"src_id": "Elon Msk", "tgt_id": "Ellon Musk", ...}],
+                    "chunk_tracking": {...},
+                    "summary": {"entities_removed": 2, "relations_before": 9,
+                                "relations_after": 7, "redirected": 5, "collapsed": 1,
+                                "dropped_self_loops": 1, "entity_type_conflict": false}
+                }
+            }
+
+        HTTP Status Codes:
+            200: Preview computed (nothing was written)
+            400: The merge itself would be rejected (e.g. a source entity does not exist)
+            500: Internal server error
+
+        Note:
+            - The preview does not wait for, or block, the document pipeline
+            - It is a snapshot: documents processed or deleted before the merge
+              runs can change what the merge does
+        """
+        try:
+            result = await rag.apreview_merge_entities(
+                source_entities=request.entities_to_change,
+                target_entity=request.entity_to_change_into,
+            )
+            return {"status": "success", "data": result}
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        except Exception as e:
+            logger.error(
+                f"Error previewing merge of {request.entities_to_change} into '{request.entity_to_change_into}': {str(e)}"
             )
             logger.error(traceback.format_exc())
             raise internal_server_error(e)

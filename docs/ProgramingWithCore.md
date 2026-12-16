@@ -2383,6 +2383,46 @@ When merging entities:
 - Relationship attributes are merged, and each resulting weight is the larger
   of every input weight and the distinct merged real-source count
 
+### Preview an entity merge
+
+A merge cannot be undone. `apreview_merge_entities` (sync:
+`preview_merge_entities`) takes the same `source_entities`, `target_entity` and
+`target_entity_data`, resolves the names the same way and raises the same
+`ValueError` for a request the merge would refuse, but writes nothing. The
+LightRAG Server exposes it as `POST /graph/entities/merge/preview`, with the
+same request body as `POST /graph/entities/merge`.
+
+```python
+report = await rag.apreview_merge_entities(
+    source_entities=["Elon Msk", "Ellon Musk"],
+    target_entity="Elon Musk",
+)
+print(report["summary"])
+# {'entities_removed': 2, 'relations_before': 9, 'relations_after': 7,
+#  'redirected': 5, 'collapsed': 1, 'dropped_self_loops': 1,
+#  'entity_type_conflict': False}
+```
+
+The preview and the merge share one planning step, so the report describes the
+writes the merge performs, not an estimate of them. Its fields:
+
+| Field | Meaning |
+| --- | --- |
+| `target_entity`, `target_exists` | The resolved target name, and whether the merge updates it (`true`) or creates it (`false`). |
+| `source_entities`, `entities_to_remove` | The resolved sources, and the ones the merge deletes (a target listed as a source is kept). |
+| `merged_entity` | The target as it will be stored: `entity_type`, `description`, `file_path`, and `source_count`, the number of chunk ids in its `source_id`. |
+| `input_entity_types` | The distinct types of the inputs, in merge order. The merge keeps the first one; `summary.entity_type_conflict` is `true` when there is more than one. |
+| `relations` | Every relation the target will have. `change` is `redirected` (moved from a source), `collapsed` (several input relations to the same neighbour folded into one), or `kept` (the target's own relation, rewritten in place). `merged_from` lists the input edges, `input_weights` their weights, and `weight`, `keywords`, `description` and `source_count` the result. |
+| `dropped_self_loops` | Relations between two merged entities. They would become self-loops, so the merge drops them. |
+| `chunk_tracking` | `entity_row`: `written` (the target gets an authoritative row of `entity_chunk_count` chunk ids), `left_absent` (no input had a row, so none is invented), or `not_tracked` (no `entity_chunks` storage). `relation_rows_written` / `relation_rows_retired`: the relation tracking rows the merge writes and deletes; `null` without a `relation_chunks` storage. |
+| `summary` | Counts of the above. `relations_before` counts the edges incident to the inputs, including those that become self-loops. |
+
+The preview reads the graph and the chunk-tracking rows under the merge's
+per-entity keyed locks. It does not take the admin write gate or the recovery
+fence, so it runs while the document pipeline is busy, and the REST route does
+not answer 409 for a busy pipeline. The report is a snapshot: a document
+processed or deleted before the merge runs can change what the merge does.
+
 
 ## Troubleshooting
 

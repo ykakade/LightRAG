@@ -79,6 +79,9 @@ def _make_mock_rag() -> SimpleNamespace:
         acreate_entity=AsyncMock(return_value={"entity_name": "Alice"}),
         acreate_relation=AsyncMock(return_value={"src_id": "a", "tgt_id": "b"}),
         amerge_entities=AsyncMock(return_value={"merged_entity": "Alice"}),
+        apreview_merge_entities=AsyncMock(
+            return_value={"target_entity": "Alice", "relations": []}
+        ),
         adelete_by_entity=AsyncMock(
             return_value=SimpleNamespace(
                 status="success", message="deleted", doc_id="ignored"
@@ -545,3 +548,43 @@ def test_an_ordinary_failure_still_gets_the_sanitized_500(monkeypatch):
     assert "Internal server error" in detail
     assert "db.internal" not in detail
     assert "postgres" not in detail
+
+
+@pytest.mark.parametrize(
+    ("preview_side_effect", "expected_status"),
+    [
+        pytest.param(None, 200, id="previews-while-busy"),
+        pytest.param(
+            ValueError("Source entity 'Alic' does not exist"),
+            400,
+            id="merge-refusal-is-400",
+        ),
+    ],
+)
+def test_merge_preview_is_read_only_and_ignores_busy_guard(
+    preview_side_effect, expected_status, monkeypatch
+):
+    """The preview writes nothing, so a busy pipeline must not refuse it."""
+    rag = _make_mock_rag()
+    rag.apreview_merge_entities.side_effect = preview_side_effect
+    client = _build_client(rag)
+    _patch_guard(monkeypatch, _force_busy_guard)
+
+    response = client.post(
+        "/graph/entities/merge/preview",
+        json={"entities_to_change": ["Alic"], "entity_to_change_into": "Alice"},
+        headers=_HEADERS,
+    )
+
+    assert response.status_code == expected_status, response.text
+    rag.apreview_merge_entities.assert_awaited_once_with(
+        source_entities=["Alic"], target_entity="Alice"
+    )
+    rag.amerge_entities.assert_not_awaited()
+    if expected_status == 200:
+        assert response.json() == {
+            "status": "success",
+            "data": {"target_entity": "Alice", "relations": []},
+        }
+    else:
+        assert "does not exist" in response.json()["detail"]

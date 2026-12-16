@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import asyncio
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, cast
 
 from .base import DeletionResult
@@ -3060,51 +3061,46 @@ async def acreate_relation(
             raise
 
 
-async def _merge_entities_impl(
+@dataclass
+class _EntityMergePlan:
+    """What a merge will write, computed from storage reads alone.
+
+    Built by `_plan_entity_merge`; `_merge_entities_impl` applies it and
+    `apreview_merge_entities` reports it, so a preview describes exactly the
+    writes the merge performs.
+    """
+
+    source_entities_data: dict[str, dict[str, Any]]
+    target_exists: bool
+    existing_target_entity_data: dict[str, Any]
+    merged_entity_data: dict[str, Any]
+    # Every edge incident to a source (or the existing target), as read.
+    all_relations: list[tuple[str, str, dict[str, Any]]]
+    # "norm_src|norm_tgt" -> graph_src, graph_tgt, norm_src, norm_tgt, data
+    relation_updates: dict[str, dict[str, Any]]
+    # "norm_src|norm_tgt" -> the input edges folded into that relation.
+    relation_inputs: dict[str, list[tuple[str, str]]]
+    # Edges between two merged entities; the merge drops them.
+    dropped_self_loops: list[tuple[str, str, dict[str, Any]]]
+    relations_to_delete: list[str]
+    relation_chunk_tracking: dict[str, list[str]]
+    old_relation_keys_to_delete: list[str]
+
+
+async def _plan_entity_merge(
     chunk_entity_relation_graph,
-    entities_vdb,
-    relationships_vdb,
     source_entities: list[str],
     target_entity: str,
     *,
-    merge_strategy: dict[str, str] = None,
-    target_entity_data: dict[str, Any] = None,
-    entity_chunks_storage=None,
+    merge_strategy: dict[str, str] | None = None,
+    target_entity_data: dict[str, Any] | None = None,
     relation_chunks_storage=None,
-) -> dict[str, Any]:
-    """Internal helper that merges entities without acquiring storage locks.
+) -> _EntityMergePlan:
+    """Compute a merge's writes without performing any of them.
 
-    This function performs the actual entity merge operations without lock management.
-    It should only be called by public APIs that have already acquired necessary locks.
-
-    Args:
-        chunk_entity_relation_graph: Graph storage instance
-        entities_vdb: Vector database storage for entities
-        relationships_vdb: Vector database storage for relationships
-        source_entities: List of source entity names to merge
-        target_entity: Name of the target entity after merging
-        merge_strategy: Deprecated. Merge strategy for each field (optional)
-        target_entity_data: Dictionary of specific values to set for target entity (optional)
-        entity_chunks_storage: Optional KV storage for tracking chunks
-        relation_chunks_storage: Optional KV storage for tracking relation chunks
-
-    Returns:
-        Dictionary containing the merged entity information
-
-    Note:
-        Caller must acquire appropriate locks before calling this function.
-        All source entities and the target entity should be locked together.
-        When redirected relations collapse onto the same endpoint, their
-        weight is ``max(input weights, distinct merged evidence sources)``.
-
-    Failure semantics:
-        The knowledge graph is the authoritative data source. If a vector
-        storage upsert fails after retries (steps 7/8), this function raises
-        VectorStorageConsistencyError instead of attempting any rollback: the
-        graph already holds the merged state, no data is lost, and the source
-        entities have NOT been deleted yet (step 11 is never reached). The
-        vector storage may then lag behind the graph; running the offline
-        rebuild tool (``lightrag-rebuild-vdb``) restores full consistency.
+    Reads the graph and the relation chunk-tracking rows only. The caller owns
+    locking: `_merge_entities_impl` runs it under the merge's locks, and
+    `apreview_merge_entities` under the same per-entity keyed locks.
     """
     # Default merge strategy for entities
     default_entity_merge_strategy = {
@@ -3157,6 +3153,7 @@ async def _merge_entities_impl(
     # Apply any explicitly provided target entity data (overrides merged data)
     for key, value in target_entity_data.items():
         merged_entity_data[key] = value
+    merged_entity_data["entity_id"] = target_entity
 
     # 4. Get all relationships of the source entities and target entity (if exists)
     all_relations = []
@@ -3192,16 +3189,11 @@ async def _merge_entities_impl(
                     continue
                 all_relations.append((src, tgt, edge_data))
 
-    # 5. Create or update the target entity. A missing target is intentional:
-    # spelling-repair merges may consolidate sources into a new canonical name.
-    merged_entity_data["entity_id"] = target_entity
-    await chunk_entity_relation_graph.upsert_node(target_entity, merged_entity_data)
-    target_action = "updated" if target_exists else "created"
-    logger.info(f"Entity Merge: {target_action} target '{target_entity}'")
-
-    # 6. Recreate all relations pointing to the target entity in KG
-    # Also collect chunk tracking information in the same loop
+    # 6. Plan the relations redirected to the target entity, and the chunk
+    # tracking they carry over.
     relation_updates = {}  # Track relationships that need to be merged
+    relation_inputs: dict[str, list[tuple[str, str]]] = {}
+    dropped_self_loops: list[tuple[str, str, dict[str, Any]]] = []
     relations_to_delete = []
 
     # Initialize chunk tracking variables
@@ -3225,11 +3217,13 @@ async def _merge_entities_impl(
         # Skip relationships between source entities to avoid self-loops
         if new_src == new_tgt:
             logger.info(f"Entity Merge: skipping `{src}`~`{tgt}` to avoid self-loop")
+            dropped_self_loops.append((src, tgt, edge_data))
             continue
 
         # Normalize entity order for consistent duplicate detection (undirected relationships)
         normalized_src, normalized_tgt = sorted([new_src, new_tgt])
         relation_key = f"{normalized_src}|{normalized_tgt}"
+        relation_inputs.setdefault(relation_key, []).append((src, tgt))
 
         # Process chunk tracking for this relation
         if relation_chunks_storage is not None:
@@ -3300,6 +3294,163 @@ async def _merge_entities_impl(
             updated_relation.get("source_id") or "",
         )
         relation_updates[relation_key]["data"] = updated_relation
+
+    return _EntityMergePlan(
+        source_entities_data=source_entities_data,
+        target_exists=target_exists,
+        existing_target_entity_data=existing_target_entity_data,
+        merged_entity_data=merged_entity_data,
+        all_relations=all_relations,
+        relation_updates=relation_updates,
+        relation_inputs=relation_inputs,
+        dropped_self_loops=dropped_self_loops,
+        relations_to_delete=relations_to_delete,
+        relation_chunk_tracking=relation_chunk_tracking,
+        old_relation_keys_to_delete=old_relation_keys_to_delete,
+    )
+
+
+async def _merged_entity_chunk_ids(
+    entity_chunks_storage,
+    source_entities: list[str],
+    target_entity: str,
+    *,
+    target_exists: bool,
+    source_entities_data: dict[str, dict[str, Any]],
+    existing_target_entity_data: dict[str, Any],
+) -> tuple[bool, list[str]]:
+    """Return ``(any_row_present, merged_chunk_ids)`` for the merged target.
+
+    Reads the entity chunk-tracking rows only. ``any_row_present`` is what
+    licenses an authoritative target row; see `_merge_entities_impl` step 9.
+    """
+    from .utils import has_chunk_tracking_row
+
+    all_chunk_id_lists = []
+    any_row_present = False
+
+    # Build list of entities to process (source entities first, then target entity)
+    entities_to_process = []
+
+    # Add source entities first (excluding target if it's already in source list)
+    for entity_name in source_entities:
+        if entity_name != target_entity:
+            entities_to_process.append(entity_name)
+
+    # Add target entity last (if it exists)
+    if target_exists:
+        entities_to_process.append(target_entity)
+
+    # Pre-merge node data captured by the plan, BEFORE the merge overwrote the
+    # target node with the merged payload (whose source_id unions every
+    # input's contribution and must not be attributed to any single input
+    # entity).
+    pre_merge_node_data = dict(source_entities_data)
+    if target_exists:
+        pre_merge_node_data[target_entity] = existing_target_entity_data
+
+    # Process all entities in order with unified logic. Row presence by
+    # schema, never list truthiness (see has_chunk_tracking_row) — and
+    # decided PER INPUT ENTITY: one entity's curated-empty row asserts only
+    # that THAT entity tracks no chunks, never that another input's unknown
+    # (absent/malformed) row is empty too. An input without a usable row
+    # falls back to its own pre-merge graph source_id, exactly as a
+    # single-entity edit would; folding such an input into an authoritative
+    # empty target row would silently discard its attribution with no later
+    # recovery path (the empty row is authoritative from then on).
+    for entity_name in entities_to_process:
+        stored = await entity_chunks_storage.get_by_id(entity_name)
+        if has_chunk_tracking_row(stored):
+            any_row_present = True
+            chunk_ids = [cid for cid in stored.get("chunk_ids", []) if cid]
+        else:
+            node_source_id = (pre_merge_node_data.get(entity_name) or {}).get(
+                "source_id"
+            ) or ""
+            chunk_ids = [cid for cid in node_source_id.split(GRAPH_FIELD_SEP) if cid]
+        if chunk_ids:
+            all_chunk_id_lists.append(chunk_ids)
+
+    # Merge chunk_ids with ordered deduplication (preserves order, source entities first)
+    merged_chunk_ids = []
+    seen = set()
+    for chunk_id_list in all_chunk_id_lists:
+        for chunk_id in chunk_id_list:
+            if chunk_id not in seen:
+                seen.add(chunk_id)
+                merged_chunk_ids.append(chunk_id)
+    return any_row_present, merged_chunk_ids
+
+
+async def _merge_entities_impl(
+    chunk_entity_relation_graph,
+    entities_vdb,
+    relationships_vdb,
+    source_entities: list[str],
+    target_entity: str,
+    *,
+    merge_strategy: dict[str, str] = None,
+    target_entity_data: dict[str, Any] = None,
+    entity_chunks_storage=None,
+    relation_chunks_storage=None,
+) -> dict[str, Any]:
+    """Internal helper that merges entities without acquiring storage locks.
+
+    This function performs the actual entity merge operations without lock management.
+    It should only be called by public APIs that have already acquired necessary locks.
+
+    Args:
+        chunk_entity_relation_graph: Graph storage instance
+        entities_vdb: Vector database storage for entities
+        relationships_vdb: Vector database storage for relationships
+        source_entities: List of source entity names to merge
+        target_entity: Name of the target entity after merging
+        merge_strategy: Deprecated. Merge strategy for each field (optional)
+        target_entity_data: Dictionary of specific values to set for target entity (optional)
+        entity_chunks_storage: Optional KV storage for tracking chunks
+        relation_chunks_storage: Optional KV storage for tracking relation chunks
+
+    Returns:
+        Dictionary containing the merged entity information
+
+    Note:
+        Caller must acquire appropriate locks before calling this function.
+        All source entities and the target entity should be locked together.
+        When redirected relations collapse onto the same endpoint, their
+        weight is ``max(input weights, distinct merged evidence sources)``.
+
+    Failure semantics:
+        The knowledge graph is the authoritative data source. If a vector
+        storage upsert fails after retries (steps 7/8), this function raises
+        VectorStorageConsistencyError instead of attempting any rollback: the
+        graph already holds the merged state, no data is lost, and the source
+        entities have NOT been deleted yet (step 11 is never reached). The
+        vector storage may then lag behind the graph; running the offline
+        rebuild tool (``lightrag-rebuild-vdb``) restores full consistency.
+    """
+    plan = await _plan_entity_merge(
+        chunk_entity_relation_graph,
+        source_entities,
+        target_entity,
+        merge_strategy=merge_strategy,
+        target_entity_data=target_entity_data,
+        relation_chunks_storage=relation_chunks_storage,
+    )
+    source_entities_data = plan.source_entities_data
+    target_exists = plan.target_exists
+    existing_target_entity_data = plan.existing_target_entity_data
+    merged_entity_data = plan.merged_entity_data
+    all_relations = plan.all_relations
+    relation_updates = plan.relation_updates
+    relations_to_delete = plan.relations_to_delete
+    relation_chunk_tracking = plan.relation_chunk_tracking
+    old_relation_keys_to_delete = plan.old_relation_keys_to_delete
+
+    # 5. Create or update the target entity. A missing target is intentional:
+    # spelling-repair merges may consolidate sources into a new canonical name.
+    await chunk_entity_relation_graph.upsert_node(target_entity, merged_entity_data)
+    target_action = "updated" if target_exists else "created"
+    logger.info(f"Entity Merge: {target_action} target '{target_entity}'")
 
     # Apply relationship updates
     logger.info(f"Entity Merge: updating {len(relation_updates)} relations")
@@ -3487,75 +3638,25 @@ async def _merge_entities_impl(
 
     # 9. Merge entity chunk tracking (source entities first, then target entity)
     if entity_chunks_storage is not None:
-        from .utils import has_chunk_tracking_row
-
-        all_chunk_id_lists = []
-        any_row_present = False
-
-        # Build list of entities to process (source entities first, then target entity)
-        entities_to_process = []
-
-        # Add source entities first (excluding target if it's already in source list)
-        for entity_name in source_entities:
-            if entity_name != target_entity:
-                entities_to_process.append(entity_name)
-
-        # Add target entity last (if it exists)
-        if target_exists:
-            entities_to_process.append(target_entity)
-
-        # Pre-merge node data captured in steps 1-2, BEFORE step 5 overwrote
-        # the target node with the merged payload (whose source_id unions
-        # every input's contribution and must not be attributed to any single
-        # input entity).
-        pre_merge_node_data = dict(source_entities_data)
-        if target_exists:
-            pre_merge_node_data[target_entity] = existing_target_entity_data
-
-        # Process all entities in order with unified logic. Row presence by
-        # schema, never list truthiness (see has_chunk_tracking_row) — and
-        # decided PER INPUT ENTITY: one entity's curated-empty row asserts
-        # only that THAT entity tracks no chunks, never that another input's
-        # unknown (absent/malformed) row is empty too. An input without a
-        # usable row falls back to its own pre-merge graph source_id, exactly
-        # as a single-entity edit would; folding such an input into an
-        # authoritative empty target row would silently discard its
-        # attribution with no later recovery path (the empty row is
-        # authoritative from then on).
-        for entity_name in entities_to_process:
-            stored = await entity_chunks_storage.get_by_id(entity_name)
-            if has_chunk_tracking_row(stored):
-                any_row_present = True
-                chunk_ids = [cid for cid in stored.get("chunk_ids", []) if cid]
-            else:
-                node_source_id = (pre_merge_node_data.get(entity_name) or {}).get(
-                    "source_id"
-                ) or ""
-                chunk_ids = [
-                    cid for cid in node_source_id.split(GRAPH_FIELD_SEP) if cid
-                ]
-            if chunk_ids:
-                all_chunk_id_lists.append(chunk_ids)
-
-        # Merge chunk_ids with ordered deduplication (preserves order, source entities first)
-        merged_chunk_ids = []
-        seen = set()
-        for chunk_id_list in all_chunk_id_lists:
-            for chunk_id in chunk_id_list:
-                if chunk_id not in seen:
-                    seen.add(chunk_id)
-                    merged_chunk_ids.append(chunk_id)
+        any_row_present, merged_chunk_ids = await _merged_entity_chunk_ids(
+            entity_chunks_storage,
+            source_entities,
+            target_entity,
+            target_exists=target_exists,
+            source_entities_data=source_entities_data,
+            existing_target_entity_data=existing_target_entity_data,
+        )
 
         # Update target entity's chunk tracking BEFORE deleting the source
         # rows: on RPC-backed KV storages each call commits independently, so
         # the reverse order opens a crash window in which the merged
         # attribution exists under no key at all. Write only when at least
         # one input had a usable row: a present row is what licenses an
-        # authoritative target row (the source_id fallbacks above only fill
-        # in the other inputs' contributions within that write). With no row
-        # present the merged attribution is entirely unknown, and the target
-        # row stays absent — fabricating one would promote UNKNOWN to
-        # authoritative.
+        # authoritative target row (the source_id fallbacks in
+        # `_merged_entity_chunk_ids` only fill in the other inputs'
+        # contributions within that write). With no row present the merged
+        # attribution is entirely unknown, and the target row stays absent —
+        # fabricating one would promote UNKNOWN to authoritative.
         if any_row_present:
             await entity_chunks_storage.upsert(
                 {
@@ -3818,6 +3919,78 @@ async def _merge_entities_impl(
     )
 
 
+@dataclass(frozen=True)
+class _MergeNames:
+    """A merge request's names, normalized for locking and resolution.
+
+    Shared by `amerge_entities` and `apreview_merge_entities` so a preview
+    resolves exactly the entities the merge would act on.
+    """
+
+    requested_sources: list[str]
+    normalized_sources: list[str]
+    requested_target: str
+    normalized_target: str
+
+    @classmethod
+    def normalize(cls, source_entities: list[str], target_entity: str):
+        requested_sources = list(source_entities)
+        return cls(
+            requested_sources=requested_sources,
+            normalized_sources=[
+                _normalize_manual_entity_name(name) for name in requested_sources
+            ],
+            requested_target=target_entity,
+            normalized_target=_normalize_manual_entity_name(target_entity),
+        )
+
+    @property
+    def lock_keys(self) -> list[str]:
+        # Lock every exact/canonical candidate before resolving legacy keys.
+        # This shares the extraction pipeline's canonical locks while
+        # preserving access to historical manually-created names.
+        return _manual_entity_lock_keys(
+            *zip(self.requested_sources, self.normalized_sources, strict=True),
+            (self.requested_target, self.normalized_target),
+        )
+
+    async def resolve(self, chunk_entity_relation_graph) -> tuple[list[str], str]:
+        """Return ``(sources, target)`` as stored. Call under `lock_keys`."""
+        # Sources are removed by the merge, so they are matched exactly,
+        # never resolved -- see `_require_stored_entity_name`.
+        resolved_sources: list[str] = []
+        seen_sources: set[str] = set()
+        for requested_name, normalized_name in zip(
+            self.requested_sources, self.normalized_sources, strict=True
+        ):
+            await _require_stored_entity_name(
+                chunk_entity_relation_graph,
+                requested_name,
+                normalized_name,
+                role="Source entity",
+                operation="Merge",
+            )
+
+            # A source listed twice is merged once, so relations, vectors
+            # and deletion are not processed repeatedly.
+            if requested_name not in seen_sources:
+                seen_sources.add(requested_name)
+                resolved_sources.append(requested_name)
+
+        target = await _resolve_manual_entity_name(
+            chunk_entity_relation_graph,
+            self.requested_target,
+            self.normalized_target,
+            role="Target entity",
+        )
+        return resolved_sources, target
+
+
+def _graph_lock_namespace(entities_vdb) -> str:
+    workspace = entities_vdb.global_config.get("workspace", "")
+    return f"{workspace}:GraphDB" if workspace else "GraphDB"
+
+
 async def amerge_entities(
     chunk_entity_relation_graph,
     entities_vdb,
@@ -3887,56 +4060,15 @@ async def amerge_entities(
             reject_unknown=True,
         )
 
-    requested_source_entities = list(source_entities)
-    normalized_source_entities = [
-        _normalize_manual_entity_name(entity_name)
-        for entity_name in requested_source_entities
-    ]
-    requested_target_entity = target_entity
-    normalized_target_entity = _normalize_manual_entity_name(requested_target_entity)
-
-    # Lock every exact/canonical candidate before resolving legacy keys. This
-    # shares the extraction pipeline's canonical locks while preserving access
-    # to historical manually-created names.
-    lock_keys = _manual_entity_lock_keys(
-        *zip(requested_source_entities, normalized_source_entities, strict=True),
-        (requested_target_entity, normalized_target_entity),
-    )
-
-    workspace = entities_vdb.global_config.get("workspace", "")
-    namespace = f"{workspace}:GraphDB" if workspace else "GraphDB"
+    requested = _MergeNames.normalize(source_entities, target_entity)
     async with get_storage_keyed_lock(
-        lock_keys, namespace=namespace, enable_logging=False
+        requested.lock_keys,
+        namespace=_graph_lock_namespace(entities_vdb),
+        enable_logging=False,
     ):
         try:
-            # Sources are removed by the merge, so they are matched exactly,
-            # never resolved -- see `_require_stored_entity_name`.
-            resolved_source_entities: list[str] = []
-            seen_source_entities: set[str] = set()
-            for requested_name, normalized_name in zip(
-                requested_source_entities,
-                normalized_source_entities,
-                strict=True,
-            ):
-                await _require_stored_entity_name(
-                    chunk_entity_relation_graph,
-                    requested_name,
-                    normalized_name,
-                    role="Source entity",
-                    operation="Merge",
-                )
-
-                # A source listed twice is merged once, so relations, vectors
-                # and deletion are not processed repeatedly.
-                if requested_name not in seen_source_entities:
-                    seen_source_entities.add(requested_name)
-                    resolved_source_entities.append(requested_name)
-
-            target_entity = await _resolve_manual_entity_name(
-                chunk_entity_relation_graph,
-                requested_target_entity,
-                normalized_target_entity,
-                role="Target entity",
+            resolved_source_entities, target_entity = await requested.resolve(
+                chunk_entity_relation_graph
             )
 
             return await _merge_entities_impl(
@@ -3953,6 +4085,193 @@ async def amerge_entities(
         except Exception as e:
             logger.error(f"Error merging entities: {e}")
             raise
+
+
+async def apreview_merge_entities(
+    chunk_entity_relation_graph,
+    entities_vdb,
+    source_entities: list[str],
+    target_entity: str,
+    target_entity_data: dict[str, Any] = None,
+    entity_chunks_storage=None,
+    relation_chunks_storage=None,
+) -> dict[str, Any]:
+    """Report what `amerge_entities` would do, without writing anything.
+
+    Takes the same arguments (minus the deprecated ``merge_strategy``),
+    resolves the names the same way and refuses the same requests with the
+    same ``ValueError``. It reads the graph and the chunk-tracking rows under
+    the merge's per-entity keyed locks and never takes the admin write gate,
+    so it can run while the pipeline is busy. The report is a snapshot: a
+    document ingested or deleted between the preview and the merge changes
+    what the merge does. The report shape is documented in
+    ``docs/ProgramingWithCore.md`` (*Preview an entity merge*).
+    """
+    if not source_entities:
+        raise ValueError("At least one source entity is required for merge")
+    if target_entity_data:
+        target_entity_data = _sanitize_graph_fields(
+            target_entity_data,
+            allowed_fields=_ENTITY_DATA_FIELDS,
+            object_type="entity",
+            reject_unknown=True,
+        )
+
+    requested = _MergeNames.normalize(source_entities, target_entity)
+    async with get_storage_keyed_lock(
+        requested.lock_keys,
+        namespace=_graph_lock_namespace(entities_vdb),
+        enable_logging=False,
+    ):
+        resolved_sources, target_entity = await requested.resolve(
+            chunk_entity_relation_graph
+        )
+        plan = await _plan_entity_merge(
+            chunk_entity_relation_graph,
+            resolved_sources,
+            target_entity,
+            target_entity_data=target_entity_data,
+            relation_chunks_storage=relation_chunks_storage,
+        )
+        entity_tracking = None
+        if entity_chunks_storage is not None:
+            entity_tracking = await _merged_entity_chunk_ids(
+                entity_chunks_storage,
+                resolved_sources,
+                target_entity,
+                target_exists=plan.target_exists,
+                source_entities_data=plan.source_entities_data,
+                existing_target_entity_data=plan.existing_target_entity_data,
+            )
+
+    return _merge_preview_report(
+        plan,
+        resolved_sources,
+        target_entity,
+        entity_tracking=entity_tracking,
+        relation_tracking=relation_chunks_storage is not None,
+    )
+
+
+def _merge_preview_report(
+    plan: _EntityMergePlan,
+    source_entities: list[str],
+    target_entity: str,
+    *,
+    entity_tracking: tuple[bool, list[str]] | None,
+    relation_tracking: bool,
+) -> dict[str, Any]:
+    """Turn a merge plan into the JSON-safe report of `apreview_merge_entities`."""
+    removed = set(source_entities) - {target_entity}
+    entities_to_remove = [name for name in source_entities if name in removed]
+    merged = plan.merged_entity_data
+
+    def _source_count(value: Any) -> int:
+        return len([cid for cid in str(value or "").split(GRAPH_FIELD_SEP) if cid])
+
+    # Input entities in merge order: sources first, then an existing target
+    # that is not itself a source (the order keep_first / concatenate use).
+    inputs = dict(plan.source_entities_data)
+    if plan.target_exists and target_entity not in inputs:
+        inputs[target_entity] = plan.existing_target_entity_data
+    entity_types = list(
+        dict.fromkeys(
+            str(data.get("entity_type"))
+            for data in inputs.values()
+            if data and data.get("entity_type")
+        )
+    )
+
+    input_weights = {
+        (src, tgt): edge_data.get("weight")
+        for src, tgt, edge_data in plan.all_relations
+    }
+    relations = []
+    redirected = collapsed = 0
+    for key, update in plan.relation_updates.items():
+        merged_from = plan.relation_inputs[key]
+        if len(merged_from) > 1:
+            change = "collapsed"
+            collapsed += 1
+        elif any(endpoint in removed for endpoint in merged_from[0]):
+            change = "redirected"
+            redirected += 1
+        else:
+            change = "kept"
+        data = update["data"]
+        relations.append(
+            {
+                "src_id": update["graph_src"],
+                "tgt_id": update["graph_tgt"],
+                "change": change,
+                "merged_from": [list(pair) for pair in merged_from],
+                "input_weights": [input_weights.get(pair) for pair in merged_from],
+                "weight": data.get("weight"),
+                "keywords": data.get("keywords", ""),
+                "description": data.get("description", ""),
+                "source_count": _source_count(data.get("source_id")),
+            }
+        )
+
+    if entity_tracking is None:
+        entity_row = "not_tracked"
+        entity_chunk_count = None
+    else:
+        any_row_present, merged_chunk_ids = entity_tracking
+        entity_row = "written" if any_row_present else "left_absent"
+        entity_chunk_count = len(merged_chunk_ids)
+
+    relation_rows_written = len(plan.relation_chunk_tracking)
+    relation_rows_retired = len(
+        [
+            key
+            for key in dict.fromkeys(plan.old_relation_keys_to_delete)
+            if key not in plan.relation_chunk_tracking
+        ]
+    )
+
+    return {
+        "target_entity": target_entity,
+        "target_exists": plan.target_exists,
+        "source_entities": list(source_entities),
+        "entities_to_remove": entities_to_remove,
+        "merged_entity": {
+            "entity_name": target_entity,
+            "entity_type": merged.get("entity_type", ""),
+            "description": merged.get("description", ""),
+            "file_path": merged.get("file_path", ""),
+            "source_count": _source_count(merged.get("source_id")),
+        },
+        "input_entity_types": entity_types,
+        "relations": relations,
+        "dropped_self_loops": [
+            {
+                "src_id": src,
+                "tgt_id": tgt,
+                "description": edge_data.get("description", ""),
+            }
+            for src, tgt, edge_data in plan.dropped_self_loops
+        ],
+        "chunk_tracking": {
+            "entity_row": entity_row,
+            "entity_chunk_count": entity_chunk_count,
+            "relation_rows_written": (
+                relation_rows_written if relation_tracking else None
+            ),
+            "relation_rows_retired": (
+                relation_rows_retired if relation_tracking else None
+            ),
+        },
+        "summary": {
+            "entities_removed": len(entities_to_remove),
+            "relations_before": len(plan.all_relations),
+            "relations_after": len(plan.relation_updates),
+            "redirected": redirected,
+            "collapsed": collapsed,
+            "dropped_self_loops": len(plan.dropped_self_loops),
+            "entity_type_conflict": len(entity_types) > 1,
+        },
+    }
 
 
 def _merge_attributes(

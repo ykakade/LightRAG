@@ -10723,6 +10723,48 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             owning_loop=self._owning_loop,
         )
 
+    async def apreview_merge_entities(
+        self,
+        source_entities: list[str],
+        target_entity: str,
+        target_entity_data: dict[str, Any] = None,
+    ) -> dict[str, Any]:
+        """Report what `amerge_entities` would do with these arguments, writing nothing.
+
+        Names are resolved, and bad requests refused with ``ValueError``,
+        exactly as `amerge_entities` does. Read-only: it takes neither the
+        admin write gate nor the recovery fence, so it runs while the pipeline
+        is busy. The report is a snapshot; see
+        ``docs/ProgramingWithCore.md`` (*Preview an entity merge*) for its
+        fields.
+        """
+        from lightrag.utils_graph import apreview_merge_entities
+
+        return await apreview_merge_entities(
+            self.chunk_entity_relation_graph,
+            self.entities_vdb,
+            source_entities,
+            target_entity,
+            target_entity_data,
+            self.entity_chunks,
+            self.relation_chunks,
+        )
+
+    def preview_merge_entities(
+        self,
+        source_entities: list[str],
+        target_entity: str,
+        target_entity_data: dict[str, Any] = None,
+    ) -> dict[str, Any]:
+        return _run_sync(
+            lambda: self.apreview_merge_entities(
+                source_entities, target_entity, target_entity_data
+            ),
+            sync_name="preview_merge_entities",
+            async_name="apreview_merge_entities",
+            owning_loop=self._owning_loop,
+        )
+
     async def aexport_data(
         self,
         output_path: str,
