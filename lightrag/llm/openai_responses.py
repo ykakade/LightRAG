@@ -71,6 +71,7 @@ from tenacity import (
 from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.llm._error_utils import is_content_policy_error
 from lightrag.llm_roles import apply_llm_timeout
+from lightrag.ingestion_usage import ingestion_tracker
 from lightrag.utils import (
     provider_timeout,
     VERBOSE_DEBUG,
@@ -494,6 +495,7 @@ async def openai_responses_complete_if_cache(
     ``enable_cot`` is on; without it the API returns none, so ``<think>``
     output stays empty. Models without reasoning reject it, hence opt-in.
     """
+    token_tracker = ingestion_tracker(token_tracker)
     if history_messages is None:
         history_messages = []
 

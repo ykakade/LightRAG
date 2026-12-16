@@ -447,26 +447,32 @@ async def test_a_cache_hit_reattaches_a_wiped_reference():
     cache = _RecordingCache(writes)
     llm_func = AsyncMock(return_value="extracted")
 
-    # First pass populates both stores.
-    await use_llm_func_with_cache(
-        "extract prompt",
-        llm_func,
-        llm_response_cache=cache,
-        chunk_id="chunk-1",
-        text_chunks_storage=chunks,
-    )
-    cache_keys = list(cache._store)
-    # Stage 1 of a re-ingest replaces the row's business value wholesale.
-    chunks.data["chunk-1"] = {"content": "c", "llm_cache_list": []}
+    from lightrag.ingestion_usage import document_usage
 
-    await use_llm_func_with_cache(
-        "extract prompt",
-        llm_func,
-        llm_response_cache=cache,
-        chunk_id="chunk-1",
-        text_chunks_storage=chunks,
-    )
+    async with document_usage() as snapshot:
+        # First pass populates both stores.
+        await use_llm_func_with_cache(
+            "extract prompt",
+            llm_func,
+            llm_response_cache=cache,
+            chunk_id="chunk-1",
+            text_chunks_storage=chunks,
+        )
+        cache_keys = list(cache._store)
+        # Stage 1 of a re-ingest replaces the row's business value wholesale.
+        chunks.data["chunk-1"] = {"content": "c", "llm_cache_list": []}
 
+        await use_llm_func_with_cache(
+            "extract prompt",
+            llm_func,
+            llm_response_cache=cache,
+            chunk_id="chunk-1",
+            text_chunks_storage=chunks,
+        )
+
+    usage = snapshot()["extraction"]
+    assert usage["unreported_calls"] == 1
+    assert usage["call_count"] == 0
     assert llm_func.await_count == 1, "second call must be served from cache"
     assert _attached(chunks) == cache_keys
 

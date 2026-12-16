@@ -47,6 +47,7 @@ import numpy as np
 from dotenv import load_dotenv
 import json_repair
 
+from lightrag.ingestion_usage import usage_call
 from lightrag.exceptions import (
     ChunkBlockMatchError,
     CommitBookkeepingError,
@@ -1092,7 +1093,7 @@ class EmbeddingFunc:
         # added to the call itself.
         monitor = self.usage_monitor
         if monitor is not None and monitor.wants_sample():
-            with monitor.collecting() as usage:
+            with usage_call("embedding"), monitor.collecting() as usage:
                 result = await self.func(*args, **kwargs)
             input_texts = self._resolve_input_batch(args, kwargs)
             if isinstance(input_texts, (list, tuple)) and usage.prompt_tokens > 0:
@@ -1108,7 +1109,8 @@ class EmbeddingFunc:
                 except Exception as exc:
                     logger.debug(f"Embedding usage check skipped: {exc}")
         else:
-            result = await self.func(*args, **kwargs)
+            with usage_call("embedding"):
+                result = await self.func(*args, **kwargs)
 
         # Validate the result shape directly rather than inferring it from a
         # total-element count. A total-element check cannot tell a genuine
@@ -6638,6 +6640,14 @@ async def use_llm_func_with_cache(
     else:
         history = None
 
+    # Only actual model invocations enter the scope. A cache hit costs no
+    # provider tokens. Gleaning is the extract call with conversation history.
+    stage = None
+    if cache_type == "extract":
+        stage = "gleaning" if safe_history_messages else "extraction"
+    elif cache_type == "summary":
+        stage = "merge_summary"
+
     if llm_response_cache:
         prompt_parts = []
         if safe_user_prompt:
@@ -6711,9 +6721,10 @@ async def use_llm_func_with_cache(
         if response_format is not None:
             kwargs["response_format"] = response_format
 
-        res: str = await use_llm_func(
-            safe_user_prompt, system_prompt=safe_system_prompt, **kwargs
-        )
+        with usage_call(stage):
+            res: str = await use_llm_func(
+                safe_user_prompt, system_prompt=safe_system_prompt, **kwargs
+            )
 
         # ``remove_think_tags`` re-wraps its result, so the marker survives
         # sanitization and both this cache guard and the caller (which reports
@@ -6801,9 +6812,10 @@ async def use_llm_func_with_cache(
         kwargs["response_format"] = response_format
 
     try:
-        res = await use_llm_func(
-            safe_user_prompt, system_prompt=safe_system_prompt, **kwargs
-        )
+        with usage_call(stage):
+            res = await use_llm_func(
+                safe_user_prompt, system_prompt=safe_system_prompt, **kwargs
+            )
     except Exception as e:
         prefixed_exception = create_prefixed_exception(e, "[LLM func]")
         raise prefixed_exception from e

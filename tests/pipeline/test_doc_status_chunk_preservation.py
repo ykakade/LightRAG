@@ -394,7 +394,16 @@ async def test_extract_failure_keeps_the_processing_attempt_metadata(
         async def fail_extract(
             self, chunks, pipeline_status, pipeline_status_lock, **_
         ):
-            raise RuntimeError("extract fail sentinel")
+            from lightrag.ingestion_usage import ingestion_tracker
+            from lightrag.utils import use_llm_func_with_cache
+
+            async def fail_after_usage(prompt, **kwargs):
+                ingestion_tracker().add_usage(
+                    {"prompt_tokens": 83, "completion_tokens": 5}
+                )
+                raise RuntimeError("extract fail sentinel")
+
+            await use_llm_func_with_cache("extract", fail_after_usage)
 
         rag._process_extract_entities = MethodType(fail_extract, rag)
 
@@ -404,6 +413,11 @@ async def test_extract_failure_keeps_the_processing_attempt_metadata(
         assert _status_to_text(doc_status["status"]) == "failed"
         metadata = doc_status["metadata"]
 
+        assert "extract fail sentinel" in doc_status["error_msg"]
+        assert metadata["token_usage"]["extraction"]["total_tokens"] == 88
+        # This backend defers embeddings until the flush, which never ran.
+        assert metadata["token_usage"]["embedding"]["unreported_calls"] == 0
+        assert metadata["token_usage"]["embedding"]["call_count"] == 0
         # Everything PROCESSING recorded about how this attempt was run
         # survives the failure, unchanged.
         assert processing_metadata, "the PROCESSING transition wrote no metadata"

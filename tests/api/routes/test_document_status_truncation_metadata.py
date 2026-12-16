@@ -47,6 +47,7 @@ def test_truncation_summary_survives_the_internal_metadata_strip():
                 "stages": {"initial": 1, "gleaning": 1},
                 "samples": ["chunk-001"],
             },
+            "token_usage": {"merge_summary": {"prompt_tokens": 431}},
             # Stripped for contrast: a purge-time bookkeeping list.
             "smartheading_llm_cache_ids": ["default:smartheading:abc"],
         }
@@ -54,4 +55,5 @@ def test_truncation_summary_survives_the_internal_metadata_strip():
 
     assert response.metadata[LLM_TRUNCATION_METADATA_KEY]["events"] == 2
     assert response.metadata[LLM_TRUNCATION_METADATA_KEY]["samples"] == ["chunk-001"]
+    assert response.metadata["token_usage"]["merge_summary"]["prompt_tokens"] == 431
     assert "smartheading_llm_cache_ids" not in response.metadata

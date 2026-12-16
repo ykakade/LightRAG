@@ -77,22 +77,33 @@ async def test_openai_chat_reports_cached_prompt_tokens(
         )
 
     tracker = TokenTracker()
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http_client:
-        sdk = AsyncOpenAI(
-            api_key="placeholder",
-            base_url="https://example.invalid/v1",
-            http_client=http_client,
-        )
-        monkeypatch.setattr(openai, "create_openai_async_client", lambda **_: sdk)
-        result = await openai.openai_complete_if_cache(
-            "test-model",
-            "extract entities",
-            stream=stream,
-            token_tracker=tracker,
-        )
-        if stream:
-            result = "".join([part async for part in result])
+    from lightrag.ingestion_usage import document_usage, usage_call
 
+    async with document_usage() as snapshot:
+        with usage_call("extraction"):
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(respond)
+            ) as http_client:
+                sdk = AsyncOpenAI(
+                    api_key="placeholder",
+                    base_url="https://example.invalid/v1",
+                    http_client=http_client,
+                )
+                monkeypatch.setattr(
+                    openai, "create_openai_async_client", lambda **_: sdk
+                )
+                result = await openai.openai_complete_if_cache(
+                    "test-model",
+                    "extract entities",
+                    stream=stream,
+                    token_tracker=tracker,
+                )
+                if stream:
+                    result = "".join([part async for part in result])
+
+    stage = snapshot()["extraction"]
+    assert stage.pop("unreported_calls") == int(not reports_usage)
+    assert stage == tracker.get_usage()
     assert result == "answer"
     counts = tracker.get_usage()
     if not reports_usage:

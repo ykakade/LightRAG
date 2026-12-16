@@ -947,6 +947,41 @@ async def test_context_propagates_to_default_path_worker():
         await wrapped.shutdown()
 
 
+async def test_concurrent_documents_isolate_usage_on_a_shared_worker():
+    from lightrag.ingestion_usage import document_usage, ingestion_tracker
+
+    async def complete(prompt, **kwargs):
+        tracker = ingestion_tracker()
+        if tracker is not None:
+            tracker.add_usage(
+                {
+                    "prompt_tokens": len(prompt),
+                    "completion_tokens": 2 if prompt else "bad",
+                }
+            )
+        return "answer"
+
+    wrapped = lr_utils.priority_limit_async_func_call(1, queue_name="usage test")(
+        complete
+    )
+
+    async def ingest(prompt):
+        async with document_usage() as snapshot:
+            await lr_utils.use_llm_func_with_cache(prompt, wrapped)
+            return snapshot()["extraction"]
+
+    try:
+        first, second, malformed = await asyncio.gather(
+            ingest("abc"), ingest("abcdefg"), ingest("")
+        )
+        assert (first["total_tokens"], second["total_tokens"]) == (5, 9)
+        assert malformed["unreported_calls"] == 1
+        assert malformed["call_count"] == 0
+        assert ingestion_tracker() is None
+    finally:
+        await wrapped.shutdown()
+
+
 async def test_context_propagates_to_global_limit_path_worker():
     _init({GROUP: 2})
     seen = []

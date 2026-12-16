@@ -77,19 +77,28 @@ async def test_map_phase_groups_fit_the_prompt_and_encode_once():
 
     # Distinct summaries per reduce call so the joined result reflects the
     # number of chunks produced.
-    mock_extract = AsyncMock(side_effect=["SUM_ONE", "SUM_TWO", "SUM_THREE"])
+    def summarize(prompt, **kwargs):
+        ingestion_tracker().add_usage({"prompt_tokens": 18, "completion_tokens": 3})
+        return "SUM_ONE" if "alpha" in prompt else "SUM_TWO"
+
+    mock_extract = AsyncMock(side_effect=summarize)
     global_config, counter = _make_chunking_config(mock_extract)
     inputs = ["alpha", "beta", "gamma", "delta"]
 
-    description, llm_was_used = await _handle_entity_relation_summary(
-        "Entity",
-        "TEST_ENTITY",
-        inputs,
-        "<SEP>",
-        global_config,
-        llm_response_cache=None,
-    )
+    from lightrag.ingestion_usage import document_usage, ingestion_tracker
 
+    async with document_usage() as snapshot:
+        description, llm_was_used = await _handle_entity_relation_summary(
+            "Entity",
+            "TEST_ENTITY",
+            inputs,
+            "<SEP>",
+            global_config,
+            llm_response_cache=None,
+        )
+
+    assert snapshot()["merge_summary"]["total_tokens"] == 42
+    assert snapshot()["merge_summary"]["call_count"] == 2
     # Lines of 25 + 24 | 25 + 25 tokens under a 50-token window → 2 chunks,
     # each prompt carrying both of its descriptions → 2 summaries joined in the
     # next iteration (2 is below the merge count: the no-LLM join exit).

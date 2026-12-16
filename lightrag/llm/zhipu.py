@@ -34,6 +34,7 @@ from lightrag.llm._rate_limit_retry import (
     retry_after_from_headers,
 )
 from lightrag.llm_roles import apply_llm_timeout
+from lightrag.ingestion_usage import ingestion_tracker
 from lightrag.utils import (
     embedding_timeout,
     provider_timeout,
@@ -248,6 +249,7 @@ async def zhipu_complete_if_cache(
       compatibility shims; when no explicit `response_format` is supplied,
       they are mapped to `{"type": "json_object"}`.
     """
+    token_tracker = ingestion_tracker(token_tracker)
     # dynamically load ZhipuAI
     try:
         from zai import ZhipuAiClient

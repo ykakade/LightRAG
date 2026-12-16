@@ -31,6 +31,8 @@ import pytest
 
 from lightrag import LightRAG
 from lightrag.base import DocStatus
+from lightrag.embedding_usage import report_embedding_usage
+from lightrag.ingestion_usage import ingestion_tracker
 from lightrag.utils import (
     EmbeddingFunc,
     LLM_TRUNCATION_METADATA_KEY,
@@ -58,6 +60,7 @@ class _SimpleTokenizerImpl(TokenizerInterface):
 
 
 async def _mock_embedding(texts: list[str]) -> np.ndarray:
+    report_embedding_usage(17)
     return np.full((len(texts), 32), 0.1, dtype=np.float32)
 
 
@@ -96,6 +99,9 @@ async def test_a_truncated_run_records_the_summary_on_the_document(tmp_path):
         await rag.finalize_storages()
 
     assert status["status"] == DocStatus.PROCESSED
+    usage = status["metadata"]["token_usage"]
+    assert usage["extraction"]["unreported_calls"] == 1
+    assert usage["extraction"]["call_count"] == 0
     summary = status["metadata"][LLM_TRUNCATION_METADATA_KEY]
     assert summary["events"] >= 1
     assert summary["affected"] == 1
@@ -105,6 +111,12 @@ async def test_a_truncated_run_records_the_summary_on_the_document(tmp_path):
 
 async def test_a_clean_run_leaves_no_truncation_record(tmp_path):
     async def _complete_llm(prompt, **kwargs):
+        ingestion_tracker().add_usage(
+            {
+                "prompt_tokens": 31 if kwargs.get("history_messages") else 13,
+                "completion_tokens": 7,
+            }
+        )
         return _EXTRACTION_RESULT
 
     rag = _new_rag(tmp_path, _complete_llm)
@@ -116,6 +128,13 @@ async def test_a_clean_run_leaves_no_truncation_record(tmp_path):
 
     assert status["status"] == DocStatus.PROCESSED
     assert LLM_TRUNCATION_METADATA_KEY not in status["metadata"]
+    usage = status["metadata"]["token_usage"]
+    assert usage["extraction"]["total_tokens"] == 20
+    assert usage["gleaning"]["total_tokens"] == 38
+    assert usage["merge_summary"]["call_count"] == 0
+    assert usage["embedding"]["attribution"] == "calling_attempt"
+    assert usage["embedding"]["prompt_tokens"] == 34  # chunk and entity
+    assert all(stage["unreported_calls"] == 0 for stage in usage.values())
 
 
 def test_the_summary_is_not_carried_over_to_the_next_attempt():
@@ -125,6 +144,7 @@ def test_the_summary_is_not_carried_over_to_the_next_attempt():
     status_doc = {
         "metadata": {
             LLM_TRUNCATION_METADATA_KEY: {"events": 12, "affected": 12},
+            "token_usage": {"extraction": {"total_tokens": 97}},
             "process_options": "R",
         }
     }
@@ -133,6 +153,7 @@ def test_the_summary_is_not_carried_over_to_the_next_attempt():
 
     assert LLM_TRUNCATION_METADATA_KEY not in carried
     # ...while a genuine long-lived directive still survives.
+    assert "token_usage" not in carried
     assert carried["process_options"] == "R"
 
 
@@ -140,6 +161,7 @@ def test_a_reset_to_pending_drops_the_summary():
     status_doc = {
         "metadata": {
             LLM_TRUNCATION_METADATA_KEY: {"events": 12, "affected": 12},
+            "token_usage": {"extraction": {"total_tokens": 97}},
             "process_options": "R",
         }
     }
@@ -147,6 +169,7 @@ def test_a_reset_to_pending_drops_the_summary():
     reset = doc_status_reset_metadata(status_doc)
 
     assert LLM_TRUNCATION_METADATA_KEY not in reset
+    assert "token_usage" not in reset
     assert reset["process_options"] == "R"
 
 
@@ -154,6 +177,7 @@ def test_the_summary_marks_a_pending_row_as_carrying_stale_attempt_metadata():
     from lightrag.utils_pipeline import _DOC_STATUS_METADATA_ATTEMPT_KEYS
 
     assert LLM_TRUNCATION_METADATA_KEY in _DOC_STATUS_METADATA_ATTEMPT_KEYS
+    assert "token_usage" in _DOC_STATUS_METADATA_ATTEMPT_KEYS
 
 
 async def test_analyze_stage_truncation_reaches_the_processed_row(tmp_path):

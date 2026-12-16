@@ -33,6 +33,7 @@ from lightrag.llm._rate_limit_retry import (
     embedding_rate_limit_budget,
 )
 from lightrag.llm_roles import apply_llm_timeout
+from lightrag.ingestion_usage import ingestion_tracker
 from lightrag.utils import (
     embedding_timeout,
     provider_timeout,
@@ -422,6 +423,7 @@ async def bedrock_complete_if_cache(
     - For streaming responses the read timeout bounds the wait for the next
       chunk of network data, not the total duration of the whole response.
     """
+    token_tracker = ingestion_tracker(token_tracker)
     if enable_cot:
         logging.debug(
             "enable_cot=True is not supported for Bedrock and will be ignored."

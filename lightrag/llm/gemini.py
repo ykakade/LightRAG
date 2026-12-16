@@ -33,6 +33,7 @@ from lightrag.llm._rate_limit_retry import (
 )
 from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.llm_roles import apply_llm_timeout
+from lightrag.ingestion_usage import ingestion_tracker
 from lightrag.utils import (
     embedding_timeout,
     provider_timeout,
@@ -649,6 +650,7 @@ async def gemini_complete_if_cache(
         same way and raised by the await; a later failure comes from the
         iterator and is not retried.
     """
+    token_tracker = ingestion_tracker(token_tracker)
     key = _ensure_api_key(api_key)
     # Convert timeout from seconds to milliseconds for Gemini API; <= 0 or
     # unset leaves the SDK default in place.

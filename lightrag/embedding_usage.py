@@ -26,6 +26,7 @@ import threading
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
+from lightrag.ingestion_usage import record_embedding_tokens
 from lightrag.utils import logger
 
 if TYPE_CHECKING:
@@ -73,19 +74,18 @@ def report_embedding_usage(prompt_tokens: Any) -> None:
     """Report the input tokens a provider counted for the current embedding call.
 
     An embedding binding calls this after a successful response with the
-    provider's own input-token count for the whole batch. It is a no-op when
-    nothing is collecting (no limit set, an unsampled call, or a call outside
-    ``LightRAG``) and for a value that is not a positive number.
+    provider's own input-token count for the whole batch. Ingestion collects
+    every positive report, independently of the monitor's sampling window.
     """
-    collector = _COLLECTOR.get()
-    if collector is None:
-        return
     try:
         tokens = int(prompt_tokens)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return
     if tokens > 0:
-        collector.prompt_tokens += tokens
+        record_embedding_tokens(tokens)
+        collector = _COLLECTOR.get()
+        if collector is not None:
+            collector.prompt_tokens += tokens
 
 
 class EmbeddingUsageMonitor:

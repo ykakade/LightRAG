@@ -35,6 +35,7 @@ import numpy as np
 from typing import Any, Optional, Union
 from lightrag.embedding_usage import report_embedding_usage
 from lightrag.llm_roles import apply_llm_timeout
+from lightrag.ingestion_usage import ingestion_tracker
 from lightrag.utils import (
     embedding_timeout,
     provider_timeout,
@@ -328,6 +329,7 @@ async def _ollama_model_if_cache(
       compatibility shims; when no explicit ``response_format`` is supplied,
       they are mapped to ``{"type": "json_object"}``.
     """
+    token_tracker = ingestion_tracker(token_tracker)
     if enable_cot:
         logger.debug("enable_cot=True is not supported for ollama and will be ignored.")
     stream = True if kwargs.get("stream") else False

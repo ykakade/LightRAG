@@ -34,6 +34,7 @@ from tenacity import (
 )
 from lightrag.embedding_usage import report_embedding_usage
 from lightrag.llm_roles import apply_llm_timeout
+from lightrag.ingestion_usage import ingestion_tracker
 from lightrag.utils import (
     embedding_timeout,
     get_env_value,
@@ -609,6 +610,7 @@ async def openai_complete_if_cache(
             fails fast.
         APITimeoutError: If the OpenAI API request times out.
     """
+    token_tracker = ingestion_tracker(token_tracker)
     if history_messages is None:
         history_messages = []
 

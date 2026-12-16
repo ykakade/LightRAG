@@ -5000,6 +5000,7 @@ class _PipelineMixin:
         PROCESSING → PROCESSED state machine, with FAILED fallbacks at both
         the extract and merge stage boundaries.
         """
+        from lightrag.ingestion_usage import document_usage
         from lightrag.parser.routing import parse_process_options
 
         file_path = resolve_doc_file_path(status_doc=status_doc)
@@ -5041,7 +5042,7 @@ class _PipelineMixin:
                 return chunk_ids, len(chunk_ids)
             return chunk_fields_from_status_doc(status_doc)
 
-        async with ctx.semaphore:
+        async with ctx.semaphore, document_usage() as usage_snapshot:
             try:
                 # Resolve file_path from full_docs before honoring a queued
                 # cancellation so corrupted doc_status placeholders do not
@@ -5810,6 +5811,7 @@ class _PipelineMixin:
                         # A run that truncated and then failed keeps the
                         # evidence: truncation is often why it failed.
                         **truncation_metadata_extra(),
+                        "token_usage": usage_snapshot(),
                     },
                     pipeline_status=ctx.pipeline_status,
                     pipeline_status_lock=ctx.pipeline_status_lock,
@@ -5915,6 +5917,7 @@ class _PipelineMixin:
                             # carry-over whitelist, so absence means "this
                             # attempt did not truncate", never "unchanged".
                             **truncation_metadata_extra(),
+                            "token_usage": usage_snapshot(),
                         },
                         # A PROCESSED document has no purge in flight by
                         # definition, so retire any journal that a resume purge
@@ -5978,6 +5981,7 @@ class _PipelineMixin:
                             "process_end_time": int(time.time()),
                             **extraction_meta,
                             **truncation_metadata_extra(),
+                            "token_usage": usage_snapshot(),
                         },
                         pipeline_status=ctx.pipeline_status,
                         pipeline_status_lock=ctx.pipeline_status_lock,

@@ -786,6 +786,7 @@ _DOC_STATUS_METADATA_ATTEMPT_KEYS: frozenset[str] = frozenset(
         # output budget must start from a clean slate, and the terminal
         # transition rewrites the key only when the new attempt truncated too.
         LLM_TRUNCATION_METADATA_KEY,
+        "token_usage",
     }
 )
 

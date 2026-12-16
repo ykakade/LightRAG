@@ -23,6 +23,7 @@ from anthropic import (
 )
 from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.llm_roles import apply_llm_timeout
+from lightrag.ingestion_usage import ingestion_tracker
 from lightrag.utils import (
     empty_length_truncated_hint,
     format_response_diagnostics,
@@ -167,6 +168,7 @@ async def anthropic_complete_if_cache(
     - Deprecated ``keyword_extraction`` and ``entity_extraction`` booleans are
       accepted only as compatibility shims; they emit warnings and are ignored.
     """
+    token_tracker = ingestion_tracker(token_tracker)
     if history_messages is None:
         history_messages = []
     if enable_cot:
