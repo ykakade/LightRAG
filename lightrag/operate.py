@@ -9,7 +9,7 @@ import json
 import logging
 import re
 import json_repair
-from typing import Any, AsyncIterator, overload, Literal, Callable, Awaitable
+from typing import Any, AsyncIterator, overload, Literal, Callable, Awaitable, Sequence
 from collections import Counter, defaultdict
 
 from lightrag.config_store import CORPUS_VERSION_EMPTY, read_corpus_version
@@ -109,6 +109,7 @@ from lightrag.constants import (
     RELATION_CANDIDATE_LIMIT_MULTIPLIER,
     RELATION_CANDIDATE_MIN_RECORD_TOKENS,
     DEFAULT_KG_CHUNK_PICK_METHOD,
+    CHUNK_FUSION_RRF,
     DEFAULT_SUMMARY_LANGUAGE,
     SOURCE_IDS_LIMIT_METHOD_KEEP,
     SOURCE_IDS_LIMIT_METHOD_FIFO,
@@ -5694,6 +5695,13 @@ async def kg_query(
         # store's context, so it must miss; every other entry keeps hitting,
         # which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
         *(("\n<kg_keyword_fallback>\n", keyword_fallback) if keyword_fallback else ()),
+        # Present only for RRF, which reorders the chunks: the default merge
+        # keeps its key, so existing entries keep hitting.
+        *(
+            ("\n<chunk_fusion>\n", CHUNK_FUSION_RRF, query_param.chunk_fusion_rrf_k)
+            if query_param.chunk_fusion == CHUNK_FUSION_RRF
+            else ()
+        ),
         # Read from `retrieval_config`, the dict the chunk processing reads.
         *_rerank_cache_key(
             context_result.raw_data.get("metadata", {})
@@ -5762,6 +5770,7 @@ async def kg_query(
                 "related_chunk_number": related_chunk_number,
                 "kg_chunk_pick_method": kg_chunk_pick_method,
                 "cosine_better_than_threshold": cosine_thresholds,
+                "chunk_fusion": query_param.chunk_fusion,
             }
             await save_to_cache(
                 answer_cache_kv,
@@ -7031,6 +7040,66 @@ async def _attach_content_headings(
     await run_in_tokenizer_executor(_backfill)
 
 
+def merge_chunk_lists_round_robin(sources: Sequence[list[dict]]) -> list[dict]:
+    """Interleave ranked chunk lists one item at a time, first occurrence wins."""
+    merged: list[dict] = []
+    seen: set[str] = set()
+    for i in range(max((len(chunks) for chunks in sources), default=0)):
+        for chunks in sources:
+            if i >= len(chunks):
+                continue
+            chunk = chunks[i]
+            chunk_id = chunk.get("chunk_id") or chunk.get("id")
+            if chunk_id and chunk_id not in seen:
+                seen.add(chunk_id)
+                merged.append(
+                    {
+                        "content": chunk["content"],
+                        "file_path": chunk.get("file_path", "unknown_source"),
+                        "chunk_id": chunk_id,
+                    }
+                )
+    return merged
+
+
+def _cited_chunk_ids(records: list[dict]) -> list[str]:
+    """Chunk IDs the graph records cite, in record order, first citation wins."""
+    cited: dict[str, None] = {}
+    for record in records:
+        source_id = record.get("source_id")
+        if source_id:
+            for chunk_id in split_string_by_multi_markers(source_id, [GRAPH_FIELD_SEP]):
+                if chunk_id:
+                    cited.setdefault(chunk_id, None)
+    return list(cited)
+
+
+def fuse_chunk_lists_rrf(
+    candidates: list[dict], rankings: Sequence[Sequence[str]], k: int
+) -> list[dict]:
+    """Order merged chunks by Reciprocal Rank Fusion over several rankings.
+
+    Each ranking is a list of chunk IDs, best first. A candidate scores
+    ``sum(1 / (k + rank))`` over the rankings that hold it (``rank`` from 1;
+    a repeated ID keeps its first rank). The candidates are returned sorted by
+    score, highest first; ties, and candidates no ranking holds, keep their
+    input order. Only the order changes: no candidate is added or removed.
+    """
+    scores: dict[str, float] = {}
+    for ranking in rankings:
+        ranked: set[str] = set()
+        for rank, chunk_id in enumerate(ranking, start=1):
+            if chunk_id in ranked:
+                continue
+            ranked.add(chunk_id)
+            scores[chunk_id] = scores.get(chunk_id, 0.0) + 1.0 / (k + rank)
+    order = sorted(
+        range(len(candidates)),
+        key=lambda i: (-scores.get(candidates[i]["chunk_id"], 0.0), i),
+    )
+    return [candidates[i] for i in order]
+
+
 async def _merge_all_chunks(
     filtered_entities: list[dict],
     filtered_relations: list[dict],
@@ -7077,57 +7146,30 @@ async def _merge_all_chunks(
             query_embedding=query_embedding,
         )
 
-    # Round-robin merge chunks from different sources with deduplication
-    merged_chunks = []
-    seen_chunk_ids = set()
-    max_len = max(len(vector_chunks), len(entity_chunks), len(relation_chunks))
-    origin_len = len(vector_chunks) + len(entity_chunks) + len(relation_chunks)
-
-    for i in range(max_len):
-        # Add from vector chunks first (Naive mode)
-        if i < len(vector_chunks):
-            chunk = vector_chunks[i]
-            chunk_id = chunk.get("chunk_id") or chunk.get("id")
-            if chunk_id and chunk_id not in seen_chunk_ids:
-                seen_chunk_ids.add(chunk_id)
-                merged_chunks.append(
-                    {
-                        "content": chunk["content"],
-                        "file_path": chunk.get("file_path", "unknown_source"),
-                        "chunk_id": chunk_id,
-                    }
-                )
-
-        # Add from entity chunks (Local mode)
-        if i < len(entity_chunks):
-            chunk = entity_chunks[i]
-            chunk_id = chunk.get("chunk_id") or chunk.get("id")
-            if chunk_id and chunk_id not in seen_chunk_ids:
-                seen_chunk_ids.add(chunk_id)
-                merged_chunks.append(
-                    {
-                        "content": chunk["content"],
-                        "file_path": chunk.get("file_path", "unknown_source"),
-                        "chunk_id": chunk_id,
-                    }
-                )
-
-        # Add from relation chunks (Global mode)
-        if i < len(relation_chunks):
-            chunk = relation_chunks[i]
-            chunk_id = chunk.get("chunk_id") or chunk.get("id")
-            if chunk_id and chunk_id not in seen_chunk_ids:
-                seen_chunk_ids.add(chunk_id)
-                merged_chunks.append(
-                    {
-                        "content": chunk["content"],
-                        "file_path": chunk.get("file_path", "unknown_source"),
-                        "chunk_id": chunk_id,
-                    }
-                )
+    sources = (vector_chunks, entity_chunks, relation_chunks)
+    origin_len = sum(len(chunks) for chunks in sources)
+    merged_chunks = merge_chunk_lists_round_robin(sources)
+    merge_label = "Round-robin merged"
+    if query_param.chunk_fusion == CHUNK_FUSION_RRF:
+        # Rank by the retrievers, not by the picked lists: relation picks skip
+        # chunks the entities already picked, so only the citations show that
+        # an entity and a relation agree on a chunk.
+        rankings = [
+            [
+                chunk.get("chunk_id") or chunk.get("id")
+                for chunk in vector_chunks
+                if chunk.get("chunk_id") or chunk.get("id")
+            ],
+            _cited_chunk_ids(filtered_entities or []),
+            _cited_chunk_ids(filtered_relations or []),
+        ]
+        merged_chunks = fuse_chunk_lists_rrf(
+            merged_chunks, rankings, query_param.chunk_fusion_rrf_k
+        )
+        merge_label = f"RRF (k={query_param.chunk_fusion_rrf_k}) fused"
 
     logger.info(
-        f"Round-robin merged chunks: {origin_len} -> {len(merged_chunks)} (deduplicated {origin_len - len(merged_chunks)})"
+        f"{merge_label} chunks: {origin_len} -> {len(merged_chunks)} (deduplicated {origin_len - len(merged_chunks)})"
     )
 
     # Backfill heading path before token truncation so it counts toward the budget
@@ -7551,6 +7593,7 @@ async def _build_query_context(
                 truncation_result.get("filtered_relations", [])
             ),
             "merged_chunks_count": len(merged_chunks),
+            "chunk_fusion": query_param.chunk_fusion,
             "final_chunks_count": len(raw_data.get("data", {}).get("chunks", [])),
         }
     )

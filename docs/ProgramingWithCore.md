@@ -300,9 +300,17 @@ class QueryParam:
 
     doc_ids: list[str] | None = None
     """Restrict retrieval to these documents. Supported in mode='naive' only; see below."""
+
+    chunk_fusion: Literal["round_robin", "rrf"] = "round_robin"
+    """How graph modes merge chunks from vector search, entities and relations.
+    "rrf" ranks them by Reciprocal Rank Fusion, so chunks that several sources return come first."""
+
+    chunk_fusion_rrf_k: int = 60
+    """The k of chunk_fusion="rrf" (score = sum of 1 / (k + rank)); at least 1."""
 ```
 
 > The default value of `top_k` can be changed by the environment variable `TOP_K`.
+> `chunk_fusion` and `chunk_fusion_rrf_k` default to `CHUNK_FUSION` and `CHUNK_FUSION_RRF_K`; see [Chunk Fusion](LightRAG-API-Server.md#chunk-fusion).
 
 For graph query modes (`local`, `global`, `hybrid`, `mix`), `max_total_tokens`
 also caps the graph context when the entity and relationship limits are larger.

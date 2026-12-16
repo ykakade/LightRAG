@@ -156,6 +156,7 @@ from lightrag.namespace import NameSpace
 from lightrag.query_validation import (
     validate_query_not_empty,
     validate_query_top_k,
+    validate_query_chunk_fusion,
     validate_rag_query,
 )
 from lightrag.chunker import chunking_by_token_size
@@ -6923,6 +6924,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         if param.mode != "bypass":
             query = validate_rag_query(query)
             validate_query_top_k(param.top_k, param.chunk_top_k)
+            validate_query_chunk_fusion(param.chunk_fusion, param.chunk_fusion_rrf_k)
         doc_ids = (
             None
             if param.doc_ids is None
@@ -6950,6 +6952,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             disable_user_prompt_prefix=param.disable_user_prompt_prefix,
             enable_rerank=param.enable_rerank,
             include_retrieval_diagnostics=param.include_retrieval_diagnostics,
+            chunk_fusion=param.chunk_fusion,
+            chunk_fusion_rrf_k=param.chunk_fusion_rrf_k,
             doc_ids=list(doc_ids) if doc_ids is not None else None,
         )
 
@@ -7067,6 +7071,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         if param.mode != "bypass":
             query = validate_rag_query(query)
             validate_query_top_k(param.top_k, param.chunk_top_k)
+            validate_query_chunk_fusion(param.chunk_fusion, param.chunk_fusion_rrf_k)
         doc_ids = (
             None
             if param.doc_ids is None

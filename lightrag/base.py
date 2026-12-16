@@ -32,6 +32,8 @@ from .constants import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
     DEFAULT_TOP_K,
     DEFAULT_CHUNK_TOP_K,
+    DEFAULT_CHUNK_FUSION,
+    DEFAULT_CHUNK_FUSION_RRF_K,
     DEFAULT_MAX_ENTITY_TOKENS,
     DEFAULT_MAX_RELATION_TOKENS,
     DEFAULT_MAX_TOTAL_TOKENS,
@@ -227,6 +229,38 @@ class QueryParam:
 
     A relevance filter, not access control: it limits which chunks are
     retrieved, and workspaces remain the isolation mechanism.
+    """
+
+    # Declared last for the same reason as ``disable_user_prompt_prefix``.
+    chunk_fusion: Literal["round_robin", "rrf"] = get_env_value(
+        "CHUNK_FUSION", DEFAULT_CHUNK_FUSION, str
+    )
+    """How ``local``, ``global``, ``hybrid`` and ``mix`` merge their chunk sources.
+
+    The sources are vector search (``mix`` only), chunks of the retrieved
+    entities and chunks of the retrieved relations. RRF ranks a chunk by its
+    vector-search position and by the order in which the retrieved entities and
+    relations cite it, so an entity and a relation citing one chunk agree.
+
+    - ``"round_robin"`` (default): interleave the lists one item at a time.
+    - ``"rrf"``: Reciprocal Rank Fusion. A chunk scores
+      ``sum(1 / (chunk_fusion_rrf_k + rank))`` over the lists that hold it, and
+      the merged list is sorted by that score, so a chunk that several sources
+      return comes before chunks that one source found, and is the last one
+      ``chunk_top_k`` or the token budget cuts. A reranker, when one runs,
+      reorders the merged list afterwards.
+
+    ``naive`` and ``bypass`` ignore it. Any other value raises
+    ``QueryChunkFusionError`` (a ``ValueError``).
+    """
+
+    chunk_fusion_rrf_k: int = get_env_value(
+        "CHUNK_FUSION_RRF_K", DEFAULT_CHUNK_FUSION_RRF_K, int
+    )
+    """The ``k`` of ``chunk_fusion="rrf"``; at least 1, ignored otherwise.
+
+    A smaller value weights the top of each list more; a larger one makes
+    agreement between sources count more than position.
     """
 
 

@@ -156,6 +156,27 @@ class QueryRequest(BaseModel):
         description="Enable reranking for retrieved text chunks. If True but no rerank model is configured, a warning will be issued. Default is True.",
     )
 
+    chunk_fusion: Optional[Literal["round_robin", "rrf"]] = Field(
+        default=None,
+        description=(
+            "How the graph modes (local, global, hybrid, mix) merge chunks from "
+            "vector search, entities and relations. 'round_robin' interleaves "
+            "them; 'rrf' ranks them by Reciprocal Rank Fusion, so chunks that "
+            "several sources return come first. Ignored by naive and bypass. "
+            "Defaults to the CHUNK_FUSION setting ('round_robin')."
+        ),
+    )
+
+    chunk_fusion_rrf_k: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=10000,
+        description=(
+            "The k constant of chunk_fusion='rrf' (score = sum of 1 / (k + rank)). "
+            "Defaults to the CHUNK_FUSION_RRF_K setting (60)."
+        ),
+    )
+
     include_references: Optional[bool] = Field(
         default=True,
         description="If True, includes reference list in responses. Affects /query and /query/stream endpoints. /query/data always includes references.",

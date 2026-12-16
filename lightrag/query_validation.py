@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from lightrag.constants import CHUNK_FUSION_METHODS, CHUNK_FUSION_RRF
 
 MIN_RAG_QUERY_WEIGHT = 3
 
@@ -97,6 +98,26 @@ def validate_query_top_k(top_k: int, chunk_top_k: int | None) -> None:
     if chunk_top_k is not None and chunk_top_k < 1:
         raise QueryTopKError(
             f"chunk_top_k must be a positive integer or None (got {chunk_top_k!r})."
+        )
+
+
+class QueryChunkFusionError(QueryValidationError):
+    """Raised when ``chunk_fusion`` or ``chunk_fusion_rrf_k`` is not usable."""
+
+
+def validate_query_chunk_fusion(chunk_fusion: str, rrf_k: int) -> None:
+    """Reject an unknown chunk fusion method, or an RRF ``k`` below 1."""
+
+    if chunk_fusion not in CHUNK_FUSION_METHODS:
+        raise QueryChunkFusionError(
+            f"chunk_fusion must be one of {', '.join(CHUNK_FUSION_METHODS)} "
+            f"(got {chunk_fusion!r})."
+        )
+    if chunk_fusion == CHUNK_FUSION_RRF and (
+        isinstance(rrf_k, bool) or not isinstance(rrf_k, int) or rrf_k < 1
+    ):
+        raise QueryChunkFusionError(
+            f"chunk_fusion_rrf_k must be a positive integer (got {rrf_k!r})."
         )
 
 

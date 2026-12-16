@@ -73,6 +73,15 @@ DEFAULT_COSINE_THRESHOLD = 0.2
 DEFAULT_RELATED_CHUNK_NUMBER = 5
 DEFAULT_KG_CHUNK_PICK_METHOD = "VECTOR"
 
+# How the graph query modes merge their chunk sources (vector search, entity
+# chunks, relation chunks). "round_robin" interleaves them; "rrf" ranks them by
+# Reciprocal Rank Fusion. k=60 is the constant from Cormack et al. (2009).
+CHUNK_FUSION_ROUND_ROBIN = "round_robin"
+CHUNK_FUSION_RRF = "rrf"
+CHUNK_FUSION_METHODS = (CHUNK_FUSION_ROUND_ROBIN, CHUNK_FUSION_RRF)
+DEFAULT_CHUNK_FUSION = CHUNK_FUSION_ROUND_ROBIN
+DEFAULT_CHUNK_FUSION_RRF_K = 60
+
 # Local retrieval reads at most max(FLOOR, MULTIPLIER * max_relation_tokens //
 # MIN_RECORD_TOKENS) relations; no relation record is shorter than 16 tokens.
 DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT = True

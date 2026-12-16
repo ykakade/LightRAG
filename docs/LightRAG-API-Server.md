@@ -1272,6 +1272,24 @@ The `/query` and `/query/stream` API endpoints include an `enable_rerank` parame
 RERANK_BY_DEFAULT=False
 ```
 
+### Chunk Fusion
+
+The graph modes (`local`, `global`, `hybrid`, `mix`) collect text chunks from up to three ranked sources: vector search over chunks (`mix` only), the chunks of the retrieved entities, and the chunks of the retrieved relations. The `chunk_fusion` query field decides how they are merged into one list before reranking, `chunk_top_k` and the token budget:
+
+- `round_robin` (default): take one chunk from each source in turn. Every source gets the same room, whatever the others found.
+- `rrf`: Reciprocal Rank Fusion. Each chunk scores `sum(1 / (k + rank))` over the sources that rank it, and the list is sorted by that score. A chunk that vector search, an entity and a relation all point to moves ahead of chunks only one of them found, so it is the last to be cut.
+
+Fusion only reorders: both methods send the same set of chunks to the next stage. Entity and relation ranks come from the order in which the retrieved entities and relations cite each chunk, so an entity and a relation that cite the same chunk count as agreement. `chunk_fusion_rrf_k` (default 60, at least 1) sets `k`: a smaller value gives the top of each source more weight, a larger one makes agreement count for more. `naive` and `bypass` have one source or none and ignore both fields.
+
+Fusion matters most without a reranker, where the merged order decides which chunks survive `chunk_top_k` and the token budget. With a reranker, the reranker reorders the merged list. `metadata.processing_info.chunk_fusion` in `/query/data` names the method used, and `retrieval_diagnostics.stages.merged` shows the merged order. Set the server default with:
+
+```
+CHUNK_FUSION=rrf
+CHUNK_FUSION_RRF_K=60
+```
+
+An `rrf` answer is cached apart from a `round_robin` answer to the same query; the default keeps its existing cache entries.
+
 ### Include Chunk Content in References
 
 By default, the `/query` and `/query/stream` endpoints return references with only `reference_id` and `file_path`. For evaluation, debugging, or citation purposes, you can request the actual retrieved chunk content to be included in references.
