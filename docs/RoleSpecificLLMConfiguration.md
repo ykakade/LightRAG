@@ -193,6 +193,47 @@ EXTRACT_BEDROCK_LLM_TEMPERATURE=0.0
 EXTRACT_BEDROCK_LLM_MAX_TOKENS=2048
 ```
 
+## Fallback Models
+
+A role can have a fallback model. When the role's call fails after the binding's own retries (an outage, a 5xx response, a 429 that does not clear, an authentication or model-not-found error), LightRAG sends the same call to the fallback model. The document is then not marked `FAILED`, and the query still gets an answer.
+
+| Variable | Applies to |
+| --- | --- |
+| `LLM_FALLBACK_BINDING`, `LLM_FALLBACK_MODEL`, `LLM_FALLBACK_BINDING_HOST`, `LLM_FALLBACK_BINDING_API_KEY` | `EXTRACT`, `KEYWORD` and `QUERY` |
+| `{ROLE}_LLM_FALLBACK_BINDING`, `{ROLE}_LLM_FALLBACK_MODEL`, `{ROLE}_LLM_FALLBACK_BINDING_HOST`, `{ROLE}_LLM_FALLBACK_BINDING_API_KEY` | One role. It replaces `LLM_FALLBACK_*` for that role. |
+
+Rules:
+
+- `VLM` does not use `LLM_FALLBACK_*`, because its fallback must accept images. Set `VLM_LLM_FALLBACK_*` to give it one.
+- `*_FALLBACK_MODEL` is required.
+- When the fallback binding is the same as `LLM_BINDING`, an unset host or API key uses `LLM_BINDING_HOST` / `LLM_BINDING_API_KEY`. Use this for a second model on the same endpoint.
+- When the fallback binding is different from `LLM_BINDING`, `*_FALLBACK_BINDING_API_KEY` is required (except for `bedrock`), and an unset host uses the binding's default host. The fallback never uses the key of the role or of the base binding.
+- A `bedrock` fallback authenticates like a Bedrock role: role-level `{ROLE}_AWS_*`, then the global `AWS_*` variables.
+- The fallback uses the role's timeout, concurrency limit and provider options (`{ROLE}_OPENAI_LLM_*` and so on), and the same LLM cache.
+- A streamed answer falls back only when the stream fails before its first chunk.
+- Startup stops with an error when a required variable is missing or the binding is not supported.
+
+Example: hosted models, with a local Ollama model as the fallback for extraction and keywords, and a second hosted model for answers:
+
+```env
+LLM_BINDING=openai
+LLM_MODEL=gpt-6.1-terra
+LLM_BINDING_HOST=https://api.openai.com/v1
+LLM_BINDING_API_KEY=your_openai_api_key
+
+LLM_FALLBACK_BINDING=ollama
+LLM_FALLBACK_MODEL=qwen3:30b
+LLM_FALLBACK_BINDING_HOST=http://localhost:11434
+LLM_FALLBACK_BINDING_API_KEY=unused
+
+QUERY_LLM_FALLBACK_BINDING=openai
+QUERY_LLM_FALLBACK_MODEL=gpt-6-luna
+```
+
+`/health` and `get_llm_role_config()` show the fallback of each role under `metadata.fallback` (binding, model and host; the API key is removed). Each fallback is logged as a warning that names the failed function and its error.
+
+Core users get the same behavior from `lightrag.llm.fallback.with_llm_fallback`; see [ProgramingWithCore.md](ProgramingWithCore.md). The design notes are in [design/LLMFallback.md](design/LLMFallback.md).
+
 ## Provider Behavior Matrix
 
 | Provider | Role-level host/base_url | Role-level API key | Authentication limitations |

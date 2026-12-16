@@ -2185,8 +2185,14 @@ def create_app(args):
             or getattr(args, f"{attr}_llm_binding_host", None)
             or args.llm_binding_host
         )
-        explicit_role_apikey = override_meta.get("api_key") or getattr(
-            args, f"{attr}_llm_binding_api_key", None
+        # A fallback carries its own resolved key (None for a keyless
+        # endpoint) and must never inherit the role's or the base key: that
+        # would send one provider's key to another provider's host.
+        exact_api_key = bool(override_meta.get("exact_api_key"))
+        explicit_role_apikey = override_meta.get("api_key") or (
+            None
+            if exact_api_key
+            else getattr(args, f"{attr}_llm_binding_api_key", None)
         )
         if role_binding == "bedrock":
             if explicit_role_apikey:
@@ -2197,7 +2203,9 @@ def create_app(args):
                 )
             role_apikey = None
         else:
-            role_apikey = explicit_role_apikey or args.llm_binding_api_key
+            role_apikey = explicit_role_apikey or (
+                None if exact_api_key else args.llm_binding_api_key
+            )
         # ``is None`` rather than ``or``: an explicit 0 means "no timeout" and
         # must not fall through to the base LLM_TIMEOUT.
         role_timeout = override_meta.get("timeout")
@@ -2497,6 +2505,28 @@ def create_app(args):
         except ImportError as e:
             raise Exception(f"Failed to create LLM for role '{role}': {e}")
 
+    def create_role_llm_func_with_fallback(
+        role: str, override_meta: dict | None = None
+    ):
+        """Create a role's raw LLM function, chained to its fallback if any.
+
+        The fallback comes from ``{ROLE}_LLM_FALLBACK_*`` / ``LLM_FALLBACK_*``
+        (resolved in ``parse_args``) and is rebuilt on every call, so a
+        runtime role update keeps it.
+        """
+        primary = create_role_llm_func(role, override_meta)
+        fallback = getattr(args, f"{role}_llm_fallback", None)
+        if not fallback:
+            return primary
+        from lightrag.llm.fallback import with_llm_fallback
+
+        fallback_func = create_role_llm_func(role, {**fallback, "exact_api_key": True})
+        return with_llm_fallback(primary, fallback_func)
+
+    def role_fallback_metadata(role: str) -> dict[str, Any] | None:
+        fallback = getattr(args, f"{role}_llm_fallback", None)
+        return dict(fallback) if fallback else None
+
     def create_role_llm_model_kwargs(
         role: str, override_meta: dict | None = None
     ) -> dict[str, Any] | None:
@@ -2670,7 +2700,7 @@ def create_app(args):
     role_llm_configs = {
         spec.name: {
             **resolve_role_llm_settings(spec.name),
-            "func": create_role_llm_func(spec.name),
+            "func": create_role_llm_func_with_fallback(spec.name),
             "kwargs": create_role_llm_model_kwargs(spec.name),
         }
         for spec in ROLES
@@ -2740,6 +2770,7 @@ def create_app(args):
                         "is_cross_provider": role_llm_configs[spec.name][
                             "is_cross_provider"
                         ],
+                        "fallback": role_fallback_metadata(spec.name),
                     },
                 )
                 for spec in ROLES
@@ -2753,7 +2784,7 @@ def create_app(args):
 
     rag.register_role_llm_builder(
         lambda role, meta: (
-            create_role_llm_func(role, meta),
+            create_role_llm_func_with_fallback(role, meta),
             create_role_llm_model_kwargs(role, meta),
         )
     )

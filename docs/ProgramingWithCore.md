@@ -808,6 +808,59 @@ A result of the right shape must also be finite. One NaN or infinite component f
 
 Each `ValueError` is accompanied by a `logger.error` carrying the likely cause and the remedy, so the diagnosis stays in the server log even when only the short exception message surfaces.
 
+### LLM Fallback
+
+`with_llm_fallback` chains model functions into one. It calls the first function, and when that raises, it calls the next one with the same arguments. The result is an ordinary model function, so use it as `llm_model_func` or as `RoleLLMConfig(func=...)`:
+
+```python
+from lightrag import LightRAG
+from lightrag.llm.fallback import with_llm_fallback
+from lightrag.llm.openai import openai_complete_if_cache
+from lightrag.llm_roles import RoleLLMConfig
+
+
+def openai_compatible(model, base_url=None, api_key=None):
+    async def complete(prompt, system_prompt=None, history_messages=None, **kwargs):
+        return await openai_complete_if_cache(
+            model,
+            prompt,
+            system_prompt=system_prompt,
+            history_messages=history_messages or [],
+            base_url=base_url,
+            api_key=api_key,
+            **kwargs,
+        )
+
+    return complete
+
+
+hosted = openai_compatible("gpt-6.1-terra")
+hosted_small = openai_compatible("gpt-6-luna")
+local_vllm = openai_compatible(
+    "Qwen/Qwen3-30B-A3B", base_url="http://localhost:8000/v1", api_key="EMPTY"
+)
+
+rag = LightRAG(
+    llm_model_func=with_llm_fallback(hosted, local_vllm),
+    llm_model_name="gpt-6.1-terra",
+    role_llm_configs={
+        "query": RoleLLMConfig(func=with_llm_fallback(hosted, hosted_small)),
+    },
+    # ... embedding_func, storages ...
+)
+```
+
+Rules:
+
+- Every function in the chain receives the same arguments, including `hashing_kv` and the role's model kwargs (`llm_model_kwargs`). Put each function's own model, host and API key in the function (with `functools.partial` or a small wrapper, as above), not in `llm_model_kwargs`. Do not use a bundled function that reads its model from `llm_model_name` (such as `ollama_model_complete`) as a fallback: it would call the primary's model name.
+- `cache_system_prompt` is passed only to functions that declare that parameter, so `{ROLE}_LLM_CACHE_SYSTEM_PROMPT` still reaches an Anthropic or Bedrock function in the chain.
+- By default any `Exception` except `PipelineCancelledException` falls back. Pass `should_fallback=` to limit it, for example `should_fallback=lambda e: isinstance(e, (ConnectionError, TimeoutError))`.
+- A streamed answer falls back only when the stream fails before its first chunk. A failure after that is raised.
+- When the last function fails, or `should_fallback` returns `False`, that error is raised unchanged. The earlier failures are added to it as exception notes.
+- The role's execution limit (two times its timeout) covers the whole chain. See [design/LLMFallback.md](design/LLMFallback.md).
+
+The API server configures the same chain from `LLM_FALLBACK_*` and `{ROLE}_LLM_FALLBACK_*`; see [RoleSpecificLLMConfiguration.md](RoleSpecificLLMConfiguration.md#fallback-models).
+
 ### Rerank Function Injection
 
 To enhance retrieval quality, documents can be re-ranked based on a more effective relevance scoring model. The `rerank.py` file provides three Reranker provider driver functions:
