@@ -319,7 +319,7 @@ During startup, configurations in the `.env` file can be overridden by command-l
 - `--input-dir`: Directory for uploaded files (default: ./inputs)
 - `--workspace`: Workspace name, used to logically isolate data between multiple LightRAG instances (default: empty)
 - `--api-prefix`: Reverse-proxy path prefix exposed to browsers, also configurable with `LIGHTRAG_API_PREFIX`
-- `--rerank-binding`: Rerank provider (`null`, `cohere`, `jina`, or `aliyun`)
+- `--rerank-binding`: Rerank provider (`null`, `cohere`, `jina`, `aliyun`, or `voyageai`)
 
 ### Path Prefix and Multi-Site WebUI
 
@@ -1239,7 +1239,7 @@ If you deployed with the setup wizard, run `make env-storage` again and choose P
 | `--workers` | `1` | Gunicorn worker count |
 | `--llm-binding` | `ollama` | LLM binding type (`lollms`, `ollama`, `openai`, `openai-ollama`, `openai_responses`, `azure_openai`, `bedrock`, `gemini`) |
 | `--embedding-binding` | `ollama` | Embedding binding type (`lollms`, `ollama`, `openai`, `azure_openai`, `bedrock`, `jina`, `gemini`, `voyageai`) |
-| `--rerank-binding` | `null` | Rerank binding type (`null`, `cohere`, `jina`, `aliyun`) |
+| `--rerank-binding` | `null` | Rerank binding type (`null`, `cohere`, `jina`, `aliyun`, `voyageai`) |
 
 ### Reranking Configuration
 
@@ -1248,6 +1248,7 @@ Reranking query-recalled chunks can significantly enhance retrieval quality by r
 - **Cohere / vLLM**: Offers full API integration with Cohere AI's `v2/rerank` endpoint. As vLLM provides a Cohere-compatible reranker API, all reranker models deployed via vLLM are also supported.
 - **Jina AI**: Provides complete implementation compatibility with all Jina rerank models.
 - **Aliyun**: Features a custom implementation designed to support Aliyun's rerank API format.
+- **Voyage AI**: Supports Voyage AI's `v1/rerank` endpoint (`rerank-2.5`, `rerank-2.5-lite` and earlier models). Voyage AI names the result limit `top_k` and returns results under `data`; the `voyageai` binding maps both.
 
 The rerank provider is configured via the `.env` file. Below is an example configuration for a rerank model deployed locally using vLLM:
 
@@ -1275,6 +1276,24 @@ RERANK_MODEL=qwen3-rerank
 RERANK_BINDING_HOST=https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-api/v1/reranks
 RERANK_BINDING_API_KEY=your_rerank_api_key_here
 ```
+
+Here is an example configuration for Voyage AI. The API key falls back to `VOYAGE_API_KEY` (then `VOYAGEAI_API_KEY`) when `RERANK_BINDING_API_KEY` is unset, and the model and endpoint default to `rerank-2.5` and `https://api.voyageai.com/v1/rerank`:
+
+```bash
+RERANK_BINDING=voyageai
+RERANK_MODEL=rerank-2.5
+RERANK_BINDING_API_KEY=your_voyage_api_key
+```
+
+#### Split large rerank requests
+
+Rerank providers limit how many documents one request may carry (Cohere and Voyage AI accept at most 1000), and a request with more documents fails, so the query falls back to the original chunk order. Cohere chunking (`RERANK_ENABLE_CHUNKING`) can multiply the number of documents. Set `RERANK_MAX_DOCUMENTS_PER_REQUEST` to split a larger rerank into several requests:
+
+```bash
+RERANK_MAX_DOCUMENTS_PER_REQUEST=1000
+```
+
+The setting applies to every binding. Batches run with at most 4 requests in flight, each batch is retried on its own, and the results are merged by score and cut to `top_n`. Because a reranker scores each query-document pair on its own, the merged ranking is the same as one large request would give. When it is unset, the `voyageai` binding splits at 1000 documents and the other bindings send all documents in one request. The value must be an integer >= 1; the server refuses to start otherwise. Lower it for Voyage AI when long documents reach its per-request token limit.
 
 Reranker calls have their own concurrency and timeout controls:
 

@@ -512,7 +512,7 @@ async def test_lightrag_timeout_reaches_a_partial_of_a_bundled_binding(
 async def test_rerank_attempt_that_exceeds_the_timeout_is_retried(monkeypatch):
     from lightrag import rerank as module
 
-    monkeypatch.setattr(module.generic_rerank_api.retry, "wait", wait_none())
+    monkeypatch.setattr(module._post_rerank_request.retry, "wait", wait_none())
 
     async with _stub(first_delay=2.0) as (url, hits):
         result = await bind_rerank_timeout(module.cohere_rerank, 0.15)(

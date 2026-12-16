@@ -2560,6 +2560,7 @@ def create_app(args):
             cohere_rerank,
             jina_rerank,
             ali_rerank,
+            voyage_rerank,
             DEFAULT_RERANK_MAX_TOKENS_PER_DOC,
             MIN_PRACTICAL_RERANK_MAX_TOKENS,
         )
@@ -2569,6 +2570,7 @@ def create_app(args):
             "cohere": cohere_rerank,
             "jina": jina_rerank,
             "aliyun": ali_rerank,
+            "voyageai": voyage_rerank,
         }
 
         # Select the appropriate rerank function based on binding
@@ -2626,6 +2628,25 @@ def create_app(args):
                     f"split each document into many tiny, low-signal chunks."
                 )
 
+        # Every binding can split a large rerank into several requests so each
+        # stays under the provider's per-request document limit. Unset keeps the
+        # binding's own default (Voyage AI: 1000; the others: no limit).
+        raw_max_documents = os.getenv("RERANK_MAX_DOCUMENTS_PER_REQUEST", "").strip()
+        rerank_max_documents_per_request = None
+        if raw_max_documents:
+            try:
+                rerank_max_documents_per_request = int(raw_max_documents)
+            except ValueError as e:
+                raise ValueError(
+                    "RERANK_MAX_DOCUMENTS_PER_REQUEST must be an integer, "
+                    f"got {raw_max_documents!r}"
+                ) from e
+            if rerank_max_documents_per_request < 1:
+                raise ValueError(
+                    "RERANK_MAX_DOCUMENTS_PER_REQUEST must be >= 1, "
+                    f"got {rerank_max_documents_per_request}"
+                )
+
         async def server_rerank_func(
             query: str, documents: list, top_n: int = None, extra_body: dict = None
         ):
@@ -2644,6 +2665,8 @@ def create_app(args):
             if args.rerank_binding == "cohere":
                 kwargs["enable_chunking"] = rerank_enable_chunking
                 kwargs["max_tokens_per_doc"] = rerank_max_tokens_per_doc
+            if rerank_max_documents_per_request is not None:
+                kwargs["max_documents_per_request"] = rerank_max_documents_per_request
 
             return await selected_rerank_func(**kwargs, extra_body=extra_body)
 

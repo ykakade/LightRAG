@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
@@ -257,6 +258,50 @@ _RERANK_RETRY = RateLimitAwareRetry(
 )
 
 
+# Most providers cap the documents one rerank request may carry (Cohere and
+# Voyage AI: 1000). Batches of a split request run with at most this many in
+# flight, so one large rerank does not burst the provider's rate limit.
+MAX_CONCURRENT_RERANK_BATCHES = 4
+
+_REQUEST_FORMATS = ("standard", "aliyun", "voyage")
+_RESPONSE_FORMATS = ("standard", "aliyun", "voyage")
+
+
+def split_rerank_batches(
+    num_documents: int, max_documents_per_request: Optional[int]
+) -> List[Tuple[int, int]]:
+    """Return ``(start, end)`` slices that cover ``num_documents`` in order.
+
+    ``None`` or a value below 1 means no limit: one slice for all documents.
+    No documents gives no slices.
+    """
+    if num_documents <= 0:
+        return []
+    if max_documents_per_request is None or max_documents_per_request < 1:
+        return [(0, num_documents)]
+    return [
+        (start, min(start + max_documents_per_request, num_documents))
+        for start in range(0, num_documents, max_documents_per_request)
+    ]
+
+
+def _effective_result_limit(
+    top_n: Optional[int], extra_body: Optional[Dict[str, Any]], limit_key: str
+) -> Optional[int]:
+    """The result limit the provider applies to one request.
+
+    ``extra_body`` is merged into the request last, so its limit wins over the
+    explicit ``top_n``. A value that is not a non-negative integer is left for
+    the provider to judge and does not limit the merged results.
+    """
+    if extra_body and limit_key in extra_body:
+        value = extra_body[limit_key]
+        if type(value) is int and value >= 0:
+            return value
+        return None
+    return top_n
+
+
 @retry(
     stop=_RERANK_RETRY.stop,
     wait=_RERANK_RETRY.wait,
@@ -265,112 +310,29 @@ _RERANK_RETRY = RateLimitAwareRetry(
     # so the "Error during reranking" log names the provider's message.
     reraise=True,
 )
-async def generic_rerank_api(
+async def _post_rerank_request(
     query: str,
     documents: List[str],
     model: str,
     base_url: str,
-    api_key: Optional[str],
-    top_n: Optional[int] = None,
-    return_documents: Optional[bool] = None,
-    extra_body: Optional[Dict[str, Any]] = None,
-    response_format: str = "standard",  # "standard" (Jina/Cohere) or "aliyun"
-    request_format: str = "standard",  # "standard" (Jina/Cohere) or "aliyun"
-    enable_chunking: bool = False,
-    max_tokens_per_doc: int = 480,
-    timeout: Optional[float] = None,
+    headers: Dict[str, str],
+    top_n: Optional[int],
+    return_documents: Optional[bool],
+    extra_body: Optional[Dict[str, Any]],
+    response_format: str,
+    request_format: str,
+    timeout: Optional[float],
 ) -> List[Dict[str, Any]]:
+    """Send one rerank request and return its standardized results.
+
+    Result indices refer to positions in ``documents``. Each call is retried
+    on its own, so one failed batch of a split request does not resend the
+    batches that already succeeded.
     """
-    Generic rerank API call for Jina/Cohere/Aliyun models.
-
-    Args:
-        query: The search query
-        documents: List of strings to rerank
-        model: Model name to use
-        base_url: API endpoint URL
-        api_key: API key for authentication
-        top_n: Number of top results to return
-        return_documents: Whether to return document text (Jina only)
-        extra_body: Additional body parameters, merged into the request last.
-            Its ``top_n`` therefore takes precedence over the explicit
-            ``top_n``; with chunking enabled it limits documents after
-            aggregation instead, and neither limit is sent to the provider.
-        response_format: Response format type ("standard" for Jina/Cohere, "aliyun" for Aliyun)
-        request_format: Request format type
-        enable_chunking: Whether to chunk documents exceeding token limit
-        max_tokens_per_doc: Maximum tokens per document for chunking
-        timeout: Total request timeout in seconds for one attempt. None (the
-            default) uses LightRAG's ``default_rerank_timeout`` inside a
-            LightRAG rerank call; 0 or a negative value, or None outside one,
-            keeps aiohttp's session default (300 s).
-
-    Returns:
-        List of dictionary of ["index": int, "relevance_score": float].
-        Returns an empty list for a non-object JSON response or no usable results.
-
-    Raises:
-        aiohttp.ClientResponseError: If the rerank API returns a non-200
-            response. Connection failures and 408 / 409 / 5xx responses are
-            retried up to three attempts first; a 429 is retried with backoff
-            (honoring ``Retry-After``) within the rerank timeout. The last
-            attempt's exception is raised as-is, never wrapped in
-            ``tenacity.RetryError``.
-        TimeoutError: If an attempt exceeds ``timeout``; retried the same way.
-        ValueError: If ``top_n`` is negative, ``extra_body["top_n"]`` is not a
-            non-negative integer with chunking enabled, or ``response_format``
-            is unsupported.
-    """
-    if not base_url:
-        raise ValueError("Base URL is required")
-
-    if top_n is not None and top_n < 0:
-        # A negative slice stop would silently drop the last |top_n| results.
-        raise ValueError(f"top_n must be non-negative, got {top_n}")
-
-    if response_format not in ("aliyun", "standard"):
-        raise ValueError(f"Unsupported response format: {response_format}")
-
-    headers = {"Content-Type": "application/json"}
-    if api_key is not None:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    # Handle document chunking if enabled
-    original_documents = documents
-    doc_indices = None
-    original_top_n = top_n  # Save original top_n for post-aggregation limiting
-
-    if enable_chunking:
-        if extra_body is not None and "top_n" in extra_body:
-            extra_body = extra_body.copy()
-            extra_top_n = extra_body.pop("top_n")
-            # Without chunking, extra_body overrides the explicit top_n in the
-            # request, so it takes precedence here too.
-            if extra_top_n is not None:
-                if type(extra_top_n) is not int or extra_top_n < 0:
-                    raise ValueError(
-                        "extra_body['top_n'] must be a non-negative integer"
-                    )
-                original_top_n = extra_top_n
-
-        documents, doc_indices = await achunk_documents_for_rerank(
-            documents, max_tokens=max_tokens_per_doc
-        )
-        logger.debug(
-            f"Chunked {len(original_documents)} documents into {len(documents)} chunks"
-        )
-        # When chunking is enabled, disable top_n at API level to get all chunk scores
-        # This ensures proper document-level coverage after aggregation
-        # We'll apply top_n to aggregated document results instead
-        if top_n is not None:
-            logger.debug(
-                f"Chunking enabled: disabled API-level top_n={top_n} to ensure complete document coverage"
-            )
-            top_n = None
-
     # Build request payload based on request format
     if request_format == "aliyun":
         # Aliyun format: nested input/parameters structure
-        payload = {
+        payload: Dict[str, Any] = {
             "model": model,
             "input": {
                 "query": query,
@@ -390,7 +352,8 @@ async def generic_rerank_api(
         if extra_body:
             payload["parameters"].update(extra_body)
     else:
-        # Standard format for Jina/Cohere/OpenAI
+        # Standard format for Jina/Cohere/OpenAI, and Voyage AI, which names
+        # the result limit top_k instead of top_n.
         payload = {
             "model": model,
             "query": query,
@@ -399,7 +362,7 @@ async def generic_rerank_api(
 
         # Add optional parameters
         if top_n is not None:
-            payload["top_n"] = top_n
+            payload["top_k" if request_format == "voyage" else "top_n"] = top_n
 
         # Only Jina API supports return_documents parameter
         if return_documents is not None and response_format in ("standard",):
@@ -455,85 +418,261 @@ async def generic_rerank_api(
 
             response_json = await response.json()
 
-            if not isinstance(response_json, dict):
-                logger.warning(
-                    "Expected rerank response to be a JSON object, got %s",
-                    type(response_json).__name__,
-                )
-                return []
+    if not isinstance(response_json, dict):
+        logger.warning(
+            "Expected rerank response to be a JSON object, got %s",
+            type(response_json).__name__,
+        )
+        return []
 
-            if response_format == "aliyun":
-                # Aliyun format: {"output": {"results": [...]}}
-                output = response_json.get("output", {})
-                if not isinstance(output, dict):
-                    logger.warning(
-                        "Expected 'output' to be a JSON object, got %s",
-                        type(output).__name__,
+    if response_format == "aliyun":
+        # Aliyun format: {"output": {"results": [...]}}
+        output = response_json.get("output", {})
+        if not isinstance(output, dict):
+            logger.warning(
+                "Expected 'output' to be a JSON object, got %s",
+                type(output).__name__,
+            )
+            return []
+        results = output.get("results", [])
+        if not isinstance(results, list):
+            logger.warning(
+                f"Expected 'output.results' to be list, got {type(results)}: {results}"
+            )
+            results = []
+    elif response_format == "voyage":
+        # Voyage AI format: {"object": "list", "data": [...], "usage": {...}}
+        results = response_json.get("data", [])
+        if not isinstance(results, list):
+            logger.warning(
+                f"Expected 'data' to be list, got {type(results)}: {results}"
+            )
+            results = []
+    else:
+        # Standard format: {"results": [...]}
+        results = response_json.get("results", [])
+        if not isinstance(results, list):
+            logger.warning(
+                f"Expected 'results' to be list, got {type(results)}: {results}"
+            )
+            results = []
+    if not results:
+        logger.warning("Rerank API returned empty results")
+        return []
+
+    # Standardize valid provider results and report malformed entries as one
+    # bounded summary rather than failing the entire user query.
+    invalid_results = Counter()
+    standardized_results = []
+    for result in results:
+        normalized_result, invalid_reason = normalize_rerank_result(
+            result, len(documents)
+        )
+        if normalized_result is None:
+            invalid_results[invalid_reason] += 1
+            continue
+        standardized_results.append(normalized_result)
+
+    if invalid_results:
+        invalid_summary = ", ".join(
+            f"{reason}={count}" for reason, count in sorted(invalid_results.items())
+        )
+        logger.warning(
+            "Discarded %s malformed rerank result(s): %s",
+            sum(invalid_results.values()),
+            invalid_summary,
+        )
+
+    if not standardized_results:
+        logger.warning("Rerank API returned no usable results")
+
+    return standardized_results
+
+
+async def generic_rerank_api(
+    query: str,
+    documents: List[str],
+    model: str,
+    base_url: str,
+    api_key: Optional[str],
+    top_n: Optional[int] = None,
+    return_documents: Optional[bool] = None,
+    extra_body: Optional[Dict[str, Any]] = None,
+    response_format: str = "standard",  # "standard" (Jina/Cohere), "aliyun" or "voyage"
+    request_format: str = "standard",  # "standard" (Jina/Cohere), "aliyun" or "voyage"
+    enable_chunking: bool = False,
+    max_tokens_per_doc: int = 480,
+    timeout: Optional[float] = None,
+    max_documents_per_request: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Generic rerank API call for Jina/Cohere/Aliyun/Voyage AI models.
+
+    Args:
+        query: The search query
+        documents: List of strings to rerank
+        model: Model name to use
+        base_url: API endpoint URL
+        api_key: API key for authentication
+        top_n: Number of top results to return
+        return_documents: Whether to return document text (Jina only)
+        extra_body: Additional body parameters, merged into the request last.
+            Its ``top_n`` therefore takes precedence over the explicit
+            ``top_n``; with chunking enabled it limits documents after
+            aggregation instead, and neither limit is sent to the provider.
+        response_format: Response format type ("standard" for Jina/Cohere,
+            "aliyun" for Aliyun, "voyage" for Voyage AI)
+        request_format: Request format type ("standard", "aliyun" or "voyage";
+            "voyage" sends the result limit as ``top_k``)
+        enable_chunking: Whether to chunk documents exceeding token limit
+        max_tokens_per_doc: Maximum tokens per document for chunking
+        timeout: Total request timeout in seconds for one attempt. None (the
+            default) uses LightRAG's ``default_rerank_timeout`` inside a
+            LightRAG rerank call; 0 or a negative value, or None outside one,
+            keeps aiohttp's session default (300 s).
+        max_documents_per_request: Most documents (after chunking) one
+            request may carry. Larger inputs are split into consecutive
+            batches, at most ``MAX_CONCURRENT_RERANK_BATCHES`` in flight; each
+            batch is retried on its own, and the results are merged by score.
+            Rerank scores are computed per query-document pair, so the merged
+            ranking matches one large request. None or a value below 1 sends
+            every document in one request.
+
+    Returns:
+        List of dictionary of ["index": int, "relevance_score": float].
+        Returns an empty list for a non-object JSON response or no usable results.
+        A split request returns its merged results sorted by score.
+
+    Raises:
+        aiohttp.ClientResponseError: If the rerank API returns a non-200
+            response. Connection failures and 408 / 409 / 5xx responses are
+            retried up to three attempts first; a 429 is retried with backoff
+            (honoring ``Retry-After``) within the rerank timeout. The last
+            attempt's exception is raised as-is, never wrapped in
+            ``tenacity.RetryError``.
+        TimeoutError: If an attempt exceeds ``timeout``; retried the same way.
+        ValueError: If ``top_n`` is negative, ``extra_body["top_n"]`` is not a
+            non-negative integer with chunking enabled, or ``response_format``
+            or ``request_format`` is unsupported.
+    """
+    if not base_url:
+        raise ValueError("Base URL is required")
+
+    if top_n is not None and top_n < 0:
+        # A negative slice stop would silently drop the last |top_n| results.
+        raise ValueError(f"top_n must be non-negative, got {top_n}")
+
+    if response_format not in _RESPONSE_FORMATS:
+        raise ValueError(f"Unsupported response format: {response_format}")
+
+    if request_format not in _REQUEST_FORMATS:
+        raise ValueError(f"Unsupported request format: {request_format}")
+
+    headers = {"Content-Type": "application/json"}
+    if api_key is not None:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    # Handle document chunking if enabled
+    original_documents = documents
+    doc_indices = None
+    original_top_n = top_n  # Save original top_n for post-aggregation limiting
+
+    if enable_chunking:
+        if extra_body is not None and "top_n" in extra_body:
+            extra_body = extra_body.copy()
+            extra_top_n = extra_body.pop("top_n")
+            # Without chunking, extra_body overrides the explicit top_n in the
+            # request, so it takes precedence here too.
+            if extra_top_n is not None:
+                if type(extra_top_n) is not int or extra_top_n < 0:
+                    raise ValueError(
+                        "extra_body['top_n'] must be a non-negative integer"
                     )
-                    return []
-                results = output.get("results", [])
-                if not isinstance(results, list):
-                    logger.warning(
-                        f"Expected 'output.results' to be list, got {type(results)}: {results}"
-                    )
-                    results = []
-            else:
-                # Standard format: {"results": [...]}
-                results = response_json.get("results", [])
-                if not isinstance(results, list):
-                    logger.warning(
-                        f"Expected 'results' to be list, got {type(results)}: {results}"
-                    )
-                    results = []
-            if not results:
-                logger.warning("Rerank API returned empty results")
-                return []
+                original_top_n = extra_top_n
 
-            # Standardize valid provider results and report malformed entries as one
-            # bounded summary rather than failing the entire user query.
-            invalid_results = Counter()
-            standardized_results = []
-            for result in results:
-                normalized_result, invalid_reason = normalize_rerank_result(
-                    result, len(documents)
+        documents, doc_indices = await achunk_documents_for_rerank(
+            documents, max_tokens=max_tokens_per_doc
+        )
+        logger.debug(
+            f"Chunked {len(original_documents)} documents into {len(documents)} chunks"
+        )
+        # When chunking is enabled, disable top_n at API level to get all chunk scores
+        # This ensures proper document-level coverage after aggregation
+        # We'll apply top_n to aggregated document results instead
+        if top_n is not None:
+            logger.debug(
+                f"Chunking enabled: disabled API-level top_n={top_n} to ensure complete document coverage"
+            )
+            top_n = None
+
+    request_kwargs = dict(
+        query=query,
+        model=model,
+        base_url=base_url,
+        headers=headers,
+        top_n=top_n,
+        return_documents=return_documents,
+        extra_body=extra_body,
+        response_format=response_format,
+        request_format=request_format,
+        timeout=timeout,
+    )
+
+    batches = split_rerank_batches(len(documents), max_documents_per_request)
+    if len(batches) <= 1:
+        standardized_results = await _post_rerank_request(
+            documents=documents, **request_kwargs
+        )
+    else:
+        logger.debug(
+            f"Splitting {len(documents)} rerank documents into {len(batches)} "
+            f"requests of at most {max_documents_per_request}"
+        )
+        semaphore = asyncio.Semaphore(MAX_CONCURRENT_RERANK_BATCHES)
+
+        async def rerank_batch(start: int, end: int) -> List[Dict[str, Any]]:
+            async with semaphore:
+                batch_results = await _post_rerank_request(
+                    documents=documents[start:end], **request_kwargs
                 )
-                if normalized_result is None:
-                    invalid_results[invalid_reason] += 1
-                    continue
-                standardized_results.append(normalized_result)
+            # Map batch-relative indices back to positions in ``documents``.
+            return [
+                {**result, "index": result["index"] + start} for result in batch_results
+            ]
 
-            if invalid_results:
-                invalid_summary = ", ".join(
-                    f"{reason}={count}"
-                    for reason, count in sorted(invalid_results.items())
-                )
-                logger.warning(
-                    "Discarded %s malformed rerank result(s): %s",
-                    sum(invalid_results.values()),
-                    invalid_summary,
-                )
+        batch_results = await asyncio.gather(
+            *(rerank_batch(start, end) for start, end in batches)
+        )
+        standardized_results = [
+            result for results in batch_results for result in results
+        ]
+        # Each batch returns its own best results; rank them together and
+        # apply the request's result limit to the merged list, as one request
+        # over all documents would have.
+        standardized_results.sort(key=lambda r: r["relevance_score"], reverse=True)
+        result_limit = _effective_result_limit(
+            top_n, extra_body, "top_k" if request_format == "voyage" else "top_n"
+        )
+        if result_limit is not None:
+            standardized_results = standardized_results[:result_limit]
 
-            if not standardized_results:
-                logger.warning("Rerank API returned no usable results")
-                return []
+    if not standardized_results:
+        return []
 
-            # Aggregate chunk scores back to original documents if chunking was enabled
-            if enable_chunking and doc_indices:
-                standardized_results = aggregate_chunk_scores(
-                    standardized_results,
-                    doc_indices,
-                    len(original_documents),
-                    aggregation="max",
-                )
-                # Apply original top_n limit at document level (post-aggregation)
-                # This preserves document-level semantics: top_n limits documents, not chunks
-                if (
-                    original_top_n is not None
-                    and len(standardized_results) > original_top_n
-                ):
-                    standardized_results = standardized_results[:original_top_n]
+    # Aggregate chunk scores back to original documents if chunking was enabled
+    if enable_chunking and doc_indices:
+        standardized_results = aggregate_chunk_scores(
+            standardized_results,
+            doc_indices,
+            len(original_documents),
+            aggregation="max",
+        )
+        # Apply original top_n limit at document level (post-aggregation)
+        # This preserves document-level semantics: top_n limits documents, not chunks
+        if original_top_n is not None and len(standardized_results) > original_top_n:
+            standardized_results = standardized_results[:original_top_n]
 
-            return standardized_results
+    return standardized_results
 
 
 async def cohere_rerank(
@@ -547,6 +686,7 @@ async def cohere_rerank(
     enable_chunking: bool = False,
     max_tokens_per_doc: int = 4096,
     timeout: Optional[float] = None,
+    max_documents_per_request: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
     Rerank documents using Cohere API.
@@ -564,6 +704,8 @@ async def cohere_rerank(
         enable_chunking: Whether to chunk documents exceeding max_tokens_per_doc
         max_tokens_per_doc: Maximum tokens per document (default: 4096 for Cohere v3.5)
         timeout: Request timeout in seconds; see ``generic_rerank_api``.
+        max_documents_per_request: Most documents per request; larger inputs
+            are split into batches. See ``generic_rerank_api``.
 
     Returns:
         List of dictionary of ["index": int, "relevance_score": float]
@@ -603,6 +745,7 @@ async def cohere_rerank(
         enable_chunking=enable_chunking,
         max_tokens_per_doc=max_tokens_per_doc,
         timeout=timeout,
+        max_documents_per_request=max_documents_per_request,
     )
 
 
@@ -615,6 +758,7 @@ async def jina_rerank(
     base_url: str = "https://api.jina.ai/v1/rerank",
     extra_body: Optional[Dict[str, Any]] = None,
     timeout: Optional[float] = None,
+    max_documents_per_request: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
     Rerank documents using Jina AI API.
@@ -628,6 +772,8 @@ async def jina_rerank(
         base_url: API endpoint
         extra_body: Additional body for http request(reserved for extra params)
         timeout: Request timeout in seconds; see ``generic_rerank_api``.
+        max_documents_per_request: Most documents per request; larger inputs
+            are split into batches. See ``generic_rerank_api``.
 
     Returns:
         List of dictionary of ["index": int, "relevance_score": float]
@@ -646,6 +792,7 @@ async def jina_rerank(
         extra_body=extra_body,
         response_format="standard",
         timeout=timeout,
+        max_documents_per_request=max_documents_per_request,
     )
 
 
@@ -658,6 +805,7 @@ async def ali_rerank(
     base_url: str = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank",
     extra_body: Optional[Dict[str, Any]] = None,
     timeout: Optional[float] = None,
+    max_documents_per_request: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
     Rerank documents using Aliyun DashScope API.
@@ -671,6 +819,8 @@ async def ali_rerank(
         base_url: API endpoint
         extra_body: Additional body for http request(reserved for extra params)
         timeout: Request timeout in seconds; see ``generic_rerank_api``.
+        max_documents_per_request: Most documents per request; larger inputs
+            are split into batches. See ``generic_rerank_api``.
 
     Returns:
         List of dictionary of ["index": int, "relevance_score": float]
@@ -690,6 +840,72 @@ async def ali_rerank(
         response_format="aliyun",
         request_format="aliyun",
         timeout=timeout,
+        max_documents_per_request=max_documents_per_request,
+    )
+
+
+# Voyage AI accepts at most 1000 documents in one rerank request.
+VOYAGE_RERANK_MAX_DOCUMENTS = 1000
+
+
+async def voyage_rerank(
+    query: str,
+    documents: List[str],
+    top_n: Optional[int] = None,
+    api_key: Optional[str] = None,
+    model: str = "rerank-2.5",
+    base_url: str = "https://api.voyageai.com/v1/rerank",
+    extra_body: Optional[Dict[str, Any]] = None,
+    timeout: Optional[float] = None,
+    max_documents_per_request: Optional[int] = VOYAGE_RERANK_MAX_DOCUMENTS,
+) -> List[Dict[str, Any]]:
+    """
+    Rerank documents using the Voyage AI rerank API.
+
+    Voyage AI names the result limit ``top_k`` and returns its results under
+    ``data``; both are mapped to LightRAG's rerank shape. Voyage truncates a
+    document that does not fit the model's context window by default
+    (``truncation``), so this binding needs no client-side chunking.
+
+    Args:
+        query: The search query
+        documents: List of strings to rerank
+        top_n: Number of top results to return (sent as ``top_k``)
+        api_key: Voyage AI API key. Falls back to ``VOYAGE_API_KEY``, then
+            ``VOYAGEAI_API_KEY`` (as the Voyage AI embedding binding does),
+            then ``RERANK_BINDING_API_KEY``.
+        model: rerank model name (default: rerank-2.5)
+        base_url: API endpoint
+        extra_body: Additional request fields, such as ``{"truncation": False}``
+        timeout: Request timeout in seconds; see ``generic_rerank_api``.
+        max_documents_per_request: Most documents per request (default: 1000,
+            Voyage AI's limit); larger inputs are split into batches. Lower it
+            when long documents reach Voyage AI's per-request token limit. See
+            ``generic_rerank_api``.
+
+    Returns:
+        List of dictionary of ["index": int, "relevance_score": float]
+    """
+    if api_key is None:
+        api_key = (
+            os.getenv("VOYAGE_API_KEY")
+            or os.getenv("VOYAGEAI_API_KEY")
+            or os.getenv("RERANK_BINDING_API_KEY")
+        )
+
+    return await generic_rerank_api(
+        query=query,
+        documents=documents,
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+        top_n=top_n,
+        return_documents=None,  # Voyage AI returns no document text by default
+        extra_body=extra_body,
+        response_format="voyage",
+        request_format="voyage",
+        timeout=timeout,
+        max_documents_per_request=max_documents_per_request,
     )
 
 
@@ -697,7 +913,6 @@ async def ali_rerank(
 python -m lightrag.rerank
 """
 if __name__ == "__main__":
-    import asyncio
 
     async def main():
         # Example usage - documents should be strings, not dictionaries
@@ -753,5 +968,20 @@ if __name__ == "__main__":
                 print(f"Document: {docs[item['index']]}")
         except Exception as e:
             print(f"Aliyun Error: {e}")
+
+        # Test Voyage AI rerank
+        try:
+            print("\n=== Voyage AI Rerank ===")
+            result = await voyage_rerank(
+                query=query,
+                documents=docs,
+                top_n=2,
+            )
+            print("Results:")
+            for item in result:
+                print(f"Index: {item['index']}, Score: {item['relevance_score']:.4f}")
+                print(f"Document: {docs[item['index']]}")
+        except Exception as e:
+            print(f"Voyage AI Error: {e}")
 
     asyncio.run(main())

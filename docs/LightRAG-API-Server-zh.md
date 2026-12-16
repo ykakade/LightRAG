@@ -319,7 +319,7 @@ lightrag-gunicorn --workers 4
 - `--input-dir`：上传文件存放目录（默认：./inputs）
 - `--workspace`: 工作空间名称，用于逻辑上隔离多个LightRAG实例之间的数据（默认：空）。以 `$` 开头的名称为系统保留，规范化前即拒绝使用。
 - `--api-prefix`：对浏览器暴露的反向代理路径前缀，也可通过 `LIGHTRAG_API_PREFIX` 配置
-- `--rerank-binding`：Rerank provider（`null`、`cohere`、`jina` 或 `aliyun`）
+- `--rerank-binding`：Rerank provider（`null`、`cohere`、`jina`、`aliyun` 或 `voyageai`）
 
 ### 路径前缀和多站点 WebUI
 
@@ -1176,7 +1176,7 @@ OpenSearch 存储已被标记为废弃，计划在 LightRAG 2.0 中正式移除�
 | `--workers` | `1` | Gunicorn worker 数量 |
 | `--llm-binding` | `ollama` | LLM 绑定类型（`lollms`、`ollama`、`openai`、`openai-ollama`、`openai_responses`、`azure_openai`、`bedrock`、`gemini`） |
 | `--embedding-binding` | `ollama` | Embedding 绑定类型（`lollms`、`ollama`、`openai`、`azure_openai`、`bedrock`、`jina`、`gemini`、`voyageai`） |
-| `--rerank-binding` | `null` | Rerank 绑定类型（`null`、`cohere`、`jina`、`aliyun`） |
+| `--rerank-binding` | `null` | Rerank 绑定类型（`null`、`cohere`、`jina`、`aliyun`、`voyageai`） |
 
 ### Reranking 配置
 
@@ -1185,6 +1185,7 @@ Reranking 查询召回的块可以显著提高检索质量，它通过基于优�
 - **Cohere / vLLM**：提供与 Cohere AI 的 `v2/rerank` 端点的完整 API 集成。由于 vLLM 提供了与 Cohere 兼容的 reranker API，因此也支持所有通过 vLLM 部署的 reranker 模型。
 - **Jina AI**：提供与所有 Jina rerank 模型的完全实现兼容性。
 - **阿里云**：具有旨在支持阿里云 rerank API 格式的自定义实现。
+- **Voyage AI**：支持 Voyage AI 的 `v1/rerank` 端点（`rerank-2.5`、`rerank-2.5-lite` 及更早的模型）。Voyage AI 将结果数量参数命名为 `top_k`，并在 `data` 中返回结果；`voyageai` binding 会自动映射这两者。
 
 Rerank 提供商通过 `.env` 文件进行配置。以下是使用 vLLM 本地部署的 rerank 模型的示例配置：
 
@@ -1212,6 +1213,24 @@ RERANK_MODEL=qwen3-rerank
 RERANK_BINDING_HOST=https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-api/v1/reranks
 RERANK_BINDING_API_KEY=your_rerank_api_key_here
 ```
+
+以下是 Voyage AI 的示例配置。未设置 `RERANK_BINDING_API_KEY` 时，API key 回退到 `VOYAGE_API_KEY`（其次是 `VOYAGEAI_API_KEY`）；模型和端点默认为 `rerank-2.5` 与 `https://api.voyageai.com/v1/rerank`：
+
+```bash
+RERANK_BINDING=voyageai
+RERANK_MODEL=rerank-2.5
+RERANK_BINDING_API_KEY=your_voyage_api_key
+```
+
+#### 拆分大型 rerank 请求
+
+Rerank 提供商会限制单个请求可携带的文档数量（Cohere 与 Voyage AI 最多 1000 个），超出限制的请求会失败，查询随之回退到原始的块顺序。Cohere 分块（`RERANK_ENABLE_CHUNKING`）还会使文档数量成倍增加。设置 `RERANK_MAX_DOCUMENTS_PER_REQUEST` 可将较大的 rerank 拆分为多个请求：
+
+```bash
+RERANK_MAX_DOCUMENTS_PER_REQUEST=1000
+```
+
+该设置适用于所有 binding。各批次最多同时发送 4 个请求，每个批次单独重试，结果按分数合并后再按 `top_n` 截断。由于 reranker 对每个查询-文档对独立打分，合并后的排序与单个大请求的结果相同。未设置时，`voyageai` binding 按 1000 个文档拆分，其他 binding 将所有文档放在一个请求中发送。该值必须是 >= 1 的整数，否则服务器拒绝启动。当长文档触及 Voyage AI 的单请求 token 上限时，可调低该值。
 
 Reranker 调用有独立的并发和超时控制：
 

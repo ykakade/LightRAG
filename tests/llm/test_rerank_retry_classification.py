@@ -12,7 +12,7 @@ import aiohttp
 import pytest
 from multidict import CIMultiDict, CIMultiDictProxy
 
-from lightrag.rerank import generic_rerank_api
+from lightrag.rerank import _post_rerank_request, generic_rerank_api
 from lightrag.utils import bind_rerank_timeout
 
 pytestmark = pytest.mark.offline
@@ -29,7 +29,7 @@ def recorded_sleeps(monkeypatch):
     async def sleep(seconds):
         sleeps.append(seconds)
 
-    monkeypatch.setattr(generic_rerank_api.retry, "sleep", sleep)
+    monkeypatch.setattr(_post_rerank_request.retry, "sleep", sleep)
     return sleeps
 
 
