@@ -1116,7 +1116,7 @@ PENDING ─►├─ parse_queues["mineru"]  ─► [mineru pool  × N2] ─┼�
           └─ parse_queues[<3rd-party>] ─► [custom pool]   ──┘   ← created dynamically per ParserSpec.queue_group
 ```
 
-Parse queues are **created dynamically from the registry's `ParserSpec.queue_group`** (one registry snapshot per batch): built-in native/mineru/docling each get a group, legacy shares the native pool (local, no network), and third-party engines can declare their own group and concurrency (see [ThirdPartyParser.md](./ThirdPartyParser.md)). At enqueue time each document's parser engine (from the `LIGHTRAG_PARSER` default or a filename hint) decides which parse queue it lands in; the parse queues **never block one another** — a saturated mineru queue does not slow docling or native down. After parsing, everything converges on `q_analyze` (multimodal analysis) and then `q_process` (entity/relation extraction + ingestion).
+Parse queues are **created dynamically from the registry's `ParserSpec.queue_group`** (one registry snapshot per batch): built-in native/mineru/docling each get a group, legacy shares the native pool (local, no network), and third-party engines can declare their own group and concurrency (see [ThirdPartyParser.md](./ThirdPartyParser.md)). At enqueue time each document's parser engine (from the `LIGHTRAG_PARSER` default or a filename hint) decides which parse queue it lands in. Each group has its own workers and preserves enqueue order within its queue. After parsing, everything converges on `q_analyze` (multimodal analysis) and then `q_process` (entity/relation extraction + ingestion).
 
 | Environment variable | Default | Role | Tuning advice |
 | --- | --- | --- | --- |
@@ -1132,7 +1132,7 @@ Parse queues are **created dynamically from the registry's `ParserSpec.queue_gro
 
 **A few key points:**
 
-1. **The parse stage is isolated per engine**, so mixing native/mineru/docling never lets one slow engine drag another down.
+1. **Initial batches can look ahead when a parse queue fills.** For example, with `QUEUE_SIZE_PARSE=1`, one MinerU document can be running, a second queued and a third waiting for space. A native document next in the batch can start before MinerU finishes. All groups share room for up to `QUEUE_SIZE_PARSE` extra waiting documents (IDs and status references only). When that window is full and the next queue is also full, routing waits. A long run of documents for one engine can still delay other groups. Uploads that join a running batch through the feeder go directly to their queues.
 2. **mineru / docling default to 1**: both are resource-heavy, so the default avoids concurrent parser jobs (and the resulting OOM / VRAM contention / failure retries). Raise it by hand if you have multiple GPUs or a dedicated parsing server.
 3. **`MAX_PARALLEL_INSERT` is both pool size and semaphore ceiling**: the pipeline creates `Semaphore(max_parallel_insert)` and every process worker takes it before extracting and ingesting. So even if you raise the worker count by hand, this value still caps real concurrency — just tune it directly.
 4. **Task limits and request limits are distinct**: `MAX_ASYNC_LLM` sets N5's per-document chunk-extraction task limit and its `2 ×` merge-task limit. Actual extraction and merge-summary requests use the Extract role's limit, `EXTRACT_MAX_ASYNC_LLM` when set or `MAX_ASYNC_LLM` otherwise. Caches, keyed graph locks, and a role limit can make observed request concurrency lower than task concurrency.

@@ -22,6 +22,7 @@ import time
 import traceback
 import unicodedata
 import uuid
+from collections import deque
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -581,6 +582,45 @@ def _format_chunking_params(
     return ", ".join(pieces)
 
 
+class _ParseLookahead:
+    """Share one bounded overflow window across the initial batch's parse pools.
+
+    Only the initial router produces here. A worker refills its queue in the
+    same event-loop turn as get(), so a later document cannot jump the queue.
+    The feeder starts only after all deferred items have entered real queues.
+    """
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.pending: dict[asyncio.Queue, deque[tuple[str, DocProcessingStatus]]] = {}
+        self.count = 0
+        self.progress = asyncio.Event()
+
+    async def put(self, queue: asyncio.Queue, item: tuple[str, DocProcessingStatus]):
+        while queue.full():
+            if self.count < self.limit:
+                self.pending.setdefault(queue, deque()).append(item)
+                self.count += 1
+                return
+            # A slot in any pool may free a shared lookahead slot. Recheck
+            # this queue too, since the freed slot may be ours.
+            self.progress.clear()
+            await self.progress.wait()
+        queue.put_nowait(item)
+
+    def refill(self, queue: asyncio.Queue) -> None:
+        if self.count:
+            if waiting := self.pending.get(queue):
+                queue.put_nowait(waiting.popleft())
+                self.count -= 1
+            self.progress.set()
+
+    async def drain(self) -> None:
+        while self.count:
+            self.progress.clear()
+            await self.progress.wait()
+
+
 @dataclass
 class _BatchRunContext:
     """Per-batch shared state for the parse/analyze/process worker pipeline.
@@ -629,6 +669,7 @@ class _BatchRunContext:
     # ``None`` disables the check and exists only for call paths that construct
     # a context outside a reservation (tests).
     run_owner_token: str | None = None
+    lookahead: _ParseLookahead | None = None
 
 
 class _PipelineMixin:
@@ -2644,7 +2685,9 @@ class _PipelineMixin:
             for group in queue_groups
         }
 
+        lookahead = _ParseLookahead(self.queue_size_parse)
         ctx = _BatchRunContext(
+            lookahead=lookahead,
             pipeline_status=pipeline_status,
             pipeline_status_lock=pipeline_status_lock,
             semaphore=asyncio.Semaphore(self.max_parallel_insert),
@@ -2809,7 +2852,10 @@ class _PipelineMixin:
                 spec = parser_specs.get(key)
                 group = spec.queue_group if spec is not None else "native"
                 queue = ctx.parse_queues.get(group, ctx.parse_queues["native"])
-                await queue.put((doc_id, status_doc))
+                await lookahead.put(queue, (doc_id, status_doc))
+
+            await lookahead.drain()
+            ctx.lookahead = None
 
             # Start the in-batch feeder now that the initial batch is queued: it
             # routes documents that arrive DURING this batch straight into the
@@ -4418,6 +4464,8 @@ class _PipelineMixin:
         """
         while True:
             item = await in_q.get()
+            if ctx.lookahead is not None:
+                ctx.lookahead.refill(in_q)
             # Best-effort engine attribution for the FAILED metadata when the
             # failure happens before the per-doc engine is resolved below.
             resolved_engine_w: str | None = None
