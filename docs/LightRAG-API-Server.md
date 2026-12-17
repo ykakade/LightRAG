@@ -810,6 +810,10 @@ TOKEN_EXPIRE_HOURS=4
 
 Passwords without a prefix are treated as plaintext. To store a bcrypt password, prefix the generated hash with `{bcrypt}`. The easiest way to generate a value that can be pasted directly into `AUTH_ACCOUNTS` is:
 
+To require a fresh password login every eight hours, set `TOKEN_MAX_SESSION_SECONDS=28800`. With the four-hour token above, a user who signs in at 09:00 can renew during the day, but even a token renewed at 16:30 expires at 17:00. The limit also applies when automatic renewal is off. Guest tokens and API keys are unaffected.
+
+The default is `0` (unlimited session age). Use a positive whole number of seconds to enable the limit. Restart all workers with the same setting and synchronized clocks. Enabling it requires users with older tokens to sign in again because those tokens lack the signed login time (`auth_time`). Shortening the limit applies to existing sessions on their next request.
+
 ```bash
 lightrag-hash-password --username admin
 ```

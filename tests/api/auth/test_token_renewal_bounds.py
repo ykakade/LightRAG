@@ -97,7 +97,7 @@ def _bearer(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _handler_with_accounts(monkeypatch, auth_accounts: str):
+def _handler_with_accounts(monkeypatch, auth_accounts: str, *, max_seconds=0):
     """Build a fresh AuthHandler over a chosen AUTH_ACCOUNTS string.
 
     ``auth.py`` imported ``global_args`` by value, so the module attribute is what
@@ -110,6 +110,7 @@ def _handler_with_accounts(monkeypatch, auth_accounts: str):
         "global_args",
         SimpleNamespace(
             auth_accounts=auth_accounts,
+            token_max_session_seconds=max_seconds,
             token_secret="test-jwt-secret-that-is-at-least-32-bytes",
             jwt_algorithm="HS256",
             token_expire_hours=48,
@@ -499,7 +500,53 @@ class TestRenewalStillWorks:
         assert response.headers.get("X-New-Token")
         assert set(utils_api._token_renewal_cache) == {"realuser"}
 
+    def test_renewal_keeps_original_login_across_workers(self, monkeypatch):
+        issuer = _handler_with_accounts(
+            monkeypatch, "alice:password", max_seconds=8 * 3600
+        )
+        worker = _handler_with_accounts(
+            monkeypatch, "alice:password", max_seconds=8 * 3600
+        )
+        monkeypatch.setattr(utils_api, "auth_handler", worker)
+        client = _client(monkeypatch, auth_configured=True, api_key=None)
+
+        # Six hours into the session, the current token has one hour left.
+        login = int(time.time()) - 6 * 3600
+        token = issuer.create_token("alice", custom_expire_hours=1, auth_time=login)
+        response = client.get("/documents", headers=_bearer(token))
+        renewed = response.headers["X-New-Token"]
+        info = issuer.validate_token(renewed)
+        assert info["auth_time"] == login
+        assert info["exp"].timestamp() == login + 8 * 3600
+
+        utils_api._token_renewal_cache.clear()
+        final = client.get("/documents", headers=_bearer(renewed))
+        assert final.status_code == 200
+        assert "X-New-Token" not in final.headers
+        assert not utils_api._token_renewal_cache
+
+        # Tightening the limit applies before the signed expiry, on both paths.
+        worker.max_session_seconds = 6 * 3600
+        assert client.get("/documents", headers=_bearer(renewed)).status_code == 401
+        assert not utils_api.credentials_accepted(
+            token=renewed, api_key_header_value=None, api_key=None
+        )
+
+    def test_enabling_limit_requires_fresh_password_login(self, monkeypatch):
+        handler = _handler_with_accounts(monkeypatch, "alice:password")
+        monkeypatch.setattr(utils_api, "auth_handler", handler)
+        client = _client(monkeypatch, auth_configured=True, api_key=None)
+        old = handler.create_token("alice")
+        handler.max_session_seconds = 3600
+        assert client.get("/documents", headers=_bearer(old)).status_code == 401
+
+        fresh = handler.create_token("alice")
+        info = handler.validate_token(fresh)
+        assert info["exp"].timestamp() == info["auth_time"] + 3600
+        assert client.get("/documents", headers=_bearer(fresh)).status_code == 200
+
     def test_guest_profile_renews_guest(self, monkeypatch):
+        monkeypatch.setattr(auth_handler, "max_session_seconds", 60)
         client = _client(monkeypatch, auth_configured=False, api_key=None)
 
         response = client.get(

@@ -986,6 +986,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.token_auto_renew = get_env_value("TOKEN_AUTO_RENEW", True, bool)
     args.token_renew_threshold = get_env_value("TOKEN_RENEW_THRESHOLD", 0.5, float)
 
+    # A typo must not silently disable the account session limit.
+    try:
+        args.token_max_session_seconds = int(
+            os.getenv("TOKEN_MAX_SESSION_SECONDS", "0")
+        )
+        if args.token_max_session_seconds < 0:
+            raise ValueError
+    except ValueError:
+        raise SystemExit(
+            "TOKEN_MAX_SESSION_SECONDS must be a non-negative integer."
+        ) from None
+
     # Login brute-force protection: max failed /login attempts per client IP +
     # username within the window before further attempts are rejected with HTTP
     # 429. Set LOGIN_MAX_FAILED_ATTEMPTS=0 to disable (CWE-307).

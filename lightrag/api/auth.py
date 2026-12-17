@@ -54,6 +54,8 @@ class TokenPayload(BaseModel):
     # Credential version of an account token (see AuthHandler._credential_version).
     # None for guest tokens, and then left out of the encoded payload.
     cred: str | None = None
+    # Original password login, in Unix seconds. Renewals preserve this claim.
+    auth_time: int | None = None
 
 
 class AuthHandler:
@@ -79,6 +81,7 @@ class AuthHandler:
         self.algorithm = algorithm
         self.expire_hours = global_args.token_expire_hours
         self.guest_expire_hours = global_args.guest_token_expire_hours
+        self.max_session_seconds = getattr(global_args, "token_max_session_seconds", 0)
         self.accounts = {}
         invalid_positions = []
         oversized_username_lengths = []
@@ -191,6 +194,8 @@ class AuthHandler:
         role: str = "user",
         custom_expire_hours: int = None,
         metadata: dict = None,
+        *,
+        auth_time: int | None = None,
     ) -> str:
         """
         Create JWT token
@@ -200,6 +205,7 @@ class AuthHandler:
             role: User role, default is "user", guest is "guest"
             custom_expire_hours: Custom expiration time (hours), if None use default value
             metadata: Additional metadata
+            auth_time: Validated original login time on renewal. Omit at login.
 
         Returns:
             str: Encoded JWT token
@@ -213,7 +219,14 @@ class AuthHandler:
         else:
             expire_hours = custom_expire_hours
 
-        expire = datetime.now(timezone.utc) + timedelta(hours=expire_hours)
+        now = datetime.now(timezone.utc)
+        expire = now + timedelta(hours=expire_hours)
+        if self.max_session_seconds and role != "guest":
+            if auth_time is None:
+                auth_time = int(now.timestamp())
+            deadline = auth_time + self.max_session_seconds
+            if deadline < expire.timestamp():
+                expire = datetime.fromtimestamp(deadline, timezone.utc)
 
         # Create payload
         payload = TokenPayload(
@@ -221,6 +234,7 @@ class AuthHandler:
             exp=expire,
             role=role,
             metadata=metadata or {},
+            auth_time=auth_time,
             cred=None if role == "guest" else self._credential_version(username),
         )
 
@@ -319,13 +333,30 @@ class AuthHandler:
                         detail="Invalid token",
                     )
 
-            # Return complete payload instead of just username
-            return {
+            info = {
                 "username": username,
                 "role": role,
                 "metadata": payload.get("metadata", {}),
                 "exp": expire_time,
             }
+            if self.max_session_seconds and role != "guest":
+                # Recompute under the current policy so shortening the limit
+                # applies even to a token whose signed exp is still in the future.
+                auth_time = payload.get("auth_time")
+                now = int(datetime.now(timezone.utc).timestamp())
+                if type(auth_time) is not int or not 0 < auth_time <= now:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token"
+                    )
+                deadline = auth_time + self.max_session_seconds
+                if now >= deadline:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Session expired",
+                    )
+                info["auth_time"] = auth_time
+                info["session_deadline"] = deadline
+            return info
         except jwt.PyJWTError:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token"

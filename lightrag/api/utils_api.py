@@ -383,6 +383,12 @@ def _renew_token_if_needed(path: str, response: Response, token_info: dict) -> N
         if not expire_time:
             return
 
+        # A final, clipped token cannot be extended. Do not consume the
+        # per-user renewal allowance for another session on a different device.
+        deadline = token_info.get("session_deadline")
+        if deadline is not None and expire_time.timestamp() >= deadline:
+            return
+
         # Calculate remaining time ratio
         now = datetime.now(timezone.utc)
         remaining_seconds = (expire_time - now).total_seconds()
@@ -418,6 +424,7 @@ def _renew_token_if_needed(path: str, response: Response, token_info: dict) -> N
             username=username,
             role=role,
             metadata=token_info.get("metadata", {}),
+            auth_time=token_info.get("auth_time"),
         )
         # Return new token via response header
         response.headers["X-New-Token"] = new_token
