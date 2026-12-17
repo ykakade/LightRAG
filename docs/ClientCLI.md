@@ -8,7 +8,7 @@
 - **Authentication:** Pass the server's API key via `--api-key` or `LIGHTRAG_API_KEY` (sent as `X-API-Key`). Static JWTs expire after `TOKEN_EXPIRE_HOURS` and are intentionally not used as long-lived client credentials. Note that `lightrag-server` accepts `X-API-Key` only when `LIGHTRAG_API_KEY` is configured on the server; an instance protected solely by `AUTH_ACCOUNTS` cannot be used from the CLI until `LIGHTRAG_API_KEY` is also set (a client-side login flow is not planned).
 - **Client-only isolation:** `lightrag_cli` depends only on the Python standard library and `aiohttp` and never imports the `lightrag` package or FastAPI. It is published on its own as `lightrag-cli` (source: `lightrag-cli/` in this repository), so the CLI installs without the server stack. `lightrag-hku` depends on the `lightrag-cli` release with its own version number, so a server installation also has the `lightrag` command (see RFC [#4947](https://github.com/HKUDS/LightRAG/issues/4947)).
 - **MCP hosts without a shell** (such as Claude Desktop) use the optional stdio adapter `lightrag-mcp` from the `lightrag-cli[mcp]` extra, a thin layer over this client: see [MCPServer.md](MCPServer.md).
-- **Composable JSON output and exit codes:** Every command writes one JSON document to `stdout` and errors to `stderr`, making it easy to pipe into `jq`, scripts, CI jobs, or shell-capable coding agents. The destructive commands `documents delete` and `documents clear` require `--yes` (see [Deleting documents](#deleting-documents)).
+- **Composable JSON output and exit codes:** Commands write one JSON document to `stdout` (one per event for `query --stream`) and errors to `stderr`, making it easy to pipe into `jq`, scripts, CI jobs, or shell-capable coding agents. The destructive commands `documents delete` and `documents clear` require `--yes` (see [Deleting documents](#deleting-documents)).
   - `0` — Success.
   - `1` — Upstream API or connection error, or partial failure during multi-file `documents upload` (for multi-file uploads, every file's outcome—including `track_id`s of succeeded uploads and `error` messages of failed ones—is printed to `stdout` so callers know which files to retry).
   - `1` is also returned when the server answers HTTP 200 but refuses or only partly performs a deletion (`documents delete` / `documents clear`, see below), and when a `--wait` ends on a failure: `documents status --wait` when any tracked document failed, `pipeline --wait` when the pipeline reports a recovery fence (`recovery.required`).
@@ -82,6 +82,27 @@ character. The client sends these values verbatim, including surrounding
 whitespace, so a `query` call can reuse the answer cached for an identical
 REST request.
 
+### Streaming a query
+
+Use `--stream` to receive each event from `POST /query/stream` as one compact,
+flushed JSON line. Add `--include-progress` for retrieval progress and a final
+`response_time` record. The default query still returns a single JSON document.
+
+```bash
+# Show answer text as it arrives. Preserve the CLI exit status through jq.
+set -o pipefail
+lightrag query "How does indexing work?" --stream | jq --unbuffered -j '.response // empty'
+
+# Keep every event, including references and progress, in server order.
+lightrag query "How does indexing work?" --stream --include-progress > events.ndjson
+```
+
+A cached answer can arrive in one record with both `references` and `response`.
+If generation fails after output begins, the CLI leaves completed lines on
+stdout, reports the error on stderr and exits with code 1. Check the exit
+status before treating the answer as complete. The global `--timeout` covers
+the entire stream.
+
 ### Compact views and `--full`
 
 `status`, `pipeline`, `documents status` and `documents failed` print a compact view by default and the server's raw response with `--full`:
@@ -140,6 +161,21 @@ async def main() -> None:
 
 
 asyncio.run(main())
+```
+
+`query_stream()` accepts the same query options as `query()` and yields
+dictionaries. A server error record raises `LightRAGAPIError`, even after
+earlier events. Use `aclosing` to release the response if you stop early.
+
+```python
+from contextlib import aclosing
+
+async def first_reference(client: LightRAGClient, question: str):
+    async with aclosing(client.query_stream(question, include_progress=True)) as events:
+        async for event in events:
+            if event.get("references"):
+                return event["references"][0]
+    return None
 ```
 
 ## Configuration

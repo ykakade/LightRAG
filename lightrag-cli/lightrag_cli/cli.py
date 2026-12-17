@@ -1,6 +1,6 @@
 """JSON-emitting CLI for ``lightrag-server`` (console script ``lightrag``).
 
-All command outputs are printed as one JSON document on ``stdout``; errors go
+Commands print one JSON document on ``stdout`` (NDJSON for query --stream). Errors go
 to ``stderr`` with non-zero exit codes (``2`` for configuration or input
 validation errors before any request is sent, ``1`` for upstream API or
 connection errors, including partial multi-file upload failures).
@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import codecs
+from contextlib import aclosing
 from dataclasses import dataclass
 import json
 import math
@@ -44,6 +45,10 @@ EXIT_WAIT_TIMEOUT = 3
 DEFAULT_WAIT_INTERVAL_SECONDS = 5.0
 # Delay before the poll that confirms an idle pipeline (capped by --interval).
 IDLE_CONFIRM_SECONDS = 2.0
+
+
+# A streamed command has already written stdout. None is a JSON null.
+_STREAMED = object()
 
 
 @dataclass(frozen=True)
@@ -141,6 +146,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_query.add_argument("query", help="Question to answer")
     p_query.add_argument(
         "--mode", choices=QUERY_MODES, default=None, help="Retrieval mode"
+    )
+    p_query.add_argument(
+        "--stream", action="store_true", help="Flush each query event as one JSON line"
+    )
+    p_query.add_argument(
+        "--include-progress",
+        action="store_true",
+        help="Include retrieval progress and response time (requires --stream)",
     )
     p_query.add_argument("--top-k", type=int, default=None)
     p_query.add_argument("--chunk-top-k", type=int, default=None)
@@ -585,6 +598,16 @@ async def dispatch_command(
             include_chunk_content=args.include_chunk_content,
             max_total_tokens=args.max_total_tokens,
         )
+        if args.stream:
+            if args.include_progress:
+                kwargs["include_progress"] = True
+            async with aclosing(client.query_stream(args.query, **kwargs)) as events:
+                async for event in events:
+                    _emit_json(event, compact=True)
+                    sys.stdout.flush()
+            return DispatchOutcome(_STREAMED)
+        if args.include_progress:
+            raise LightRAGValidationError("--include-progress requires --stream")
         return DispatchOutcome(await client.query(args.query, **kwargs))
 
     if cmd == "retrieve":
@@ -764,7 +787,8 @@ def main(
     except KeyboardInterrupt:
         return 130
 
-    _emit_json(outcome.payload, compact=args.compact)
+    if outcome.payload is not _STREAMED:
+        _emit_json(outcome.payload, compact=args.compact)
     return outcome.exit_code
 
 

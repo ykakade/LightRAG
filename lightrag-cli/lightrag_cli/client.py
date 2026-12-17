@@ -10,8 +10,11 @@ only the ``lightrag-cli`` distribution is installed.
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import mimetypes
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, Sequence
@@ -24,6 +27,7 @@ from lightrag_cli._version import __version__
 DEFAULT_SERVER_URL = "http://127.0.0.1:9621"
 DEFAULT_TIMEOUT_SECONDS = 120.0
 _ERROR_BODY_PREVIEW_CHARS = 500
+_DEFAULT_QUERY_MODE = "mix"
 
 QUERY_MODES: tuple[str, ...] = (
     "local",
@@ -255,10 +259,24 @@ def _extract_error_detail(payload: Any, fallback_text: str) -> str:
     return text[:_ERROR_BODY_PREVIEW_CHARS] if text else "no error detail provided"
 
 
+async def _ndjson_lines(content: aiohttp.StreamReader) -> AsyncIterator[bytearray]:
+    # References with chunk content can exceed aiohttp's readline limit.
+    # Frame bytes first so a network read can end inside a UTF-8 character.
+    pending = bytearray()
+    async for block in content.iter_any():
+        for index, part in enumerate(block.split(b"\n")):
+            if index:
+                yield pending
+                pending = bytearray()
+            pending.extend(part)
+    if pending:
+        yield pending
+
+
 class LightRAGClient:
     """Async REST client wrapping ``lightrag-server`` public endpoints.
 
-    Every endpoint expects a JSON response. An empty body raises
+    Use ``query_stream`` for newline-delimited JSON. An empty body raises
     ``LightRAGAPIError`` even on a successful HTTP status.
 
     An HTTP error response raises ``LightRAGAPIError`` with the server's
@@ -311,7 +329,8 @@ class LightRAGClient:
             headers["X-API-Key"] = self.config.api_key
         return headers
 
-    async def _request(
+    @asynccontextmanager
+    async def _open_response(
         self,
         method: str,
         path: str,
@@ -320,7 +339,8 @@ class LightRAGClient:
         json_body: dict[str, Any] | None = None,
         data: Any | None = None,
         timeout_seconds: float | None | object = _CONFIG_TIMEOUT,
-    ) -> Any:
+        stream: bool = False,
+    ) -> AsyncIterator[aiohttp.ClientResponse]:
         """Send one request; ``timeout_seconds=None`` means no time limit."""
         url = f"{self.config.base_url}{path}"
         session = self._ensure_session()
@@ -330,39 +350,23 @@ class LightRAGClient:
             if timeout_seconds is _CONFIG_TIMEOUT
             else timeout_seconds
         )
+        headers = self._headers()
+        if stream:
+            headers["Accept"] = "application/x-ndjson"
         try:
             async with session.request(
                 method,
                 url,
-                headers=self._headers(),
+                headers=headers,
                 params=params,
                 json=json_body,
                 data=data,
                 timeout=aiohttp.ClientTimeout(total=limit),
                 raise_for_status=False if uses_builtin_status_check else None,
             ) as resp:
-                # The diagnostic preview can contain undecodable bytes. JSON
-                # below is still decoded strictly from the original body.
-                raw_text = await resp.text(errors="replace")
-                try:
-                    parsed_json = await resp.json(content_type=None)
-                except Exception:
-                    parsed_json = None
-
                 if resp.status >= 400:
-                    raise LightRAGAPIError(
-                        resp.status, _extract_error_detail(parsed_json, raw_text), path
-                    )
-                if parsed_json is None:
-                    preview = raw_text.strip()[:200] or "<empty>"
-                    raise LightRAGAPIError(
-                        resp.status,
-                        f"expected JSON response body, got: {preview}",
-                        path,
-                    )
-                return parsed_json
-        except LightRAGAPIError:
-            raise
+                    await self._read_json(resp, path)
+                yield resp
         except asyncio.TimeoutError as exc:
             after = f" after {limit:g}s" if limit is not None else ""
             message = f"LightRAG request {method} {path} timed out{after}"
@@ -378,6 +382,33 @@ class LightRAGClient:
                 f"Failed to reach LightRAG server at {self.config.base_url} "
                 f"({method} {path}): {exc}"
             ) from exc
+
+    @staticmethod
+    async def _read_json(resp: aiohttp.ClientResponse, path: str) -> Any:
+        # The diagnostic preview can contain undecodable bytes. JSON
+        # below is still decoded strictly from the original body.
+        raw_text = await resp.text(errors="replace")
+        try:
+            parsed_json = await resp.json(content_type=None)
+        except Exception:
+            parsed_json = None
+
+        if resp.status >= 400:
+            raise LightRAGAPIError(
+                resp.status, _extract_error_detail(parsed_json, raw_text), path
+            )
+        if parsed_json is None:
+            preview = raw_text.strip()[:200] or "<empty>"
+            raise LightRAGAPIError(
+                resp.status,
+                f"expected JSON response body, got: {preview}",
+                path,
+            )
+        return parsed_json
+
+    async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        async with self._open_response(method, path, **kwargs) as resp:
+            return await self._read_json(resp, path)
 
     async def delete_documents(
         self,
@@ -459,11 +490,11 @@ class LightRAGClient:
         )
         return {"health": health, "status_counts": counts, "pipeline": pipeline}
 
-    async def query(
-        self,
+    @staticmethod
+    def _query_payload(
         query: str,
         *,
-        mode: str = "mix",
+        mode: str = _DEFAULT_QUERY_MODE,
         top_k: int | None = None,
         chunk_top_k: int | None = None,
         response_type: str | None = None,
@@ -505,7 +536,74 @@ class LightRAGClient:
         ):
             if (val := _optional_bool(raw, key)) is not None:
                 payload[key] = val
+        return payload
+
+    async def query(
+        self,
+        query: str,
+        *,
+        mode: str = _DEFAULT_QUERY_MODE,
+        top_k: int | None = None,
+        chunk_top_k: int | None = None,
+        response_type: str | None = None,
+        hl_keywords: Sequence[str] | None = None,
+        ll_keywords: Sequence[str] | None = None,
+        user_prompt: str | None = None,
+        enable_rerank: bool | None = None,
+        include_references: bool | None = None,
+        include_chunk_content: bool | None = None,
+        max_total_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        payload = self._query_payload(
+            query,
+            mode=mode,
+            top_k=top_k,
+            chunk_top_k=chunk_top_k,
+            response_type=response_type,
+            hl_keywords=hl_keywords,
+            ll_keywords=ll_keywords,
+            user_prompt=user_prompt,
+            enable_rerank=enable_rerank,
+            include_references=include_references,
+            include_chunk_content=include_chunk_content,
+            max_total_tokens=max_total_tokens,
+        )
         return await self._request("POST", "/query", json_body=payload)
+
+    async def query_stream(
+        self, query: str, *, include_progress: bool = False, **options: Any
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Yield /query/stream records in order, accepting the options of query().
+
+        Error records raise LightRAGAPIError even after partial output. Use
+        contextlib.aclosing when stopping early to release the response promptly.
+        """
+        path = "/query/stream"
+        payload = self._query_payload(query, **options)
+        payload["stream"] = True
+        if _validate_bool(include_progress, "include_progress"):
+            payload["include_progress"] = True
+        async with self._open_response(
+            "POST", path, json_body=payload, stream=True
+        ) as resp:
+            seen = False
+            async for line in _ndjson_lines(resp.content):
+                if not line.strip():
+                    continue
+                try:
+                    event = json.loads(line.decode("utf-8"))
+                except ValueError as exc:
+                    raise LightRAGAPIError(
+                        resp.status, "invalid NDJSON record", path
+                    ) from exc
+                if not isinstance(event, dict):
+                    raise LightRAGAPIError(resp.status, "expected a JSON object", path)
+                if "error" in event:
+                    raise LightRAGAPIError(resp.status, str(event["error"]), path)
+                seen = True
+                yield event
+            if not seen:
+                raise LightRAGAPIError(resp.status, "empty query stream", path)
 
     async def retrieve(
         self,

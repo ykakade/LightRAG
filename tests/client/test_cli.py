@@ -496,6 +496,7 @@ async def test_cli_destructive_refusal_in_http_200_exits_1(argv, attr, status):
             "--wait-timeout",
         ),
         (["pipeline", "--history", "0"], "--history"),
+        (["query", "Explain", "--include-progress"], "requires --stream"),
         (["documents", "delete", "d1", "--delete-file"], "needs --yes"),
         (["documents", "clear"], "needs --yes"),
     ],
@@ -734,3 +735,63 @@ async def test_main_end_to_end_compact_json_and_api_error(capsys):
     assert bad_code == 2
     assert bad_out.out == ""
     assert "lightrag error:" in bad_out.err
+
+
+@pytest.mark.parametrize(
+    "tail,code",
+    [(b'{"response_time":1.25}', 0), (b'{"error":"generation failed"}\n', 1)],
+)
+async def test_main_stream_preserves_events_and_reports_partial_failure(
+    capsys, monkeypatch, tail, code
+):
+    requests = []
+    flushed = []
+
+    class Output(io.StringIO):
+        def flush(self) -> None:
+            flushed.append(self.getvalue())
+
+    stdout = Output()
+    monkeypatch.setattr("sys.stdout", stdout)
+
+    async def stream(request: web.Request) -> web.Response:
+        requests.append(await request.json())
+        return web.Response(
+            body=b'{"progress":"search"}\r\n\n{"response":"caf\xc3\xa9"}\n' + tail
+        )
+
+    app = web.Application()
+    app.router.add_post("/query/stream", stream)
+    async with TestServer(app) as server:
+        argv = [
+            "--url",
+            str(server.make_url("/")),
+            "query",
+            "Explain",
+            "--stream",
+            "--include-progress",
+            "--no-include-references",
+            "--top-k",
+            "17",
+        ]
+        assert await asyncio.to_thread(main, argv, env={}) == code
+    output = capsys.readouterr()
+    assert requests == [
+        {
+            "query": "Explain",
+            "mode": "mix",
+            "stream": True,
+            "include_progress": True,
+            "include_references": False,
+            "top_k": 17,
+        }
+    ]
+    expected = [{"progress": "search"}, {"response": "café"}]
+    if code:
+        assert "generation failed" in output.err
+    else:
+        expected.append({"response_time": 1.25})
+        assert output.err == ""
+    lines = stdout.getvalue().splitlines(keepends=True)
+    assert [json.loads(line) for line in lines] == expected
+    assert flushed == ["".join(lines[:i]) for i in range(1, len(lines) + 1)]

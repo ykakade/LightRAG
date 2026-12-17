@@ -525,6 +525,7 @@ async def test_client_maps_http_and_timeout_errors_and_respects_external_session
     app = web.Application()
     app.router.add_get("/health", handle_401)
     app.router.add_post("/query", handle_422)
+    app.router.add_post("/query/stream", handle_422)
     app.router.add_post("/query/data", handle_empty)
     app.router.add_get("/documents/status_counts", handle_bad_json)
     app.router.add_get("/documents/pipeline_status", handle_bad_gateway)
@@ -560,6 +561,12 @@ async def test_client_maps_http_and_timeout_errors_and_respects_external_session
                 with pytest.raises(LightRAGAPIError) as exc_422:
                     await client.query("hello")
                 assert exc_422.value.status == 422
+                with pytest.raises(
+                    LightRAGAPIError, match="body.query: Field required"
+                ) as stream_error:
+                    await anext(client.query_stream("hello"))
+                assert stream_error.value.path == "/query/stream"
+                assert stream_error.value.status == 422
                 assert exc_422.value.path == "/query"
                 assert exc_422.value.detail == "body.query: Field required"
             assert not external_session.closed
@@ -602,3 +609,84 @@ async def test_client_maps_http_and_timeout_errors_and_respects_external_session
     with pytest.raises(LightRAGConnectionError, match="after 30s"):
         await timeout_client.clear_documents(timeout_seconds=30)
     assert limits == [7.0, 7.0, None, 30]
+
+
+async def test_query_stream_yields_before_eof_and_releases_connection_on_close():
+    finish = asyncio.Event()
+    recorded = []
+
+    async def stream(request: web.Request) -> web.StreamResponse:
+        recorded.append((request.headers.get("X-API-Key"), await request.json()))
+        response = web.StreamResponse()
+        await response.prepare(request)
+        await response.write(b'{"progress":"retrieving"}\n{"references":[{"content":["')
+        await response.write(b"x" * 200_000 + b'"]}]}\n')
+        await finish.wait()
+        return response
+
+    async def health(request: web.Request) -> web.Response:
+        return web.json_response({"healthy": True})
+
+    app = web.Application()
+    app.router.add_post("/api/query/stream", stream)
+    app.router.add_get("/api/health", health)
+    async with TestServer(app) as server:
+        cfg = LightRAGClientConfig(
+            base_url=str(server.make_url("/api")), api_key="test-key"
+        )
+        async with aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(limit=1)
+        ) as session:
+            async with LightRAGClient(cfg, session=session) as client:
+                events = client.query_stream(
+                    " Explain ",
+                    mode="local",
+                    include_progress=True,
+                    include_chunk_content=True,
+                    user_prompt=" short ",
+                )
+                try:
+                    async with asyncio.timeout(5):
+                        assert await anext(events) == {"progress": "retrieving"}
+                        refs = await anext(events)
+                        assert len(refs["references"][0]["content"][0]) == 200_000
+                        await events.aclose()
+                        # No EOF yet. The only connection slot must already be free.
+                        assert await client.health() == {"healthy": True}
+                finally:
+                    finish.set()
+    assert recorded == [
+        (
+            "test-key",
+            {
+                "query": "Explain",
+                "mode": "local",
+                "stream": True,
+                "include_progress": True,
+                "include_chunk_content": True,
+                "user_prompt": " short ",
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "body,match",
+    [
+        (b" \n", "empty query stream"),
+        (b'{"response":"unfinished', "invalid NDJSON"),
+        (b"[]\n", "expected a JSON object"),
+    ],
+)
+async def test_query_stream_rejects_invalid_records(body, match):
+    async def stream(request: web.Request) -> web.Response:
+        return web.Response(body=body)
+
+    app = web.Application()
+    app.router.add_post("/query/stream", stream)
+    async with TestServer(app) as server:
+        async with LightRAGClient(
+            LightRAGClientConfig(base_url=str(server.make_url("/")))
+        ) as client:
+            with pytest.raises(LightRAGAPIError, match=match):
+                await anext(client.query_stream("Explain"))
