@@ -220,6 +220,13 @@
     }
   },
   "graphPanel": {
+    "connectors": {
+      "title": "关键连接实体",
+      "hint": "移除其中任一实体会拆分其所在的连通分量。下方显示拆分后的组数和失去连接的实体对数，仅考虑已加载的图，忽略关系方向。",
+      "empty": "当前视图中没有能单独拆分连通分量的实体。",
+      "filter": "筛选连接实体",
+      "impact": "分组 {{groups}} · 断开的实体对 {{pairs}}"
+    },
     "dataIsTruncated": "图数据已截断至最大返回节点数",
     "fetchRetriesExhausted": "加载图数据失败。请刷新后重试。",
     "graphBuildFailed": "渲染图数据失败。请刷新后重试。",

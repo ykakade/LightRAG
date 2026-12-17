@@ -220,6 +220,13 @@
     }
   },
   "graphPanel": {
+    "connectors": {
+      "title": "Entitas penghubung",
+      "hint": "Menghapus salah satu entitas ini akan memecah kelompoknya. Angka menunjukkan jumlah kelompok yang terbentuk dan pasangan yang terputus pada graf yang dimuat, tanpa memperhitungkan arah tautan.",
+      "empty": "Tidak ada entitas yang jika dihapus sendiri akan memecah kelompok dalam tampilan ini.",
+      "filter": "Filter entitas penghubung",
+      "impact": "Kelompok {{groups}} · Pasangan terputus {{pairs}}"
+    },
     "dataIsTruncated": "Data graf dipotong hingga batas Maksimum Node",
     "fetchRetriesExhausted": "Gagal memuat data graf. Gunakan refresh untuk mencoba lagi.",
     "graphBuildFailed": "Gagal menampilkan data graf. Gunakan refresh untuk mencoba lagi.",

@@ -220,6 +220,13 @@
     }
   },
   "graphPanel": {
+    "connectors": {
+      "title": "關鍵連接實體",
+      "hint": "移除其中任一實體會拆分其所在的連通分量。下方顯示拆分後的組數和失去連接的實體對數，僅考慮已載入的圖，忽略關係方向。",
+      "empty": "目前檢視中沒有能單獨拆分連通分量的實體。",
+      "filter": "篩選連接實體",
+      "impact": "分組 {{groups}} · 斷開的實體對 {{pairs}}"
+    },
     "dataIsTruncated": "圖資料已截斷至最大回傳節點數",
     "fetchRetriesExhausted": "載入圖資料失敗。請重新整理後再試。",
     "graphBuildFailed": "圖資料渲染失敗。請重新整理後再試。",

@@ -220,6 +220,13 @@
     }
   },
   "graphPanel": {
+    "connectors": {
+      "title": "Entités de liaison",
+      "hint": "Sans une de ces entités, son groupe se diviserait. Les nombres indiquent les groupes obtenus et les paires séparées dans le graphe chargé, sans tenir compte du sens des liens.",
+      "empty": "Aucune entité ne divise à elle seule un groupe dans cette vue.",
+      "filter": "Filtrer les entités",
+      "impact": "Groupes {{groups}} · Paires séparées {{pairs}}"
+    },
     "dataIsTruncated": "Les données du graphe sont tronquées au nombre maximum de nœuds",
     "fetchRetriesExhausted": "Échec du chargement des données du graphe. Utilisez l'actualisation pour réessayer.",
     "graphBuildFailed": "Échec du rendu des données du graphe. Utilisez l'actualisation pour réessayer.",

@@ -220,6 +220,13 @@
     }
   },
   "graphPanel": {
+    "connectors": {
+      "title": "Thực thể kết nối",
+      "hint": "Bỏ một trong các thực thể này sẽ chia tách nhóm của nó. Các số cho biết số nhóm mới và số cặp mất kết nối trong đồ thị đã tải, bỏ qua hướng liên kết.",
+      "empty": "Không có thực thể nào mà khi bỏ riêng nó sẽ chia tách nhóm trong chế độ xem này.",
+      "filter": "Lọc thực thể kết nối",
+      "impact": "Số nhóm {{groups}} · Số cặp bị tách {{pairs}}"
+    },
     "dataIsTruncated": "Dữ liệu đồ thị bị cắt bớt đến số Nút tối Đa",
     "fetchRetriesExhausted": "Không tải được dữ liệu đồ thị. Hãy làm mới để thử lại.",
     "graphBuildFailed": "Không hiển thị được dữ liệu đồ thị. Hãy làm mới để thử lại.",
