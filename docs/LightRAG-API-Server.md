@@ -1348,6 +1348,85 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 - This parameter only works when `include_references=true`. Setting `include_chunk_content=true` without including references has no effect.
 - **Breaking Change**: Prior versions returned `content` as a single concatenated string. Now it returns an array of strings to preserve individual chunk boundaries. If you need a single string, join the array elements with your preferred separator (e.g., `"\n\n".join(content)`).
 
+### Check the Answer's Citations
+
+The answer prompts ask the LLM to cite evidence as `[n]` and to end with a `### References` section, where `n` is a `reference_id` from the reference list. Nothing checks what the model writes. An answer can cite an id the list does not have, list a document under the wrong number (for example after the answer came from the cache and the reference list was rebuilt), or cite two of the twenty references it was given.
+
+`/query` and `/query/stream` accept two optional flags (both default `false`):
+
+- `citation_check`: the response gets a `citations` report, and each returned reference gets a `cited` flag.
+- `only_cited_references`: return only the references the answer cites. It implies `citation_check`. Reference ids are not renumbered, so the `[n]` markers in the answer still match.
+
+The check reads the answer text only. It makes no LLM call and reads no storage.
+
+**Example request:**
+
+```json
+{
+  "query": "How heavy is the pump?",
+  "mode": "mix",
+  "only_cited_references": true
+}
+```
+
+**Example response:**
+
+```json
+{
+  "response": "It weighs 35 kg [2] or [5].\n\n### References\n- [2] original.md\n",
+  "references": [
+    {"reference_id": "2", "file_path": "revised.md", "cited": true}
+  ],
+  "citations": {
+    "cited": ["2"],
+    "uncited": ["1"],
+    "unknown": ["5"],
+    "title_mismatches": [
+      {
+        "reference_id": "2",
+        "cited_title": "original.md",
+        "file_path": "revised.md",
+        "matching_reference_id": "1"
+      }
+    ],
+    "has_references_section": true,
+    "inline_citation_count": 2,
+    "ok": false
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `cited` / `uncited` | Reference ids the answer cites / never cites, in reference-list order. |
+| `unknown` | Ids the answer cites that the reference list does not have. |
+| `title_mismatches` | References-section lines whose title names neither the path, the file name nor the file stem of that id's document. `matching_reference_id` is set when the title names exactly one other reference. |
+| `ok` | `true` when `unknown` and `title_mismatches` are both empty. |
+
+What counts as a citation: `[1]`, `[1, 2]`, `[1-3]` (ranges up to 50 wide), `[1][2]`, `[^1]`, and the `- [n] Title` lines of a section headed `References` or `Sources` (any heading level, or bold). Code blocks, inline code, markdown links such as `[1](https://...)` and indexes such as `items[1]` are ignored. A bracketed number that is not a citation, such as `[0, 1]` in prose, can show up in `unknown`.
+
+**Streaming (`/query/stream`):**
+
+- With `citation_check`, the references line is sent first as usual, without `cited` flags, and a `{"citations": {...}}` line follows the last response chunk.
+- With `only_cited_references`, the references line is sent **after** the response, followed by the `citations` line, because the cited set is known only then.
+- When the stream fails partway, no `citations` line is sent.
+- When the answer arrives complete in one line (`stream=false` or a cache hit), that line carries `citations` and flagged references.
+
+The canned no-context reply and the `only_need_context` / `only_need_prompt` output are not LLM answers (`llm_generated=false`), so every reference is reported as uncited. `/query/data` has no answer and ignores both flags.
+
+**Core API:** the same check is available without the server:
+
+```python
+from lightrag.citations import check_citations
+
+result = await rag.aquery_llm(question, param=QueryParam(mode="mix"))
+report = check_citations(
+    result["llm_response"]["content"], result["data"]["references"]
+)
+if not report.ok:
+    print(report.unknown, report.title_mismatches)
+```
+
 ### Retrieval Stage Diagnostics
 
 `POST /query/data` accepts an optional `include_retrieval_diagnostics` flag (default: `false`). When it is `true`, `metadata.retrieval_diagnostics` lists the chunk IDs that survive each retrieval stage of that same query. It is meant for finding where a needed chunk was lost. It adds no retrieval and no LLM call, and the query result is unchanged.

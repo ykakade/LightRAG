@@ -11,6 +11,7 @@ import anyio
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from lightrag.base import QueryParam
+from lightrag.citations import check_citations, mark_cited_references
 from lightrag.exceptions import QueryDocFilterError
 from lightrag.api.input_limits import count_conversation_input_chars
 from lightrag.api.utils_api import (
@@ -166,6 +167,31 @@ class QueryRequest(BaseModel):
         description="If True, includes actual chunk text content in references. Only applies when include_references=True. Useful for evaluation and debugging.",
     )
 
+    citation_check: Optional[bool] = Field(
+        default=False,
+        description=(
+            "If True, /query and /query/stream compare the [n] citations in the "
+            "answer with the reference list and return a `citations` report: "
+            "the reference ids the answer cites, the ones it never cites, ids "
+            "it cites that the list does not have, and References-section "
+            "titles that name a different document. Each returned reference "
+            "also gets a `cited` flag. Text-only check: no extra LLM call. "
+            "/query/data has no answer and ignores it."
+        ),
+    )
+
+    only_cited_references: Optional[bool] = Field(
+        default=False,
+        description=(
+            "If True, return only the references the answer cites (implies "
+            "citation_check). Reference ids are not renumbered, so [n] in the "
+            "answer still matches. On a streamed /query/stream answer the "
+            "references line is sent after the response instead of first, "
+            "because the citations are known only then. Only applies when "
+            "include_references=True."
+        ),
+    )
+
     include_retrieval_diagnostics: Optional[bool] = Field(
         default=False,
         description="If True, /query/data adds metadata.retrieval_diagnostics: the chunk IDs that survive each retrieval stage of this same query (merged, after_rerank_top_n, after_rerank, after_top_k, after_token_truncation, final_context). If retrieval runs but returns no results, the failure metadata includes the stages reached. A missing stage was skipped. An empty list means the stage ran and kept nothing. Only /query/data returns diagnostics. /query and /query/stream accept the field but never return them. Costs no extra retrieval or LLM call.",
@@ -307,7 +333,13 @@ class QueryRequest(BaseModel):
         # Exclude API-level parameters that don't belong in QueryParam
         request_data = self.model_dump(
             exclude_none=True,
-            exclude={"query", "include_chunk_content", "include_progress"},
+            exclude={
+                "query",
+                "include_chunk_content",
+                "include_progress",
+                "citation_check",
+                "only_cited_references",
+            },
         )
 
         # Ensure `mode` and `stream` are set explicitly
@@ -329,6 +361,10 @@ class ReferenceItem(BaseModel):
         default=None,
         description="Zero-based positions of the content entries in the final query context, aligned with content (only present when include_chunk_content=True)",
     )
+    cited: Optional[bool] = Field(
+        default=None,
+        description="Whether the answer cites this reference (only present when citation_check or only_cited_references is True)",
+    )
 
 
 class QueryResponse(BaseModel):
@@ -342,6 +378,14 @@ class QueryResponse(BaseModel):
     response_time: Optional[float] = Field(
         default=None,
         description="Total server-side processing time in seconds (retrieval + LLM generation)",
+    )
+    citations: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "Citation report (only when citation_check or only_cited_references "
+            "is True): cited, uncited, unknown, title_mismatches, "
+            "has_references_section, inline_citation_count and ok"
+        ),
     )
     llm_generated: bool = Field(
         default=True,
@@ -401,6 +445,10 @@ class StreamChunkResponse(BaseModel):
         default=None,
         description="Total server-side processing time in seconds (final metadata line when include_progress=True)",
     )
+    citations: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Citation report, on the line after the last response chunk (only when citation_check or only_cited_references is True)",
+    )
     llm_generated: Optional[bool] = Field(
         default=None,
         description=(
@@ -411,6 +459,10 @@ class StreamChunkResponse(BaseModel):
             "always come from the LLM and carry no flag."
         ),
     )
+
+
+def _wants_citation_check(request: "QueryRequest") -> bool:
+    return bool(request.citation_check or request.only_cited_references)
 
 
 def _enrich_references_with_chunks(
@@ -706,21 +758,27 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     references, data.get("chunks", [])
                 )
 
+            citations = None
+            if _wants_citation_check(request):
+                report = check_citations(
+                    response_content if llm_generated else "",
+                    data.get("references", []),
+                )
+                citations = report.to_dict()
+                references = mark_cited_references(
+                    references,
+                    report,
+                    only_cited=bool(request.only_cited_references),
+                )
+
             # Return response with or without references based on request
-            if request.include_references:
-                return QueryResponse(
-                    response=response_content,
-                    references=references,
-                    response_time=response_time,
-                    llm_generated=llm_generated,
-                )
-            else:
-                return QueryResponse(
-                    response=response_content,
-                    references=None,
-                    response_time=response_time,
-                    llm_generated=llm_generated,
-                )
+            return QueryResponse(
+                response=response_content,
+                references=references if request.include_references else None,
+                response_time=response_time,
+                citations=citations,
+                llm_generated=llm_generated,
+            )
         except QueryDocFilterError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
@@ -734,6 +792,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
         include_chunk_content: bool,
         include_response_time: bool,
         start_time: float,
+        citation_check: bool = False,
+        only_cited: bool = False,
         close_response_stream: Callable[[], Awaitable[None]] | None = None,
     ):
         """Shared async generator that yields NDJSON lines for streaming responses.
@@ -745,7 +805,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
         """
 
         async def _generate():
-            references = result.get("data", {}).get("references", [])
+            raw_refs = result.get("data", {}).get("references", [])
+            references = raw_refs
             llm_response = result.get("llm_response", {})
 
             # Enrich references with chunk content if requested
@@ -766,10 +827,15 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     )
                 )
                 try:
-                    # Streaming: references first, then response chunks
-                    if include_references:
+                    # Streaming: references first, then response chunks.
+                    # Which ones the answer cites is known only at the end:
+                    # only_cited defers the line, citation_check alone sends
+                    # it unflagged and reports on a trailing citations line.
+                    if include_references and not only_cited:
                         yield f"{json.dumps({'references': references})}\n"
 
+                    answer_parts: list[str] = []
+                    stream_failed = False
                     if response_stream:
                         chunks = iter_async_stream(
                             response_stream,
@@ -778,13 +844,23 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                         try:
                             async for chunk in chunks:
                                 if chunk:
+                                    if citation_check:
+                                        answer_parts.append(chunk)
                                     yield f"{json.dumps({'response': chunk})}\n"
                         except Exception as e:
+                            stream_failed = True
                             message = stream_error_message(e, "Streaming error")
                             yield f"{json.dumps({'error': message})}\n"
                         finally:
                             # Closes the producer task and the upstream.
                             await chunks.aclose()
+
+                    # A cut-off answer has no complete citations to check.
+                    if citation_check and not stream_failed:
+                        report = check_citations("".join(answer_parts), raw_refs)
+                        if include_references and only_cited:
+                            yield f"{json.dumps({'references': mark_cited_references(references, report, only_cited=True)})}\n"
+                        yield f"{json.dumps({'citations': report.to_dict()})}\n"
                 finally:
                     if close_upstream is not None:
                         await close_upstream()
@@ -807,6 +883,14 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     "response": response_content,
                     "llm_generated": llm_generated,
                 }
+                if citation_check:
+                    report = check_citations(
+                        response_content if llm_generated else "", raw_refs
+                    )
+                    complete_response["citations"] = report.to_dict()
+                    references = mark_cited_references(
+                        references, report, only_cited=only_cited
+                    )
                 if include_references:
                     complete_response["references"] = references
 
@@ -1190,6 +1274,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                             include_chunk_content=include_chunk_content,
                             include_response_time=True,
                             start_time=start_time,
+                            citation_check=_wants_citation_check(request),
+                            only_cited=bool(request.only_cited_references),
                             close_response_stream=close_response_stream,
                         )
                         stream_iter = stream_gen()
@@ -1236,6 +1322,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     include_chunk_content=request.include_chunk_content,
                     include_response_time=False,
                     start_time=start_time,
+                    citation_check=_wants_citation_check(request),
+                    only_cited=bool(request.only_cited_references),
                     close_response_stream=close_response_stream,
                 )
                 stream = stream_gen()
