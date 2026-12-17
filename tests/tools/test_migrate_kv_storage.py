@@ -670,6 +670,35 @@ def test_cli_refuses_before_building_any_storage(
     ]
 
 
+def test_cli_defaults_to_the_workspace_the_server_serves(monkeypatch, tmp_path):
+    # The server serves WORKSPACE=my-project as my_project
+    # (normalize_server_workspace), so that is the directory holding the data.
+    from lightrag.kg import working_dir_lock
+
+    (tmp_path / "rag" / "my_project").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("WORKING_DIR", str(tmp_path / "rag"))
+    monkeypatch.setenv("WORKSPACE", "my-project")
+    claims: list[str] = []
+    monkeypatch.setattr(working_dir_lock, "acquire_working_dir_lock", claims.append)
+    monkeypatch.setattr(working_dir_lock, "release_working_dir_lock", lambda _p: None)
+    built: list[tuple[str, str]] = []
+    sides = iter([full_source(), make_side(False)])
+
+    async def build(backend, workspace):
+        built.append((backend, workspace))
+        parts = next(sides)
+        for part in parts.values():
+            part.workspace = workspace
+        return parts
+
+    monkeypatch.setattr(mkv, "_build_parts", build)
+    mkv.main([])
+    assert claims == [str(tmp_path / "rag" / "my_project")]
+    assert built == [("JsonKVStorage", "my_project"), ("PGKVStorage", "my_project")]
+    assert not (tmp_path / "rag" / "my-project").exists()
+
+
 def test_cli_reports_a_backend_failure_before_writing_as_json(monkeypatch, tmp_path):
     import json
 

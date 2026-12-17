@@ -1462,12 +1462,24 @@ class TestCli:
         assert ctor_kwargs["PGGraphStorage"]["workspace"] == "cli-ws"
         assert ctor_kwargs["PGTableGraphStorage"]["workspace"] == "cli-ws"
 
-    def test_workspace_defaults_to_env(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "env, served",
+        [
+            pytest.param("env_ws", "env_ws", id="plain"),
+            # The server serves WORKSPACE=env-ws as env_ws
+            # (normalize_server_workspace); the tool must open the same one.
+            pytest.param("env-ws", "env_ws", id="sanitized"),
+        ],
+    )
+    def test_workspace_defaults_to_the_servers_workspace(
+        self, monkeypatch, env, served
+    ):
         source, target = self._fakes()
         ctor_kwargs = _patch_factory(monkeypatch, source, target)
-        monkeypatch.setenv("WORKSPACE", "env-ws")
+        monkeypatch.setenv("WORKSPACE", env)
         main([])
-        assert ctor_kwargs["PGGraphStorage"]["workspace"] == "env-ws"
+        assert ctor_kwargs["PGGraphStorage"]["workspace"] == served
+        assert ctor_kwargs["PGTableGraphStorage"]["workspace"] == served
 
     def test_force_empty_target_defaults_false_and_dry_run_never_drops(
         self, monkeypatch, capsys

@@ -968,6 +968,22 @@ async def _async_main(args: argparse.Namespace) -> int:
             release_working_dir_lock(claim_dir)
 
 
+def _server_workspace(parser: argparse.ArgumentParser) -> str:
+    """The workspace the server serves for ``WORKSPACE``.
+
+    The server rewrites the variable (``normalize_server_workspace``:
+    ``my-project`` is served as ``my_project``), so the raw value names a
+    workspace that holds none of its data. An explicit ``--workspace`` is
+    used exactly as given.
+    """
+    from lightrag.utils import normalize_server_workspace
+
+    try:
+        return normalize_server_workspace(os.getenv("WORKSPACE", "")) or ""
+    except ValueError as exc:
+        parser.error(f"WORKSPACE: {exc}")
+
+
 def main(argv: list[str] | None = None) -> None:
     from dotenv import load_dotenv
 
@@ -991,8 +1007,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--workspace",
-        default=os.getenv("WORKSPACE", ""),
-        help="Workspace to migrate (default: WORKSPACE env / the default one)",
+        default=None,
+        help="Workspace to migrate (default: the workspace the server serves for WORKSPACE, as sanitized; else the default one)",
     )
     parser.add_argument(
         "--force-empty-target",
@@ -1011,6 +1027,8 @@ def main(argv: list[str] | None = None) -> None:
         help="Rows per read page and per write batch (default: 200)",
     )
     args = parser.parse_args(argv)
+    if args.workspace is None:
+        args.workspace = _server_workspace(parser)
     exit_code = asyncio.run(_async_main(args))
     if exit_code:
         raise SystemExit(exit_code)
