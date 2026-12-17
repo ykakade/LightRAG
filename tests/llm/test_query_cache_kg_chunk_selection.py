@@ -201,6 +201,7 @@ async def test_retrieval_settings_partition_answer_cache(
         pytest.param("related_chunk_number", 1, 5, id="related-chunks"),
         pytest.param("kg_chunk_pick_method", "WEIGHT", "VECTOR", id="pick-method"),
         pytest.param("enable_content_headings", True, False, id="content-headings"),
+        pytest.param("kg_relation_order", "DEGREE", "SEED", id="relation-order"),
     ],
 )
 async def test_graph_answer_cache_keys_the_storage_snapshot(

@@ -92,6 +92,7 @@ Notes:
 | **enable_llm_cache** | `bool` | If `TRUE`, stores LLM results in cache; repeated prompts return cached responses | `TRUE` |
 | **enable_llm_cache_for_entity_extract** | `bool` | If `TRUE`, stores LLM results in cache for entity extraction; Good for beginners to debug your application | `TRUE` |
 | **enable_relation_candidate_limit** | `bool` | Bound the relations local retrieval reads from the graph storage. See [Relation candidate limit](#relation-candidate-limit) | `True` (configured by env var ENABLE_RELATION_CANDIDATE_LIMIT) |
+| **kg_relation_order** | `str` | Order of the relations local retrieval hands to token truncation: `DEGREE` or `SEED`. See [Local relation order](#local-relation-order) | `DEGREE` (configured by env var KG_RELATION_ORDER) |
 | **addon_params** | `dict` | Runtime knobs for extraction prompts and chunking. See [addon_params](#addon_params). | Env-backed defaults from `SUMMARY_LANGUAGE`, `ENTITY_TYPE_PROMPT_FILE`, and `CHUNK_*` |
 | **embedding_cache_config** | `dict` | Deprecated and has no effect: the similarity-based answer cache it configured was removed. Accepted only for compatibility; `"enabled": True` emits a `UserWarning`. LLM response caching is controlled by `enable_llm_cache`. | Default: `{"enabled": False, "similarity_threshold": 0.95, "use_llm_check": False}` |
 
@@ -336,6 +337,36 @@ the limit, however many relations a hub has. The other backends use the generic
 default: it holds every edge tuple and degree of the matched entities while it
 ranks them, and reads the ranks before the relation properties instead of
 alongside them, one more round trip per query.
+
+#### Local relation order
+
+Local retrieval (`local`, `hybrid`, `mix`) collects the relations of the
+matched entities and hands them to the `max_relation_tokens` truncation in one
+order. `KG_RELATION_ORDER` (`kg_relation_order`) chooses that order:
+
+- `DEGREE` (default): by `degree(src) + degree(tgt)`, then weight. Relations
+  between hubs come first, so on a graph with a few highly connected entities
+  the truncation can drop every relation of the entity that matched the query
+  best when that entity has a low degree.
+- `SEED`: round-robin over the matched entities in match order. Each relation
+  belongs to its better-matched endpoint; round `r` takes the `r`-th relation
+  of every matched entity, keeping the `DEGREE` order inside each entity. The
+  first round reaches every matched entity that has a relation.
+
+`SEED` only reorders: the same relations are read, and the token budget still
+decides how many reach the prompt. It does not change global retrieval, whose
+relations keep their vector-search order. The candidate limit above still cuts
+by degree before the reorder, so when the "Relation candidate limit hit" log
+line appears, a low-degree entity's relations can be missing from the
+candidates; `ENABLE_RELATION_CANDIDATE_LIMIT=false` gives `SEED` the full set.
+The answer cache keys on a non-default value, so switching to `SEED` does not
+serve answers cached under `DEGREE`.
+
+On Barabasi-Albert graphs (3,000 entities, 40 matched entities sampled
+independently of degree, `max_relation_tokens=8000`, about 96 relations kept),
+`DEGREE` left 20% of the best-matched entities with no relation in the context
+and kept 35% of the relations of the three best matches; `SEED` kept a relation
+for every matched entity and 70% of the three best matches' relations.
 
 `naive` mode applies the same final check to its text chunks: trailing chunks are
 dropped, and the reference list is rebuilt from the chunks that are kept, until

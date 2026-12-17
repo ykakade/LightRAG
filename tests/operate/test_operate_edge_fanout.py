@@ -38,14 +38,20 @@ def _ba_graph() -> nx.Graph:
 
 
 async def _storage(
-    tmp_path, graph, limit_enabled=True, storage_cls=NetworkXStorage
+    tmp_path,
+    graph,
+    limit_enabled=True,
+    storage_cls=NetworkXStorage,
+    relation_order="DEGREE",
+    workspace="ws",
 ) -> NetworkXStorage:
     storage = storage_cls(
         namespace="chunk_entity_relation",
-        workspace="ws",
+        workspace=workspace,
         global_config={
             "working_dir": str(tmp_path),
             "enable_relation_candidate_limit": limit_enabled,
+            "kg_relation_order": relation_order,
         },
         embedding_func=None,
     )
@@ -166,3 +172,38 @@ async def test_order_does_not_depend_on_storage_order(tmp_path):
         {tuple(sorted(e)) for s in seeds for e in graph.edges(s)}, key=oracle_key
     )
     assert results == [expected] * 3
+
+
+@pytest.mark.asyncio
+async def test_seed_order_interleaves_relations_by_best_matched_seed(tmp_path):
+    """SEED permutes the degree order: round r takes the r-th relation of every
+    seed, best match first, and a relation between two seeds belongs to the
+    better-matched one. Low-degree seeds lead, so DEGREE would rank their
+    relations behind the hubs'."""
+    graph = _ba_graph()
+    seeds = list(reversed(_seeds(graph)))
+    by_degree = await _pairs(await _storage(tmp_path, graph), seeds)
+    seeded = await _pairs(
+        await _storage(tmp_path, graph, relation_order="SEED", workspace="seed"),
+        seeds,
+    )
+
+    # Independent of the code under test: bucket the degree order by the
+    # best-matched endpoint, then take one relation per bucket per round.
+    buckets = {seed: [] for seed in seeds}
+    for pair in by_degree:
+        buckets[min(pair, key=lambda n: seeds.index(n) if n in seeds else 99)].append(
+            pair
+        )
+    expected = [
+        bucket[r]
+        for r in range(max(map(len, buckets.values())))
+        for bucket in buckets.values()
+        if r < len(bucket)
+    ]
+    assert seeded == expected
+    assert seeded != by_degree
+    # The first round reaches every seed, the hubs' many relations do not.
+    assert {n for pair in seeded[: len(seeds)] for n in pair} >= set(seeds)
+    # Seed-to-seed relations exist, so ownership by the better match is pinned.
+    assert any(set(pair) <= set(seeds) for pair in seeded)

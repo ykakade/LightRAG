@@ -72,6 +72,10 @@ DEFAULT_MAX_TOTAL_TOKENS = 30000
 DEFAULT_COSINE_THRESHOLD = 0.2
 DEFAULT_RELATED_CHUNK_NUMBER = 5
 DEFAULT_KG_CHUNK_PICK_METHOD = "VECTOR"
+# Order of local-retrieval relations before token truncation: DEGREE ranks by
+# degree(src) + degree(tgt); SEED interleaves the matched entities' relations
+# in match order (see docs/ProgramingWithCore.md#local-relation-order).
+DEFAULT_KG_RELATION_ORDER = "DEGREE"
 
 # Local retrieval reads at most max(FLOOR, MULTIPLIER * max_relation_tokens //
 # MIN_RECORD_TOKENS) relations; no relation record is shorter than 16 tokens.

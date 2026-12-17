@@ -63,6 +63,7 @@ from lightrag.constants import (
     DEFAULT_RELATED_CHUNK_NUMBER,
     DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT,
     DEFAULT_KG_CHUNK_PICK_METHOD,
+    DEFAULT_KG_RELATION_ORDER,
     DEFAULT_MIN_RERANK_SCORE,
     DEFAULT_SUMMARY_MAX_TOKENS,
     DEFAULT_SUMMARY_CONTEXT_SIZE,
@@ -169,6 +170,7 @@ from lightrag.operate import (
     naive_query,
     normalize_keyword_extraction_json_mode,
     normalize_kg_chunk_pick_method,
+    normalize_kg_relation_order,
     rebuild_knowledge_from_chunks,
     validate_query_doc_ids,
 )
@@ -1676,6 +1678,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     Declared at the end because field order is public API.
     """
 
+    kg_relation_order: str = field(
+        default_factory=lambda: (
+            get_env_value("KG_RELATION_ORDER", DEFAULT_KG_RELATION_ORDER, str).strip()
+            or DEFAULT_KG_RELATION_ORDER
+        )
+    )
+    """Order of local-retrieval relations before token truncation.
+
+    'DEGREE' ranks by ``degree(src) + degree(tgt)``; 'SEED' interleaves the
+    relations of the matched entities, best match first. Case-insensitive; any
+    other value raises ``ValueError`` at construction. See "Local relation
+    order" in docs/ProgramingWithCore.md. Declared at the end because field
+    order is public API.
+    """
+
     def _mark_addon_params_dirty(self) -> None:
         self._addon_params_dirty = True
 
@@ -2040,6 +2057,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         self.kg_chunk_pick_method = normalize_kg_chunk_pick_method(
             self.kg_chunk_pick_method
         )
+        self.kg_relation_order = normalize_kg_relation_order(self.kg_relation_order)
 
         # Bounded scheduling page size: 0 disables paging (single-scan legacy
         # behaviour); a negative value is a misconfiguration, fail fast.

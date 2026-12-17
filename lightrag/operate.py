@@ -111,6 +111,7 @@ from lightrag.constants import (
     RELATION_CANDIDATE_LIMIT_MULTIPLIER,
     RELATION_CANDIDATE_MIN_RECORD_TOKENS,
     DEFAULT_KG_CHUNK_PICK_METHOD,
+    DEFAULT_KG_RELATION_ORDER,
     DEFAULT_SUMMARY_LANGUAGE,
     SOURCE_IDS_LIMIT_METHOD_KEEP,
     SOURCE_IDS_LIMIT_METHOD_FIFO,
@@ -5660,6 +5661,11 @@ async def kg_query(
         "kg_chunk_pick_method", DEFAULT_KG_CHUNK_PICK_METHOD
     )
     enable_content_headings = retrieval_config.get("enable_content_headings", False)
+    # Read from the graph storage's snapshot, which is what
+    # _find_most_related_edges_from_entities orders by.
+    kg_relation_order = (
+        getattr(knowledge_graph_inst, "global_config", None) or retrieval_config
+    ).get("kg_relation_order", DEFAULT_KG_RELATION_ORDER)
     keyword_fallback = _kg_keyword_fallback(
         query_param.mode, ll_keywords_str, hl_keywords_str
     )
@@ -5747,6 +5753,12 @@ async def kg_query(
         *(("\n<kg_keyword_fallback>\n", keyword_fallback) if keyword_fallback else ()),
         # Present only with doc_ids, so every other key is unchanged.
         *(("\n<doc_ids>\n", *doc_ids) if doc_ids else ()),
+        # Present only off the default, so every existing key keeps hitting.
+        *(
+            ("\n<kg_relation_order>\n", kg_relation_order)
+            if kg_relation_order != DEFAULT_KG_RELATION_ORDER
+            else ()
+        ),
         *evidence_key,
         # The corpus version, so an answer computed against an older corpus is
         # never looked up again. Keywords stay unversioned: they depend on the
@@ -5805,6 +5817,7 @@ async def kg_query(
                 "enable_content_headings": enable_content_headings,
                 "related_chunk_number": related_chunk_number,
                 "kg_chunk_pick_method": kg_chunk_pick_method,
+                "kg_relation_order": kg_relation_order,
                 "cosine_better_than_threshold": cosine_thresholds,
             }
             await save_to_cache(
@@ -6052,6 +6065,24 @@ def normalize_kg_chunk_pick_method(value: Any) -> str:
             f"'VECTOR' or 'WEIGHT', got {value!r}"
         )
     return method
+
+
+KG_RELATION_ORDERS = ("DEGREE", "SEED")
+
+
+def normalize_kg_relation_order(value: Any) -> str:
+    """Return the canonical ``kg_relation_order``, or raise ``ValueError``.
+
+    Applied once in ``LightRAG.__post_init__``, before the storages snapshot
+    the configuration, so the query path reads only canonical values.
+    """
+    order = value.strip().upper() if isinstance(value, str) else None
+    if order not in KG_RELATION_ORDERS:
+        raise ValueError(
+            "kg_relation_order (KG_RELATION_ORDER) must be "
+            f"'DEGREE' or 'SEED', got {value!r}"
+        )
+    return order
 
 
 def _is_unsupported_response_format_error(error: BaseException) -> bool:
@@ -7796,7 +7827,49 @@ async def _find_most_related_edges_from_entities(
     all_edges_data.sort(key=lambda x: x["src_tgt"])
     all_edges_data.sort(key=lambda x: (x["rank"], x["weight"]), reverse=True)
 
+    if (
+        knowledge_graph_inst.global_config.get(
+            "kg_relation_order", DEFAULT_KG_RELATION_ORDER
+        )
+        == "SEED"
+    ):
+        all_edges_data = _interleave_edges_by_seed(all_edges_data, node_names)
+
     return all_edges_data
+
+
+def _interleave_edges_by_seed(edges: list[dict], seed_names: list[str]) -> list[dict]:
+    """Reorder degree-ranked local relations round-robin over the seed entities.
+
+    ``edges`` must already be in degree order and ``seed_names`` in match
+    order. Each edge belongs to its best-matched endpoint; round ``r`` takes
+    the ``r``-th edge of every seed, best match first. The result is a
+    permutation of ``edges``: nothing is dropped, so the token truncation
+    still decides how many survive. An edge with no seed endpoint (the
+    storage returned one this caller did not ask for) goes last, in degree
+    order.
+    """
+    position: dict[str, int] = {}
+    for index, name in enumerate(seed_names):
+        position.setdefault(name, index)
+
+    groups: dict[int, list[dict]] = {}
+    orphans: list[dict] = []
+    for edge in edges:
+        owners = [position[n] for n in edge["src_tgt"] if n in position]
+        if owners:
+            groups.setdefault(min(owners), []).append(edge)
+        else:
+            orphans.append(edge)
+
+    ordered_groups = [groups[index] for index in sorted(groups)]
+    interleaved = [
+        group[round_index]
+        for round_index in range(max(map(len, ordered_groups), default=0))
+        for group in ordered_groups
+        if round_index < len(group)
+    ]
+    return interleaved + orphans
 
 
 def _relation_candidate_limit(
