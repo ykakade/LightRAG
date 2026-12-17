@@ -231,6 +231,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_dlist.add_argument("--sort-field", choices=SORT_FIELDS, default=None)
     p_dlist.add_argument("--sort-direction", choices=SORT_DIRECTIONS, default=None)
+    p_dlist.add_argument(
+        "--search",
+        dest="file_path_contains",
+        default=None,
+        help="Only documents whose file path contains this text (ignores case)",
+    )
 
     p_dstatus = docs_sub.add_parser("status", help="Track ingestion status by track_id")
     p_dstatus.add_argument("track_id", help="Tracking ID returned by insert/upload")
@@ -626,6 +632,7 @@ async def dispatch_command(
                 status_filters=args.status_filters,
                 sort_field=args.sort_field,
                 sort_direction=args.sort_direction,
+                file_path_contains=args.file_path_contains,
             )
             return DispatchOutcome(await client.list_documents(**kwargs))
         if sub == "status":

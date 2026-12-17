@@ -2982,6 +2982,7 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
         page_size: int = 50,
         sort_field: str = "updated_at",
         sort_direction: str = "desc",
+        file_path_contains: str | None = None,
     ) -> tuple[list[tuple[str, DocProcessingStatus]], int]:
         """Get documents with pagination using PIT + search_after."""
         if not self._index_ready:
@@ -2990,6 +2991,7 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
             status_filter=status_filter,
             status_filters=status_filters,
         )
+        file_path_needle = self.normalize_file_path_search(file_path_contains)
         page = max(1, page)
         page_size = max(10, min(200, page_size))
         # Sorting on ``_id`` fails once ``indices.id_field_data.enabled`` is off
@@ -3001,12 +3003,32 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
             sort_field = "updated_at"
         sort_order = "asc" if sort_direction.lower() == "asc" else "desc"
 
-        query = {"match_all": {}}
+        filters: list[dict[str, Any]] = []
         if status_filter_values is not None:
             if len(status_filter_values) == 1:
-                query = {"term": {"status": next(iter(status_filter_values))}}
+                filters.append({"term": {"status": next(iter(status_filter_values))}})
             else:
-                query = {"terms": {"status": sorted(status_filter_values)}}
+                filters.append({"terms": {"status": sorted(status_filter_values)}})
+        if file_path_needle is not None:
+            # Escaped so * and ? in the search text are literal characters.
+            escaped = OpenSearchGraphStorage._escape_wildcard(file_path_needle)
+            filters.append(
+                {
+                    "wildcard": {
+                        "file_path": {
+                            "value": f"*{escaped}*",
+                            "case_insensitive": True,
+                        }
+                    }
+                }
+            )
+        query: dict[str, Any]
+        if not filters:
+            query = {"match_all": {}}
+        elif len(filters) == 1:
+            query = filters[0]
+        else:
+            query = {"bool": {"filter": filters}}
 
         skip_count = (page - 1) * page_size
 

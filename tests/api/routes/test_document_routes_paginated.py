@@ -41,6 +41,7 @@ class _FakeDocStatusStorage:
             "analyzing-doc": _doc(DocStatus.ANALYZING, "analyzing"),
             "deleting-doc": _doc(DocStatus.DELETING, "deleting"),
         }
+        self.search_kwargs: list[dict] = []
 
     async def get_docs_paginated(
         self,
@@ -50,15 +51,23 @@ class _FakeDocStatusStorage:
         page_size=50,
         sort_field="updated_at",
         sort_direction="desc",
+        **search_kwargs,
     ):
+        # Records whether the route passed file_path_contains at all: it must
+        # be omitted for a blank search so older backends keep working.
+        self.search_kwargs.append(search_kwargs)
         selected_statuses = DocStatusStorage.resolve_status_filter_values(
             status_filter=status_filter,
             status_filters=status_filters,
         )
+        needle = DocStatusStorage.normalize_file_path_search(
+            search_kwargs.get("file_path_contains")
+        )
         documents = [
             (doc_id, doc)
             for doc_id, doc in self.docs.items()
-            if selected_statuses is None or doc.status.value in selected_statuses
+            if (selected_statuses is None or doc.status.value in selected_statuses)
+            and DocStatusStorage.file_path_matches_search(doc.file_path, needle)
         ]
         return documents[:page_size], len(documents)
 
@@ -245,3 +254,48 @@ def test_docstatusresponse_does_not_mutate_source_metadata():
         "smartheading_llm_cache_ids": ["cache-1"],
         "parse_engine": "native",
     }
+
+
+@pytest.mark.parametrize(
+    ("search", "expected_ids", "expected_kwargs"),
+    [
+        ("  PARS ", ["parsing-doc"], {"file_path_contains": "  PARS "}),
+        ("   ", ["processed-doc", "parsing-doc", "analyzing-doc"], {}),
+    ],
+    ids=["search", "blank-search-omitted"],
+)
+def test_documents_paginated_file_path_contains(search, expected_ids, expected_kwargs):
+    _fake_doc_status.search_kwargs.clear()
+    response = _client.post(
+        "/documents/paginated",
+        headers=_headers,
+        json={
+            "status_filters": ["processed", "parsing", "analyzing"],
+            "file_path_contains": search,
+            "page": 1,
+            "page_size": 10,
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert [doc["id"] for doc in payload["documents"]] == expected_ids
+    assert payload["pagination"]["total_count"] == len(expected_ids)
+    # The search narrows the page, never the per-status totals.
+    assert payload["status_counts"] == {
+        "processed": 1,
+        "parsing": 1,
+        "analyzing": 1,
+        "deleting": 1,
+    }
+    assert _fake_doc_status.search_kwargs == [expected_kwargs]
+
+
+def test_documents_paginated_rejects_an_overlong_file_path_search():
+    response = _client.post(
+        "/documents/paginated",
+        headers=_headers,
+        json={"file_path_contains": "x" * 257, "page": 1, "page_size": 10},
+    )
+
+    assert response.status_code == 422

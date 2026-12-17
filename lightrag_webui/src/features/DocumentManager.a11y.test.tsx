@@ -64,7 +64,11 @@ const backendAdapter = async (config: any) => {
   if (url.endsWith('/documents/paginated')) {
     const body = JSON.parse(config.data ?? '{}')
     backend.requests.push(body)
-    const pool = body.status_filter === 'failed' ? failedDocs : [...processedDocs, ...failedDocs]
+    const statusPool = body.status_filter === 'failed' ? failedDocs : [...processedDocs, ...failedDocs]
+    const search: string | undefined = body.file_path_contains
+    const pool = search
+      ? statusPool.filter((doc) => doc.file_path.toLowerCase().includes(search.toLowerCase()))
+      : statusPool
     const sortField: string = body.sort_field ?? 'updated_at'
     const direction = body.sort_direction === 'asc' ? 1 : -1
     const sorted = [...pool].sort((a, b) => {
@@ -284,6 +288,49 @@ describe('DocumentManager URL state', () => {
     // Three panel changes, no new history entries: Back leaves the panel.
     expect(window.history.length).toBe(entriesBefore)
     expect(window.history.state).toEqual(routerState)
+  })
+
+  test('the file search box narrows the list from page 1 and is deep-linked as q', async () => {
+    const user = userEvent.setup()
+    window.location.hash = '#/?page=2'
+    renderWithProviders(<DocumentManager />)
+    await waitForRows()
+    expect(backend.requests[0].file_path_contains).toBeUndefined()
+
+    // Mixed case and padding: the request carries the trimmed text, once.
+    await user.type(screen.getByRole('searchbox', { name: 'Search by file name' }), '  DOC-F1 ')
+    await waitFor(() => {
+      expect(lastRequest().file_path_contains).toBe('DOC-F1')
+    })
+    expect(backend.requests.filter((r) => r.file_path_contains !== undefined)).toHaveLength(1)
+    expect(lastRequest().page).toBe(1)
+    await waitFor(() => {
+      expect(window.location.hash).toBe('#/?q=DOC-F1')
+    })
+    // doc-f10, doc-f11, doc-f12 match (doc-f01 does not contain "doc-f1").
+    await waitFor(() => {
+      expect(screen.getAllByRole('row')).toHaveLength(4)
+    })
+    expect(firstBodyRowText()).toContain('doc-f12')
+
+    await user.clear(screen.getByRole('searchbox', { name: 'Search by file name' }))
+    await waitFor(() => {
+      expect(window.location.hash).toBe('#/')
+    })
+    expect(lastRequest().file_path_contains).toBeUndefined()
+  })
+
+  test('a deep-linked search with no match shows the no-results state', async () => {
+    window.location.hash = '#/?status=failed&q=nothing-like-this'
+    renderWithProviders(<DocumentManager />)
+    await waitFor(() => {
+      expect(screen.getAllByText('No Matching Documents')).toHaveLength(1)
+    })
+    expect(backend.requests[0].file_path_contains).toBe('nothing-like-this')
+    expect(backend.requests[0].status_filter).toBe('failed')
+    expect(
+      (screen.getByRole('searchbox', { name: 'Search by file name' }) as HTMLInputElement).value
+    ).toBe('nothing-like-this')
   })
 
   test('an external hashchange applies the URL state and settles without a loop', async () => {

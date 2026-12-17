@@ -1169,6 +1169,7 @@ class MongoDocStatusStorage(DocStatusStorage):
         page_size: int = 50,
         sort_field: str = "updated_at",
         sort_direction: str = "desc",
+        file_path_contains: str | None = None,
     ) -> tuple[list[tuple[str, DocProcessingStatus]], int]:
         """Get documents with pagination support
 
@@ -1187,6 +1188,7 @@ class MongoDocStatusStorage(DocStatusStorage):
             status_filter=status_filter,
             status_filters=status_filters,
         )
+        file_path_needle = self.normalize_file_path_search(file_path_contains)
 
         # Validate parameters
         if page < 1:
@@ -1209,6 +1211,12 @@ class MongoDocStatusStorage(DocStatusStorage):
         query_filter = {}
         if status_filter_values is not None:
             query_filter["status"] = {"$in": sorted(status_filter_values)}
+        if file_path_needle is not None:
+            # re.escape keeps the search a literal substring match.
+            query_filter["file_path"] = {
+                "$regex": re.escape(file_path_needle),
+                "$options": "i",
+            }
 
         # Get total count
         total_count = await self._data.count_documents(query_filter)

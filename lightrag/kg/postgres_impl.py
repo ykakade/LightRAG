@@ -7653,6 +7653,7 @@ class PGDocStatusStorage(DocStatusStorage):
         page_size: int = 50,
         sort_field: str = "updated_at",
         sort_direction: str = "desc",
+        file_path_contains: str | None = None,
     ) -> tuple[list[tuple[str, DocProcessingStatus]], int]:
         """Get documents with pagination support
 
@@ -7671,6 +7672,7 @@ class PGDocStatusStorage(DocStatusStorage):
             status_filter=status_filter,
             status_filters=status_filters,
         )
+        file_path_needle = self.normalize_file_path_search(file_path_contains)
         status_filter_value = status_filter.value if status_filter is not None else None
 
         performance_timing_log(
@@ -7710,12 +7712,23 @@ class PGDocStatusStorage(DocStatusStorage):
         param_count = 1
 
         # Build WHERE clause with parameterized query
+        where_clause = "WHERE workspace=$1"
         if status_filter_values is not None:
             param_count += 1
-            where_clause = "WHERE workspace=$1 AND status = ANY($2)"
+            where_clause += f" AND status = ANY(${param_count})"
             params["status_filters"] = sorted(status_filter_values)
-        else:
-            where_clause = "WHERE workspace=$1"
+        if file_path_needle is not None:
+            # '%' and '_' are LIKE wildcards: escape them so the search is a
+            # literal substring. ESCAPE uses an E'' literal so the backslash is
+            # one character regardless of standard_conforming_strings.
+            param_count += 1
+            where_clause += f" AND file_path ILIKE ${param_count} ESCAPE E'\\\\'"
+            escaped = (
+                file_path_needle.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            params["file_path_pattern"] = f"%{escaped}%"
 
         # Build ORDER BY clause using validated whitelist values.
         # NULLS LAST is applied in both the inner paged CTE and the outer query so

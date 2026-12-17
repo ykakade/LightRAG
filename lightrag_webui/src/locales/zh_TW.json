@@ -139,6 +139,10 @@
       "retry": "重試",
       "emptyTitle": "無文件",
       "emptyDescription": "尚未上傳任何文件",
+      "fileSearchPlaceholder": "搜尋檔案名稱",
+      "fileSearchLabel": "依檔案名稱搜尋",
+      "noSearchResultsTitle": "沒有符合的文件",
+      "noSearchResultsDescription": "沒有檔案名稱包含「{{query}}」的文件。",
       "columns": {
         "id": "ID",
         "fileName": "檔案名稱",

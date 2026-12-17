@@ -217,6 +217,8 @@ class _RecordingClient:
                 "created_at",
                 "--sort-direction",
                 "asc",
+                "--search",
+                "q3 report",
             ],
             "list_documents",
             (),
@@ -226,6 +228,7 @@ class _RecordingClient:
                 "status_filters": ["parsing", "failed"],
                 "sort_field": "created_at",
                 "sort_direction": "asc",
+                "file_path_contains": "q3 report",
             },
         ),
         (

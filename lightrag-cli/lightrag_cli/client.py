@@ -570,6 +570,7 @@ class LightRAGClient:
         status_filters: Sequence[str] | None = None,
         sort_field: str = "updated_at",
         sort_direction: str = "desc",
+        file_path_contains: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "page": _validate_int(page, "page"),
@@ -584,6 +585,9 @@ class LightRAGClient:
         )
         if statuses is not None:
             payload["status_filters"] = statuses
+        search = _optional_non_empty_str(file_path_contains, "file_path_contains")
+        if search is not None:
+            payload["file_path_contains"] = search
         return await self._request("POST", "/documents/paginated", json_body=payload)
 
     async def get_track_status(self, track_id: str) -> dict[str, Any]:

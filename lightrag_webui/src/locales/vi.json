@@ -139,6 +139,10 @@
       "retry": "Thử lại",
       "emptyTitle": "Không Có Tài Liệu",
       "emptyDescription": "Chưa có tài liệu nào được tải lên.",
+      "fileSearchPlaceholder": "Tìm tên tệp",
+      "fileSearchLabel": "Tìm theo tên tệp",
+      "noSearchResultsTitle": "Không có tài liệu phù hợp",
+      "noSearchResultsDescription": "Không có tên tệp nào chứa \"{{query}}\".",
       "columns": {
         "id": "ID",
         "fileName": "Tên Tệp",

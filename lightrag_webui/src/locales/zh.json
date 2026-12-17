@@ -139,6 +139,10 @@
       "retry": "重试",
       "emptyTitle": "无文档",
       "emptyDescription": "还没有上传任何文档",
+      "fileSearchPlaceholder": "搜索文件名",
+      "fileSearchLabel": "按文件名搜索",
+      "noSearchResultsTitle": "没有匹配的文档",
+      "noSearchResultsDescription": "没有文件名包含“{{query}}”的文档。",
       "columns": {
         "id": "ID",
         "fileName": "文件名",

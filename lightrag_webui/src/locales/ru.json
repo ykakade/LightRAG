@@ -139,6 +139,10 @@
       "retry": "Повторить",
       "emptyTitle": "Нет документов",
       "emptyDescription": "Документы ещё не загружены.",
+      "fileSearchPlaceholder": "Поиск по имени файла",
+      "fileSearchLabel": "Поиск по имени файла",
+      "noSearchResultsTitle": "Нет подходящих документов",
+      "noSearchResultsDescription": "Ни одно имя файла не содержит «{{query}}».",
       "columns": {
         "id": "ID",
         "fileName": "Имя файла",

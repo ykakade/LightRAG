@@ -214,6 +214,7 @@ def test_client_config_normalizes_and_hides_api_key():
                 "status_filters": ["parsing", "analyzing", "deleting"],
                 "sort_field": "file_path",
                 "sort_direction": "asc",
+                "file_path_contains": "Q3 Report",
             },
             "POST",
             "/api/documents/paginated",
@@ -224,6 +225,7 @@ def test_client_config_normalizes_and_hides_api_key():
                 "status_filters": ["parsing", "analyzing", "deleting"],
                 "sort_field": "file_path",
                 "sort_direction": "asc",
+                "file_path_contains": "Q3 Report",
             },
         ),
         (
@@ -433,6 +435,7 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
         ("list_documents", (), {"page_size": True}, "'page_size'"),
         ("list_documents", (), {"status_filters": ["preprocessed"]}, "status_filters"),
         ("list_documents", (), {"sort_field": "bad"}, "'sort_field'"),
+        ("list_documents", (), {"file_path_contains": " "}, "'file_path_contains'"),
         ("insert_text", ("",), {"file_source": "a.md"}, "'text'"),
         ("insert_text", ("hi",), {"file_source": " "}, "'file_source'"),
         ("delete_documents", ([],), {}, "doc_ids"),

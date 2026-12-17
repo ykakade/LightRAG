@@ -139,6 +139,10 @@
       "retry": "Réessayer",
       "emptyTitle": "Aucun document",
       "emptyDescription": "Il n'y a pas encore de documents téléchargés.",
+      "fileSearchPlaceholder": "Rechercher un nom de fichier",
+      "fileSearchLabel": "Rechercher par nom de fichier",
+      "noSearchResultsTitle": "Aucun document correspondant",
+      "noSearchResultsDescription": "Aucun nom de fichier ne contient « {{query}} ».",
       "columns": {
         "id": "ID",
         "fileName": "Nom du fichier",

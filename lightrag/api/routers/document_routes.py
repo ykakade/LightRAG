@@ -1260,6 +1260,7 @@ class DocumentsRequest(BaseModel):
         page_size: Number of documents per page (10-200)
         sort_field: Field to sort by ('created_at', 'updated_at', 'id', 'file_path')
         sort_direction: Sort direction ('asc' or 'desc')
+        file_path_contains: Case-insensitive substring of the file path to match
     """
 
     status_filter: Optional[DocStatus] = Field(
@@ -1278,6 +1279,15 @@ class DocumentsRequest(BaseModel):
     )
     sort_direction: Literal["asc", "desc"] = Field(
         default="desc", description="Sort direction"
+    )
+    file_path_contains: Optional[str] = Field(
+        default=None,
+        max_length=256,
+        description=(
+            "Keep only documents whose file path contains this text, ignoring "
+            "case. Blank means no filter. pagination.total_count counts the "
+            "matches; status_counts still counts every document."
+        ),
     )
 
     model_config = ConfigDict(
@@ -7170,6 +7180,9 @@ def create_document_routes(
         Get documents with pagination support.
 
         This endpoint retrieves documents with pagination, filtering, and sorting capabilities.
+        ``file_path_contains`` narrows the list to documents whose file path
+        contains the given text (case-insensitive); it combines with the status
+        filters, and ``status_counts`` is not narrowed by it.
         It provides better performance for large document collections by loading only the
         requested page of data.
 
@@ -7233,6 +7246,11 @@ def create_document_routes(
                 )
                 return result
 
+            # Passed only when set, so a doc-status backend that predates
+            # file_path_contains still serves unfiltered listings.
+            search_kwargs = {}
+            if request.file_path_contains and request.file_path_contains.strip():
+                search_kwargs["file_path_contains"] = request.file_path_contains
             query_task_create_start = time.perf_counter()
             docs_task = asyncio.create_task(
                 _timed_call(
@@ -7244,6 +7262,7 @@ def create_document_routes(
                         page_size=request.page_size,
                         sort_field=request.sort_field,
                         sort_direction=request.sort_direction,
+                        **search_kwargs,
                     ),
                 )
             )

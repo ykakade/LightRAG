@@ -139,6 +139,10 @@
       "retry": "Retry",
       "emptyTitle": "No Documents",
       "emptyDescription": "There are no uploaded documents yet.",
+      "fileSearchPlaceholder": "Search file names",
+      "fileSearchLabel": "Search by file name",
+      "noSearchResultsTitle": "No Matching Documents",
+      "noSearchResultsDescription": "No document file name contains \"{{query}}\".",
       "columns": {
         "id": "ID",
         "fileName": "File Name",

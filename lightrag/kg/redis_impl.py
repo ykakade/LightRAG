@@ -1759,6 +1759,7 @@ class RedisDocStatusStorage(DocStatusStorage):
         page_size: int = 50,
         sort_field: str = "updated_at",
         sort_direction: str = "desc",
+        file_path_contains: str | None = None,
     ) -> tuple[list[tuple[str, DocProcessingStatus]], int]:
         """Get documents with pagination support
 
@@ -1776,6 +1777,7 @@ class RedisDocStatusStorage(DocStatusStorage):
             status_filter=status_filter,
             status_filters=status_filters,
         )
+        file_path_needle = self.normalize_file_path_search(file_path_contains)
 
         # Validate parameters
         if page < 1:
@@ -1823,6 +1825,10 @@ class RedisDocStatusStorage(DocStatusStorage):
                                         status_filter_values is not None
                                         and doc_data.get("status")
                                         not in status_filter_values
+                                    ):
+                                        continue
+                                    if not self.file_path_matches_search(
+                                        doc_data.get("file_path"), file_path_needle
                                     ):
                                         continue
 

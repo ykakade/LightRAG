@@ -51,6 +51,7 @@ lightrag graph subgraph "LightRAG" --max-depth 2 --max-nodes 50
 
 # Document listing, tracking, text insertion, and local file uploads
 lightrag documents list --page 1 --page-size 20 --status processed --status failed
+lightrag documents list --search quarterly   # file path contains, ignoring case
 lightrag documents insert-text "Architecture notes..." --file-source notes.md
 cat notes.md | lightrag documents insert-text - --file-source notes.md
 lightrag documents upload ./docs/paper.pdf

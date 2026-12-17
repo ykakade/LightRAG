@@ -2331,6 +2331,56 @@ class TestDocStatusStorage:
             mock_client.search.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status_filter", "expected_query"),
+        [
+            (
+                None,
+                {
+                    "wildcard": {
+                        "file_path": {
+                            "value": "*q3\\*report\\?*",
+                            "case_insensitive": True,
+                        }
+                    }
+                },
+            ),
+            (
+                DocStatus.FAILED,
+                {
+                    "bool": {
+                        "filter": [
+                            {"term": {"status": "failed"}},
+                            {
+                                "wildcard": {
+                                    "file_path": {
+                                        "value": "*q3\\*report\\?*",
+                                        "case_insensitive": True,
+                                    }
+                                }
+                            },
+                        ]
+                    }
+                },
+            ),
+        ],
+        ids=["search-only", "with-status"],
+    )
+    async def test_get_docs_paginated_file_path_search_query(
+        self, global_config, embed_func, mock_client, status_filter, expected_query
+    ):
+        """The search is a case-insensitive wildcard whose * and ? are literal."""
+        mock_client.count = AsyncMock(return_value={"count": 0})
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            await s.get_docs_paginated(
+                status_filter=status_filter, file_path_contains=" Q3*Report? "
+            )
+            body = mock_client.count.call_args.kwargs["body"]
+            assert body == {"query": expected_query}
+
+    @pytest.mark.asyncio
     async def test_get_docs_paginated_page_beyond_total(
         self, global_config, embed_func, mock_client
     ):

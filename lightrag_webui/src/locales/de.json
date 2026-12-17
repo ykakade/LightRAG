@@ -139,6 +139,10 @@
       "retry": "Erneut versuchen",
       "emptyTitle": "Keine Dokumente",
       "emptyDescription": "Es wurden noch keine Dokumente hochgeladen.",
+      "fileSearchPlaceholder": "Dateinamen suchen",
+      "fileSearchLabel": "Nach Dateiname suchen",
+      "noSearchResultsTitle": "Keine passenden Dokumente",
+      "noSearchResultsDescription": "Kein Dateiname enthält „{{query}}“.",
       "columns": {
         "id": "ID",
         "fileName": "Dateiname",

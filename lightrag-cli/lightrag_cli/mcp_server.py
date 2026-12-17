@@ -307,7 +307,10 @@ def create_mcp_server(
     @server.tool(
         name="lightrag_documents_list",
         title="List Indexed Documents",
-        description="List documents with pagination, status filters, and sorting.",
+        description=(
+            "List documents with pagination, status filters, sorting, and an "
+            "optional case-insensitive file path search."
+        ),
         annotations=read_only,
     )
     async def lightrag_documents_list(
@@ -316,6 +319,7 @@ def create_mcp_server(
         status_filters: list[DocStatusValue] | None = None,
         sort_field: SortField | None = None,
         sort_direction: SortDirection | None = None,
+        file_path_contains: str | None = None,
     ) -> dict[str, Any]:
         kwargs = _omit_none(
             page=page,
@@ -323,6 +327,7 @@ def create_mcp_server(
             status_filters=status_filters,
             sort_field=sort_field,
             sort_direction=sort_direction,
+            file_path_contains=file_path_contains,
         )
         return await _run_call(_get_client().list_documents(**kwargs))
 

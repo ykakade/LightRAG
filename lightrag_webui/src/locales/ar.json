@@ -139,6 +139,10 @@
       "retry": "إعادة المحاولة",
       "emptyTitle": "لا توجد مستندات",
       "emptyDescription": "لا توجد مستندات مرفوعة بعد.",
+      "fileSearchPlaceholder": "ابحث في أسماء الملفات",
+      "fileSearchLabel": "البحث حسب اسم الملف",
+      "noSearchResultsTitle": "لا توجد مستندات مطابقة",
+      "noSearchResultsDescription": "لا يوجد اسم ملف يحتوي على \"{{query}}\".",
       "columns": {
         "id": "المعرف",
         "fileName": "اسم الملف",

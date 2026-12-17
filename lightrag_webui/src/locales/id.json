@@ -139,6 +139,10 @@
       "retry": "Coba lagi",
       "emptyTitle": "Belum Ada Dokumen",
       "emptyDescription": "Belum ada dokumen yang diunggah.",
+      "fileSearchPlaceholder": "Cari nama file",
+      "fileSearchLabel": "Cari berdasarkan nama file",
+      "noSearchResultsTitle": "Tidak Ada Dokumen yang Cocok",
+      "noSearchResultsDescription": "Tidak ada nama file yang mengandung \"{{query}}\".",
       "columns": {
         "id": "ID",
         "fileName": "Nama File",

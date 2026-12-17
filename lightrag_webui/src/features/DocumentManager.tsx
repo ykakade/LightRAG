@@ -14,6 +14,7 @@ import {
 import { Card, CardHeader, CardTitle, CardContent, CardDescription } from '@/components/ui/Card'
 import EmptyCard from '@/components/ui/EmptyCard'
 import Checkbox from '@/components/ui/Checkbox'
+import Input from '@/components/ui/Input'
 import UploadDocumentsDialog from '@/components/documents/UploadDocumentsDialog'
 import ClearDocumentsDialog from '@/components/documents/ClearDocumentsDialog'
 import DeleteDocumentsDialog from '@/components/documents/DeleteDocumentsDialog'
@@ -42,7 +43,7 @@ import { toast } from 'sonner'
 import { useBackendState } from '@/stores/state'
 import { copyToClipboard } from '@/utils/clipboard'
 
-import { RefreshCwIcon, ActivityIcon, ArrowUpIcon, ArrowDownIcon, RotateCcwIcon, CheckSquareIcon, XIcon, AlertTriangle, Info, CopyIcon } from 'lucide-react'
+import { RefreshCwIcon, ActivityIcon, ArrowUpIcon, ArrowDownIcon, RotateCcwIcon, CheckSquareIcon, XIcon, AlertTriangle, Info, CopyIcon, SearchIcon } from 'lucide-react'
 import PipelineStatusDialog from '@/components/documents/PipelineStatusDialog'
 import {
   getStatusRequestFilters,
@@ -353,6 +354,7 @@ type QuerySnapshot = {
   pageSize: number
   sortField: SortField
   sortDirection: SortDirection
+  fileSearch: string
 }
 type RefreshRequest =
   | {
@@ -380,7 +382,7 @@ const DOCUMENT_REFRESH_FAILURE_TOAST_ID = 'document-refresh-failed'
 
 // --- URL query sync -------------------------------------------------------
 // The app uses HashRouter, so the panel's query lives INSIDE the fragment:
-// '#/?page=2&status=failed&sort=created_at&order=asc'. Only non-default
+// '#/?page=2&status=failed&sort=created_at&order=asc&q=report'. Only non-default
 // values are written, keeping a default-state panel's URL untouched. Parsing
 // happens here, at the boundary: anything invalid reads as null and falls
 // back to the panel default.
@@ -402,7 +404,16 @@ type DocumentUrlState = {
   statusFilter: StatusFilter | null
   sortField: SortField | null
   sortDirection: SortDirection | null
+  fileSearch: string | null
 }
+
+// Longest file search the server accepts (DocumentsRequest.file_path_contains).
+const FILE_SEARCH_MAX_LENGTH = 256
+// Typing pauses this long before the search is sent, so a word costs one request.
+const FILE_SEARCH_DEBOUNCE_MS = 300
+
+const normalizeFileSearch = (value: string | null | undefined): string =>
+  (value ?? '').trim().slice(0, FILE_SEARCH_MAX_LENGTH)
 
 const readDocumentUrlState = (): DocumentUrlState => {
   const hash = window.location.hash
@@ -413,12 +424,14 @@ const readDocumentUrlState = (): DocumentUrlState => {
   const statusParam = params.get('status')
   const sortParam = params.get('sort')
   const orderParam = params.get('order')
+  const searchParam = normalizeFileSearch(params.get('q'))
 
   return {
     page: Number.isInteger(pageParam) && pageParam >= 1 ? pageParam : null,
     statusFilter: URL_STATUS_FILTERS.find((value) => value === statusParam) ?? null,
     sortField: URL_SORT_FIELDS.find((value) => value === sortParam) ?? null,
-    sortDirection: orderParam === 'asc' || orderParam === 'desc' ? orderParam : null
+    sortDirection: orderParam === 'asc' || orderParam === 'desc' ? orderParam : null,
+    fileSearch: searchParam || null
   }
 }
 
@@ -437,6 +450,7 @@ const writeDocumentUrlState = (state: {
   statusFilter: StatusFilter
   sortField: SortField
   sortDirection: SortDirection
+  fileSearch: string
 }): void => {
   const hash = window.location.hash
 
@@ -448,7 +462,8 @@ const writeDocumentUrlState = (state: {
     (current.page ?? 1) === state.page &&
     (current.statusFilter ?? 'all') === state.statusFilter &&
     (current.sortField ?? 'updated_at') === state.sortField &&
-    (current.sortDirection ?? 'desc') === state.sortDirection
+    (current.sortDirection ?? 'desc') === state.sortDirection &&
+    (current.fileSearch ?? '') === state.fileSearch
   ) {
     return
   }
@@ -466,8 +481,9 @@ const writeDocumentUrlState = (state: {
     params.set('sort', state.sortField)
     params.set('order', state.sortDirection)
   }
+  if (state.fileSearch) params.set('q', state.fileSearch)
   for (const [key, value] of existing) {
-    if (key !== 'page' && key !== 'status' && key !== 'sort' && key !== 'order') {
+    if (key !== 'page' && key !== 'status' && key !== 'sort' && key !== 'order' && key !== 'q') {
       params.append(key, value)
     }
   }
@@ -555,6 +571,12 @@ export default function DocumentManager() {
 
   // State for document status filter
   const [statusFilter, setStatusFilter] = useState<StatusFilter>(initialUrlState.statusFilter ?? 'all');
+
+  // File search: fileSearchInput is what the box shows, fileSearch is the
+  // trimmed value the requests use, applied FILE_SEARCH_DEBOUNCE_MS after
+  // typing stops.
+  const [fileSearch, setFileSearch] = useState<string>(initialUrlState.fileSearch ?? '')
+  const [fileSearchInput, setFileSearchInput] = useState<string>(initialUrlState.fileSearch ?? '')
 
   // State to store page number for each status filter. The current filter's
   // slot is written when the filter is left (handleStatusFilterChange), so a
@@ -792,8 +814,9 @@ export default function DocumentManager() {
     page: overrides.page ?? pagination.page,
     pageSize: overrides.pageSize ?? pagination.page_size,
     sortField: overrides.sortField ?? sortField,
-    sortDirection: overrides.sortDirection ?? sortDirection
-  }), [pagination.page, pagination.page_size, sortField, sortDirection, statusFilter])
+    sortDirection: overrides.sortDirection ?? sortDirection,
+    fileSearch: overrides.fileSearch ?? fileSearch
+  }), [pagination.page, pagination.page_size, sortField, sortDirection, statusFilter, fileSearch])
 
   const buildDocumentsRequest = useCallback((
     query: QuerySnapshot,
@@ -803,7 +826,10 @@ export default function DocumentManager() {
     page,
     page_size: query.pageSize,
     sort_field: query.sortField,
-    sort_direction: query.sortDirection
+    sort_direction: query.sortDirection,
+    // Omitted when empty, so an unfiltered request (and its in-flight dedupe
+    // key) is exactly what it was before file search existed.
+    ...(query.fileSearch ? { file_path_contains: query.fileSearch } : {})
   }), [])
 
   // Utility function to update component state.
@@ -1394,7 +1420,7 @@ export default function DocumentManager() {
 
   useEffect(() => {
     latestRefreshRequestVersionRef.current += 1
-  }, [pagination.page, pagination.page_size, statusFilter, sortField, sortDirection])
+  }, [pagination.page, pagination.page_size, statusFilter, sortField, sortDirection, fileSearch])
 
   // Reflect the panel state into the URL so the view is deep-linkable. Runs
   // after boundary corrections too, so the URL always names the page actually
@@ -1404,9 +1430,10 @@ export default function DocumentManager() {
       page: pagination.page,
       statusFilter,
       sortField,
-      sortDirection
+      sortDirection,
+      fileSearch
     })
-  }, [pagination.page, statusFilter, sortField, sortDirection])
+  }, [pagination.page, statusFilter, sortField, sortDirection, fileSearch])
 
   // A hash changed from outside the panel (hand edit, or Back/Forward onto an
   // entry another route pushed) lands here; replaceState never fires
@@ -1419,10 +1446,13 @@ export default function DocumentManager() {
       const nextStatus = urlState.statusFilter ?? 'all'
       const nextSortField = normalizeSortField(urlState.sortField ?? 'updated_at', showFileName)
       const nextSortDirection = urlState.sortDirection ?? 'desc'
+      const nextFileSearch = urlState.fileSearch ?? ''
       setPagination(prev => (prev.page === nextPage ? prev : { ...prev, page: nextPage }))
       setStatusFilter(nextStatus)
       setSortField(nextSortField)
       setSortDirection(nextSortDirection)
+      setFileSearch(nextFileSearch)
+      setFileSearchInput(nextFileSearch)
     }
     window.addEventListener('hashchange', applyUrlState)
     return () => window.removeEventListener('hashchange', applyUrlState)
@@ -1524,6 +1554,23 @@ export default function DocumentManager() {
     setPagination(prev => ({ ...prev, page: newPage }));
   }, [pagination.page, statusFilter]);
 
+  // Apply the typed search after a pause. A new search starts on page 1 of
+  // every status tab: the remembered pages belonged to the old result set.
+  useEffect(() => {
+    const next = normalizeFileSearch(fileSearchInput)
+    if (next === fileSearch) return
+    const timer = setTimeout(() => {
+      setFileSearch(next)
+      setPageByStatus(prev => {
+        const reset = { ...prev }
+        for (const key of Object.keys(reset) as StatusFilter[]) reset[key] = 1
+        return reset
+      })
+      setPagination(prev => (prev.page === 1 ? prev : { ...prev, page: 1 }))
+    }, FILE_SEARCH_DEBOUNCE_MS)
+    return () => clearTimeout(timer)
+  }, [fileSearchInput, fileSearch])
+
   // Handle status filter change - only update state
   const handleStatusFilterChange = useCallback((newStatusFilter: StatusFilter) => {
     if (newStatusFilter === statusFilter) return;
@@ -1605,19 +1652,22 @@ export default function DocumentManager() {
     page: pagination.page,
     statusFilter,
     sortField,
-    sortDirection
+    sortDirection,
+    fileSearch
   })
   if (
     previousSelectionDeps.page !== pagination.page ||
     previousSelectionDeps.statusFilter !== statusFilter ||
     previousSelectionDeps.sortField !== sortField ||
-    previousSelectionDeps.sortDirection !== sortDirection
+    previousSelectionDeps.sortDirection !== sortDirection ||
+    previousSelectionDeps.fileSearch !== fileSearch
   ) {
     setPreviousSelectionDeps({
       page: pagination.page,
       statusFilter,
       sortField,
-      sortDirection
+      sortDirection,
+      fileSearch
     })
     setSelectedDocIds([])
   }
@@ -1635,6 +1685,7 @@ export default function DocumentManager() {
     statusFilter,
     sortField,
     sortDirection,
+    fileSearch,
     pageRestoreGeneration,
     fetchPaginatedDocuments
   ]);
@@ -1824,6 +1875,21 @@ export default function DocumentManager() {
                 </Button>
               </div>
               <div className="flex items-center gap-2">
+                <div className="relative">
+                  <SearchIcon
+                    aria-hidden="true"
+                    className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 h-4 w-4 -translate-y-1/2"
+                  />
+                  <Input
+                    type="search"
+                    value={fileSearchInput}
+                    onChange={(e) => setFileSearchInput(e.target.value)}
+                    maxLength={FILE_SEARCH_MAX_LENGTH}
+                    placeholder={t('documentPanel.documentManager.fileSearchPlaceholder')}
+                    aria-label={t('documentPanel.documentManager.fileSearchLabel')}
+                    className="h-8 w-48 pl-8"
+                  />
+                </div>
                 <label
                   htmlFor="toggle-filename-btn"
                   className="text-sm text-gray-500"
@@ -1874,10 +1940,17 @@ export default function DocumentManager() {
             )}
             {hasLoadedDocuments && pagination.total_count === 0 && (
               <div className="absolute inset-0 min-h-0 p-0">
-                <EmptyCard
-                  title={t('documentPanel.documentManager.emptyTitle')}
-                  description={t('documentPanel.documentManager.emptyDescription')}
-                />
+                {fileSearch ? (
+                  <EmptyCard
+                    title={t('documentPanel.documentManager.noSearchResultsTitle')}
+                    description={t('documentPanel.documentManager.noSearchResultsDescription', { query: fileSearch })}
+                  />
+                ) : (
+                  <EmptyCard
+                    title={t('documentPanel.documentManager.emptyTitle')}
+                    description={t('documentPanel.documentManager.emptyDescription')}
+                  />
+                )}
               </div>
             )}
             {hasLoadedDocuments && pagination.total_count > 0 && (

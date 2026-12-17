@@ -139,6 +139,10 @@
       "retry": "再試行",
       "emptyTitle": "ドキュメントなし",
       "emptyDescription": "まだアップロードされたドキュメントがありません。",
+      "fileSearchPlaceholder": "ファイル名を検索",
+      "fileSearchLabel": "ファイル名で検索",
+      "noSearchResultsTitle": "一致するドキュメントはありません",
+      "noSearchResultsDescription": "ファイル名に「{{query}}」を含むドキュメントはありません。",
       "columns": {
         "id": "ID",
         "fileName": "ファイル名",

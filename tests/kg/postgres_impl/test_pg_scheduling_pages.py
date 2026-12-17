@@ -306,6 +306,39 @@ async def test_deleting_public_pagination_keeps_parameterized_status_predicate()
 
 
 @pytest.mark.parametrize(
+    ("status_filter", "where", "params"),
+    [
+        (
+            DocStatus.PROCESSED,
+            "WHERE workspace=$1 AND status = ANY($2) AND file_path ILIKE $3 ESCAPE E'\\\\'",
+            ["ws", ["processed"], "%50\\%\\_a\\\\b%", 10, 0],
+        ),
+        (
+            None,
+            "WHERE workspace=$1 AND file_path ILIKE $2 ESCAPE E'\\\\'",
+            ["ws", "%50\\%\\_a\\\\b%", 10, 0],
+        ),
+    ],
+    ids=["with-status", "search-only"],
+)
+async def test_public_pagination_file_path_search_is_parameterized(
+    status_filter, where, params
+):
+    db = _FakeDB(results=[[]])
+    storage = _storage(db)
+    await storage.get_docs_paginated(
+        status_filter=status_filter, page_size=10, file_path_contains=" 50%_A\\b "
+    )
+    sql, sent_params, _ = db.calls[0]
+    # Both CTEs filter alike, so total_count counts exactly the paged rows.
+    assert sql.count(where) == 2
+    assert "50" not in sql
+    assert sent_params == params
+    limit_param = len(params) - 1
+    assert f"LIMIT ${limit_param} OFFSET ${limit_param + 1}" in sql
+
+
+@pytest.mark.parametrize(
     ("sort_field", "sort_direction", "inner", "outer"),
     [
         (

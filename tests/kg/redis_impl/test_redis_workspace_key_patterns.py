@@ -165,6 +165,30 @@ async def test_paginated_docs_break_sort_ties_by_id(fake, monkeypatch, direction
     assert second_ids == expected[10:]
 
 
+async def test_paginated_docs_filter_by_file_path_and_status(fake):
+    storage = _make(fake, "doc_status", "w")
+    await storage.upsert(
+        {
+            "doc-a": dict(_doc_row(), file_path="Q3_Report.pdf"),
+            "doc-b": dict(_doc_row(), file_path="report.txt", status="failed"),
+            "doc-c": dict(_doc_row(), file_path="notes.md"),
+            "doc-d": dict(_doc_row(), file_path="annual-REPORT.docx"),
+        }
+    )
+
+    docs, total = await storage.get_docs_paginated(
+        status_filter=DocStatus.PROCESSED,
+        page=1,
+        page_size=10,
+        sort_field="id",
+        sort_direction="asc",
+        file_path_contains=" report ",
+    )
+
+    assert [doc_id for doc_id, _ in docs] == ["doc-a", "doc-d"]
+    assert total == 2
+
+
 async def test_paginated_docs_skip_a_row_missing_a_required_field(
     fake, lightrag_caplog
 ):

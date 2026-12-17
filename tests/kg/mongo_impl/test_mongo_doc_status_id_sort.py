@@ -4,6 +4,7 @@ tie-breaker, and the indexes that serve them."""
 from __future__ import annotations
 
 import logging
+import re
 
 import pytest
 
@@ -53,11 +54,19 @@ class _Collection:
         self.queries = []
 
     def _matching(self, query):
-        if not query:
-            return self.documents
-        return [
-            doc for doc in self.documents if doc["status"] in query["status"]["$in"]
-        ]
+        documents = self.documents
+        if "status" in query:
+            documents = [
+                doc for doc in documents if doc["status"] in query["status"]["$in"]
+            ]
+        if "file_path" in query:
+            # Evaluate the $regex the way MongoDB does, so the test checks the
+            # escaping as well as the query shape.
+            condition = query["file_path"]
+            assert condition["$options"] == "i"
+            pattern = re.compile(condition["$regex"], re.IGNORECASE)
+            documents = [doc for doc in documents if pattern.search(doc["file_path"])]
+        return documents
 
     async def count_documents(self, query):
         return len(self._matching(query))
@@ -108,6 +117,20 @@ async def test_public_id_sort_orders_documents_across_pages(storage, direction):
     assert first_total == second_total == 13
     mongo_direction = 1 if direction == "asc" else -1
     assert storage._data.sorts == [[("_id", mongo_direction)]] * 2
+
+
+async def test_file_path_search_is_a_literal_case_insensitive_substring(storage):
+    storage._data.documents[0]["file_path"] = "Budget 1.5 (Final).TXT"
+    storage._data.documents[1]["file_path"] = "budget 125 final.txt"
+
+    documents, total = await storage.get_docs_paginated(
+        sort_field="id", sort_direction="asc", file_path_contains="1.5 (final)"
+    )
+
+    # "." and "(" must not act as regex syntax: only the literal text matches.
+    assert [doc_id for doc_id, _ in documents] == [storage._data.documents[0]["_id"]]
+    assert total == 1
+    assert storage._data.queries[-1]["file_path"]["$regex"] == re.escape("1.5 (final)")
 
 
 async def test_public_id_sort_respects_status_filter(storage):

@@ -2126,6 +2126,31 @@ class DocStatusStorage(BaseKVStorage, ABC):
             return {status_filter.value}
         return None
 
+    @staticmethod
+    def normalize_file_path_search(file_path_contains: str | None) -> str | None:
+        """Return the lower-cased search text, or None when there is no search.
+
+        Surrounding whitespace is ignored, and a blank value means no filter.
+        """
+        if file_path_contains is None:
+            return None
+        needle = file_path_contains.strip().lower()
+        return needle or None
+
+    @staticmethod
+    def file_path_matches_search(file_path: Any, needle: str | None) -> bool:
+        """True when ``needle`` (from normalize_file_path_search) is a
+        case-insensitive substring of ``file_path``; always True with no search.
+
+        In-memory backends use this so that they match what the database
+        backends do in their queries.
+        """
+        if needle is None:
+            return True
+        if not isinstance(file_path, str):
+            return False
+        return needle in file_path.lower()
+
     @abstractmethod
     async def get_status_counts(self) -> dict[str, int]:
         """Get counts of documents in each status"""
@@ -2167,6 +2192,7 @@ class DocStatusStorage(BaseKVStorage, ABC):
         page_size: int = 50,
         sort_field: str = "updated_at",
         sort_direction: str = "desc",
+        file_path_contains: str | None = None,
     ) -> tuple[list[tuple[str, DocProcessingStatus]], int]:
         """Get documents with pagination support
 
@@ -2175,8 +2201,13 @@ class DocStatusStorage(BaseKVStorage, ABC):
             status_filters: Filter by multiple document statuses, None for all statuses
             page: Page number (1-based)
             page_size: Number of documents per page (10-200)
-            sort_field: Field to sort by ('created_at', 'updated_at', 'id')
+            sort_field: Field to sort by ('created_at', 'updated_at', 'id', 'file_path')
             sort_direction: Sort direction ('asc' or 'desc')
+            file_path_contains: Keep only documents whose stored ``file_path``
+                contains this text, ignoring case. None or blank means no
+                filter. ``total_count`` counts the matching documents. Callers
+                pass it only when set, so a third-party backend written before
+                this argument keeps working for unfiltered listings.
 
         Returns:
             Tuple of (list of (doc_id, DocProcessingStatus) tuples, total_count)

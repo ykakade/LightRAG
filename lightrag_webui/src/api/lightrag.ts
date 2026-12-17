@@ -327,6 +327,8 @@ export type DocumentsRequest = {
   page_size: number
   sort_field: 'created_at' | 'updated_at' | 'id' | 'file_path'
   sort_direction: 'asc' | 'desc'
+  /** Case-insensitive file path substring; omitted when there is no search. */
+  file_path_contains?: string
 }
 
 export type PaginationInfo = {

@@ -139,6 +139,10 @@
       "retry": "다시 시도",
       "emptyTitle": "문서 없음",
       "emptyDescription": "아직 업로드된 문서가 없습니다.",
+      "fileSearchPlaceholder": "파일 이름 검색",
+      "fileSearchLabel": "파일 이름으로 검색",
+      "noSearchResultsTitle": "일치하는 문서 없음",
+      "noSearchResultsDescription": "파일 이름에 \"{{query}}\"이(가) 포함된 문서가 없습니다.",
       "columns": {
         "id": "ID",
         "fileName": "파일명",

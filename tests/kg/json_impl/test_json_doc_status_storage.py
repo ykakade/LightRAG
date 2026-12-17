@@ -80,6 +80,54 @@ async def test_get_docs_paginated_with_status_filters(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("search", "statuses", "expected"),
+    [
+        ("REPORT", None, ["doc-1", "doc-2", "doc-3"]),
+        ("report", [DocStatus.PROCESSED], ["doc-1", "doc-2"]),
+        # % and _ are plain characters, not wildcards.
+        ("50%_", None, ["doc-4"]),
+        ("  ", None, ["doc-1", "doc-2", "doc-3", "doc-4", "doc-5"]),
+        ("missing", None, []),
+    ],
+    ids=["ignores-case", "with-status", "literal", "blank", "no-match"],
+)
+async def test_get_docs_paginated_file_path_contains(
+    tmp_path, search, statuses, expected
+):
+    storage = JsonDocStatusStorage(
+        namespace="doc_status",
+        global_config={"working_dir": str(tmp_path)},
+        embedding_func=_DummyEmbeddingFunc(),
+        workspace="test",
+    )
+    await storage.initialize()
+
+    async with storage._storage_lock:
+        storage._data.update(
+            {
+                "doc-1": _doc("processed", "Q3_Report.pdf"),
+                "doc-2": _doc("processed", "notes/report-final.md"),
+                "doc-3": _doc("failed", "report.txt"),
+                "doc-4": _doc("processed", "budget 50%_v2.xlsx"),
+                "doc-5": _doc("processed", "budget 50xxv2.xlsx"),
+            }
+        )
+
+    docs, total = await storage.get_docs_paginated(
+        status_filters=statuses,
+        page=1,
+        page_size=10,
+        sort_field="id",
+        sort_direction="asc",
+        file_path_contains=search,
+    )
+
+    assert [doc_id for doc_id, _ in docs] == expected
+    assert total == len(expected)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("sort_field", ["updated_at", "file_path"])
 @pytest.mark.parametrize("sort_direction", ["asc", "desc"])
 async def test_get_docs_paginated_breaks_sort_ties_by_id(
