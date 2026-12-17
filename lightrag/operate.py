@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import re
+import unicodedata
 import json_repair
 from typing import Any, AsyncIterator, overload, Literal, Callable, Awaitable
 from collections import Counter, defaultdict
@@ -1419,6 +1420,9 @@ async def rebuild_knowledge_from_chunks(
         # (it runs after the cache write), so they get the same hook and the
         # same core-generated multimodal records as a fresh extraction. A hook
         # failure fails the rebuild, which is retryable.
+        nodes, edges = _apply_chunk_name_reconciliation(
+            global_config, chunk_id, chunk_data, nodes, edges
+        )
         if kg_extraction_validator is not None:
             nodes, edges = await _apply_kg_extraction_validator(
                 kg_extraction_validator, chunk_id, chunk_data, nodes, edges
@@ -1813,6 +1817,214 @@ def _align_edge_to_held(
                 for record in records
             ]
     return edge_key, records
+
+
+# Characters a chunk-local name match ignores besides whitespace and Unicode
+# dashes (category Pd): apostrophe and backtick marks. Full stops are handled
+# separately so "U.S." and "US" match but "1.5" and "15" do not.
+_NAME_MATCH_IGNORED_CHARS = frozenset("'‘’ʼ`´")
+
+
+def _chunk_name_match_key(name: str) -> str:
+    """Return the key two names of one chunk must share to be reconciled.
+
+    Case-insensitive (NFKC + casefold), and blind to whitespace, dashes,
+    apostrophes and full stops that are not between two digits. Any other
+    character counts, so "C#" and "C", or "C++" and "C", never match.
+    """
+    text = unicodedata.normalize("NFKC", name).casefold()
+    kept: list[str] = []
+    for index, char in enumerate(text):
+        if (
+            char.isspace()
+            or char in _NAME_MATCH_IGNORED_CHARS
+            or unicodedata.category(char) == "Pd"
+        ):
+            continue
+        if char == "." and not (
+            0 < index < len(text) - 1
+            and text[index - 1].isdigit()
+            and text[index + 1].isdigit()
+        ):
+            continue
+        kept.append(char)
+    return "".join(kept)
+
+
+@dataclass
+class ChunkNameReconciliation:
+    """What :func:`reconcile_chunk_entity_names` changed in one chunk."""
+
+    renamed: dict[str, str] = field(default_factory=dict)
+    """Variant name -> the canonical name it was folded into."""
+    merged_entities: int = 0
+    """Entity names folded into another name of the chunk."""
+    rewritten_endpoints: int = 0
+    """Relation endpoints renamed to a canonical name."""
+    dropped_self_loops: int = 0
+    """Relations dropped because both endpoints became the same name."""
+    skipped_type_conflicts: int = 0
+    """Variant groups left alone because their entity records disagree on type."""
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.renamed)
+
+
+def reconcile_chunk_entity_names(
+    maybe_nodes: dict[str, list[dict]],
+    maybe_edges: dict[tuple[str, str], list[dict]],
+    chunk_text: str | None = None,
+) -> tuple[
+    dict[str, list[dict]],
+    dict[tuple[str, str], list[dict]],
+    ChunkNameReconciliation,
+]:
+    """Fold spelling variants of one name inside a single chunk's records.
+
+    The model does not always spell a name the same way twice in one answer:
+    the entity row says ``OpenAI`` while a relation row says ``Openai``, or the
+    gleaning pass re-emits ``Sous-lieutenant`` as ``sous lieutenant``. The
+    graph is keyed on the exact name, so each variant becomes its own node, and
+    a relation endpoint without an entity row of that spelling is materialized
+    by the merge as an ``UNKNOWN``-typed placeholder.
+
+    All names of the chunk (entity names and relation endpoints) are grouped by
+    :func:`_chunk_name_match_key`. In a group with more than one spelling, the
+    canonical name is, in order of preference:
+
+    1. a name that has an entity record (an endpoint-only spelling never wins
+       over an extracted entity);
+    2. a name that occurs verbatim in ``chunk_text`` (normalized with
+       ``normalize_entity_name``), when ``chunk_text`` is given;
+    3. the name seen first (entity records before relation endpoints, then
+       extraction order).
+
+    Every other spelling is renamed to it: entity records join the canonical
+    entity's list (the merge folds their descriptions), relation records get
+    the new endpoint and join a relation between the same pair in either
+    direction, and a relation whose two endpoints become one name is dropped,
+    as the parsers drop self-loops. Records are copied, never mutated. The
+    result depends only on the chunk's records and text, so the deletion
+    rebuild, which replays the same records, reaches the same names.
+
+    A group whose entity records carry more than one entity type is left
+    unchanged: the model told those names apart.
+    """
+    report = ChunkNameReconciliation()
+
+    order: list[str] = list(maybe_nodes)
+    seen = set(order)
+    for src, tgt in maybe_edges:
+        for name in (src, tgt):
+            if name not in seen:
+                seen.add(name)
+                order.append(name)
+
+    groups: dict[str, list[str]] = defaultdict(list)
+    for name in order:
+        key = _chunk_name_match_key(name)
+        if key:
+            groups[key].append(name)
+
+    haystack: str | None = None
+    for names in groups.values():
+        if len(names) < 2:
+            continue
+        candidates = [name for name in names if name in maybe_nodes]
+        if (
+            len(
+                {
+                    record.get("entity_type")
+                    for name in candidates
+                    for record in maybe_nodes[name]
+                }
+            )
+            > 1
+        ):
+            # "Apple" the organization and "apple" the food: the model told
+            # them apart, so neither they nor an endpoint spelling are merged.
+            report.skipped_type_conflicts += 1
+            continue
+        candidates = candidates or names
+        canonical = candidates[0]
+        if chunk_text and len(candidates) > 1:
+            if haystack is None:
+                haystack = normalize_entity_name(chunk_text)
+            canonical = next(
+                (name for name in candidates if name in haystack), canonical
+            )
+        for name in names:
+            if name != canonical:
+                report.renamed[name] = canonical
+
+    if not report.renamed:
+        return maybe_nodes, maybe_edges, report
+
+    renamed = report.renamed
+    new_nodes: dict[str, list[dict]] = {}
+    for name, records in maybe_nodes.items():
+        target = renamed.get(name, name)
+        if target != name:
+            report.merged_entities += 1
+            records = [{**record, "entity_name": target} for record in records]
+        new_nodes.setdefault(target, []).extend(records)
+
+    new_edges: dict[tuple[str, str], list[dict]] = {}
+    for (src, tgt), records in maybe_edges.items():
+        new_src, new_tgt = renamed.get(src, src), renamed.get(tgt, tgt)
+        if new_src == new_tgt:
+            report.dropped_self_loops += 1
+            continue
+        report.rewritten_endpoints += (new_src != src) + (new_tgt != tgt)
+        key = (new_src, new_tgt)
+        if key not in new_edges and (new_tgt, new_src) in new_edges:
+            key = (new_tgt, new_src)
+        if key != (src, tgt):
+            records = [
+                {**record, "src_id": key[0], "tgt_id": key[1]} for record in records
+            ]
+        new_edges.setdefault(key, []).extend(records)
+
+    return new_nodes, new_edges, report
+
+
+def _apply_chunk_name_reconciliation(
+    global_config: dict[str, Any],
+    chunk_key: str,
+    chunk_dp: dict[str, Any],
+    maybe_nodes: dict[str, list[dict]],
+    maybe_edges: dict[tuple[str, str], list[dict]],
+) -> tuple[dict[str, list[dict]], dict[tuple[str, str], list[dict]]]:
+    """Run :func:`reconcile_chunk_entity_names` when it is enabled.
+
+    Shared by ingestion and the deletion rebuild's cache path, and called
+    before ``kg_extraction_validator`` so the hook judges canonical names. The
+    chunk text is the extraction-visible text the hook receives.
+    """
+    if not global_config.get("reconcile_chunk_entity_names", False):
+        return maybe_nodes, maybe_edges
+    chunk_text = sanitize_text_for_encoding(
+        strip_internal_multimodal_markup_for_extraction(chunk_dp.get("content") or ""),
+        strip=False,
+    )
+    maybe_nodes, maybe_edges, report = reconcile_chunk_entity_names(
+        maybe_nodes, maybe_edges, chunk_text
+    )
+    if report.changed:
+        sample = ", ".join(
+            f"'{variant}' -> '{canonical}'"
+            for variant, canonical in list(report.renamed.items())[:5]
+        )
+        if len(report.renamed) > 5:
+            sample += f" (+{len(report.renamed) - 5} more)"
+        logger.info(
+            f"{chunk_key}: reconciled {len(report.renamed)} name variant(s) "
+            f"({report.merged_entities} entity, {report.rewritten_endpoints} "
+            f"relation endpoint, {report.dropped_self_loops} self-loop "
+            f"dropped): {sample}"
+        )
+    return maybe_nodes, maybe_edges
 
 
 def _merge_chunk_records(
@@ -5102,6 +5314,11 @@ async def extract_entities(
         # grounding check deletes it) and leave the injected
         # (multimodal_entity, rejected_entity) edges dangling, so the merge's
         # endpoint upsert would re-create the very entities the hook rejected.
+        # Optional chunk-local name reconciliation, before the hook so the hook
+        # judges canonical names (see reconcile_chunk_entity_names).
+        maybe_nodes, maybe_edges = _apply_chunk_name_reconciliation(
+            global_config, chunk_key, chunk_dp, maybe_nodes, maybe_edges
+        )
         if kg_extraction_validator is not None:
             maybe_nodes, maybe_edges = await _apply_kg_extraction_validator(
                 kg_extraction_validator, chunk_key, chunk_dp, maybe_nodes, maybe_edges

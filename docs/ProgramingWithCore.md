@@ -77,6 +77,7 @@ Notes:
 | **tiktoken_model_name** | `str` | If you're using the default Tiktoken tokenizer, this is the name of the specific Tiktoken model to use. This setting is ignored if you provide your own tokenizer. | `gpt-4o-mini` |
 | **entity_extract_max_gleaning** | `int` | Number of loops in the entity extraction process, appending history messages | `1` (configured by env var MAX_GLEANING) |
 | **kg_extraction_validator** | `Callable \| None` | Optional per-chunk hook run after extraction and **before the merge**, so rejected entities/relations never enter the graph, the vector stores, or a `source_id` chain. Signature `(chunk_key, chunk_text, maybe_nodes, maybe_edges)` returning a filtered pair; sync or async. See [Extraction quality hook](#extraction-quality-hook-kg_extraction_validator). | `None` |
+| **reconcile_chunk_entity_names** | `bool` | Fold spelling variants of one name inside each chunk (case, whitespace, dashes, apostrophes, full stops) before the merge, so a relation endpoint joins the entity it names instead of becoming an `UNKNOWN` node. Env `RECONCILE_CHUNK_ENTITY_NAMES`. See [Chunk-local name reconciliation](#chunk-local-name-reconciliation-reconcile_chunk_entity_names). | `False` |
 | **embedding_func** | `EmbeddingFunc` | Function to generate embedding vectors from text. Required: there is no default | |
 | **embedding_batch_num** | `int` | Maximum batch size for embedding processes (multiple texts sent per batch) | `10` (configured by env var EMBEDDING_BATCH_NUM) |
 | **embedding_func_max_async** | `int` | Maximum number of concurrent asynchronous embedding processes | `8` (configured by env var EMBEDDING_FUNC_MAX_ASYNC) |
@@ -1014,6 +1015,59 @@ Contract:
   with `dataclasses.asdict`, so a validator holding something `copy.deepcopy`
   rejects (a bare `threading.Lock`) must declare `__deepcopy__` returning
   `self` — see *Injecting a Custom Tokenizer* above.
+
+### Chunk-local name reconciliation (`reconcile_chunk_entity_names`)
+
+Extraction runs once per chunk, and the model does not always spell a name the
+same way twice in one answer. The entity row says `OpenAI` and a relation row
+says `Openai`; the gleaning pass writes `sous lieutenant` for the
+`Sous‑lieutenant` (U+2011 hyphen) of the first pass. The graph is keyed on the
+exact name, so each spelling becomes its own node, and an endpoint without an
+entity row of that spelling is stored as an `UNKNOWN`-typed placeholder whose
+only description is the relation's text. The relation then hangs off the
+placeholder instead of the entity, and local retrieval that finds `OpenAI` never
+sees it.
+
+With `reconcile_chunk_entity_names=True` (env `RECONCILE_CHUNK_ENTITY_NAMES`),
+each chunk's records are reconciled after gleaning and before the merge:
+
+- Names match when they are equal after NFKC, case folding and removing
+  whitespace, dashes (every Unicode `Pd` character), apostrophes and full stops
+  that are not between two digits. Any other character counts: `C#` never
+  matches `C`, and `GPT-1.5` never matches `GPT 15`.
+- The canonical spelling of a group is an extracted entity name over an
+  endpoint-only spelling, then a spelling that occurs verbatim in the chunk
+  text, then the first one extracted.
+- Entity records of the other spellings join the canonical entity, relation
+  endpoints are renamed (a relation that now duplicates one in the other
+  direction joins it), and a relation whose two endpoints become the same name
+  is dropped, as the parsers drop self-loops.
+- A group whose entity records disagree on the entity type is left alone:
+  `Apple` (organization) and `apple` (food) in one chunk stay two entities.
+- Only names inside one chunk are compared. Two chunks that spell a name
+  differently still give two nodes; cross-chunk resolution is the job of a
+  normalizer or an entity merge.
+
+Each chunk that changed logs one line, for example
+`chunk-…: reconciled 1 name variant(s) (0 entity, 1 relation endpoint, 0
+self-loop dropped): 'Openai' -> 'OpenAI'`.
+
+It runs **before** `kg_extraction_validator`, so a validator judges the
+canonical names, and it runs in the deletion rebuild too: the rebuild re-parses
+each surviving chunk's cached raw answer, which still holds the variant
+spellings, and reconciles it the same way, so it finds the records of the
+objects ingestion stored.
+
+**Set it before a workspace's first ingest, and do not toggle it on a populated
+workspace.** The rename depends on the other names in the chunk, so it is not a
+rule of the name alone (see
+[Entity name normalization changes](design/PurgeRecoveryContract.md#entity-name-normalization-changes)).
+After a toggle, a node stored under a variant spelling (`Openai`) loses the
+records of the chunks that now reconcile it: its next deletion rebuild keeps it
+with repaired provenance or rebuilds it from its other chunks alone, and the new
+extractions land on the canonical node. Nothing is deleted, but the variant
+node's description can lose facts that now live on the canonical node. Reprocess
+the workspace's documents after a toggle to fold them.
 
 ### User Prompt vs. Query
 

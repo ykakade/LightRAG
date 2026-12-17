@@ -1676,6 +1676,20 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     Declared at the end because field order is public API.
     """
 
+    reconcile_chunk_entity_names: bool = field(
+        default=get_env_value("RECONCILE_CHUNK_ENTITY_NAMES", False, bool)
+    )
+    """Fold spelling variants of one name inside each chunk before the merge.
+
+    When on, entity names and relation endpoints of one chunk that differ only
+    in case, whitespace, dashes, apostrophes or full stops are renamed to one
+    canonical spelling, so a relation endpoint no longer becomes a separate
+    ``UNKNOWN`` node next to the entity it names. Off by default. Set it before
+    a workspace's first ingest: see "Chunk-local name reconciliation" in
+    docs/ProgramingWithCore.md. Declared at the end because field order is
+    public API.
+    """
+
     def _mark_addon_params_dirty(self) -> None:
         self._addon_params_dirty = True
 
