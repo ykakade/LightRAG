@@ -13,6 +13,8 @@ the bypass existed -- which may hold history-conditioned text and record no
 history to detect it by -- can no longer be read.
 """
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from lightrag.base import QueryContextResult, QueryParam
@@ -455,3 +457,35 @@ async def test_kg_keywords_cache_still_shared_across_histories(stub_query_contex
     # ...while neither history-conditioned answer was cached.
     assert _answer_cache_keys(cache) == []
     assert model.calls == 2
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["naive", "local"])
+async def test_no_cache_leaves_warm_entries_untouched(mode, stub_query_context):
+    """A private turn skips both caches between two ordinary turns."""
+    cache = _FakeKVStorage()
+    model = _RecordingModel()
+    keywords = AsyncMock(
+        return_value='{"high_level_keywords": ["physics"], "low_level_keywords": ["Tesla"]}'
+    )
+    cfg = _query_global_config(model, keyword_func=keywords)
+
+    async def run(**options):
+        param = QueryParam(mode=mode, enable_rerank=False, **options)
+        if mode == "naive":
+            return await naive_query(
+                QUERY, _FakeChunksVDB(), param, cfg, hashing_kv=cache
+            )
+        return await _run_kg_query(param, cfg, cache)
+
+    assert (await run()).content == "answer-1"
+    cache.get_by_id = AsyncMock(wraps=cache.get_by_id)
+    cache.upsert = AsyncMock(wraps=cache.upsert)
+    assert (await run(no_cache=True)).content == "answer-2"
+    cache.get_by_id.assert_not_awaited()
+    cache.upsert.assert_not_awaited()
+
+    assert (await run()).content == "answer-1"
+    assert model.calls == 2
+    assert keywords.await_count == (2 if mode == "local" else 0)

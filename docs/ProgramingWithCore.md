@@ -300,6 +300,9 @@ class QueryParam:
 
     doc_ids: list[str] | None = None
     """Restrict retrieval to these documents. Every mode except bypass; see below."""
+
+    no_cache: bool = False
+    """Skip keyword and answer cache reads and writes for this request."""
 ```
 
 > The default value of `top_k` can be changed by the environment variable `TOP_K`.
@@ -314,6 +317,21 @@ are filled before chunks: when they use up the budget, no chunk is sent, the ans
 relies on the graph context alone, and a "Token budget left no room" warning is
 logged. Conversation history and provider-specific message framing are outside
 this context budget.
+
+#### Keep a question out of the query cache
+
+Use `await rag.aquery(question, param=QueryParam(mode="mix", no_cache=True))`
+for a sensitive question. In the REST API, send `"no_cache": true` in the JSON
+body of `POST /query`, `POST /query/stream` or `POST /query/data`.
+
+LightRAG skips both lookups and writes for keywords and answers. This also
+covers data-only requests because keyword entries can contain the original
+question. Repeated requests can incur additional model calls. Earlier entries
+remain available to ordinary requests. Omitting the flag preserves the
+workspace's cache settings.
+
+The flag leaves retrieval, document extraction, logging and provider retention
+unchanged. The configured providers still receive the inputs they need.
 
 #### Relation candidate limit
 

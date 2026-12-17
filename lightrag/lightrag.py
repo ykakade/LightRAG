@@ -6960,6 +6960,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             disable_user_prompt_prefix=param.disable_user_prompt_prefix,
             enable_rerank=param.enable_rerank,
             include_retrieval_diagnostics=param.include_retrieval_diagnostics,
+            no_cache=param.no_cache,
             doc_ids=list(doc_ids) if doc_ids is not None else None,
         )
 

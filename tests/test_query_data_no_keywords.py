@@ -76,6 +76,9 @@ async def test_aquery_data_reports_failure_when_no_keywords_are_extracted(
 ):
     assert len(_VAGUE_QUERY) >= 50
     rag, search = _rag(monkeypatch, keyword_reply)
+    cache = AsyncMock(global_config={"enable_llm_cache": True})
+    cache.get_by_id.return_value = None
+    rag.llm_response_cache = cache
     if mode != "mix":
         # Only mix searches the chunk store; elsewhere one must not open the
         # search. Mix keeps chunks_vdb=None, the store-less exit.
@@ -84,9 +87,11 @@ async def test_aquery_data_reports_failure_when_no_keywords_are_extracted(
     result = await LightRAG.aquery_data(
         rag,
         _VAGUE_QUERY,
-        param=QueryParam(mode=mode, include_retrieval_diagnostics=True),
+        param=QueryParam(mode=mode, include_retrieval_diagnostics=True, no_cache=True),
     )
 
+    cache.get_by_id.assert_not_awaited()
+    cache.upsert.assert_not_awaited()
     search.assert_not_awaited()
     assert result.get("status") == "failure", result
     assert result.get("data") == {}

@@ -237,6 +237,11 @@ class QueryParam:
     retrieved, and workspaces remain the isolation mechanism.
     """
 
+    no_cache: bool = False
+    """Skip reads and writes for this query's keywords and answer in LightRAG.
+    Existing entries, logging and provider retention policies are unchanged.
+    """
+
 
 @dataclass
 class StorageNameSpace(ABC):

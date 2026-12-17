@@ -151,6 +151,14 @@ class QueryRequest(BaseModel):
         ),
     )
 
+    no_cache: bool = Field(
+        default=False,
+        description=(
+            "Skip LightRAG keyword and answer cache reads and writes for this "
+            "request. Does not delete existing entries or control provider retention."
+        ),
+    )
+
     enable_rerank: Optional[bool] = Field(
         default=None,
         description="Enable reranking for retrieved text chunks. If True but no rerank model is configured, a warning will be issued. Default is True.",

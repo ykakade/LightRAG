@@ -5314,9 +5314,11 @@ def _answer_cache_kv(
     - they never read, so a multi-turn caller is not served an answer that was
       generated while ignoring its history.
 
-    Keyword extraction is unaffected and keeps using ``hashing_kv`` directly: it
-    derives keywords from the query text alone and never receives the history.
+    History alone does not affect keyword extraction. An explicit no_cache
+    request also skips the keyword cache in extract_keywords_only.
     """
+    if query_param.no_cache:
+        return None
     if query_param.conversation_history:
         logger.debug(
             " == LLM cache == Query answer cache bypassed: conversation_history "
@@ -6105,6 +6107,10 @@ async def extract_keywords_only(
     language = global_config.get("_resolved_summary_language")
     if language is None:
         language = addon_params.get("language", DEFAULT_SUMMARY_LANGUAGE)
+
+    # The keyword row also stores the question, even for data-only queries.
+    if param.no_cache:
+        hashing_kv = None
 
     # 2. Handle cache if needed - add cache type for keywords
     llm_cache_identity = get_llm_cache_identity(global_config, "keyword")
