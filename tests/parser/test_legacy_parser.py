@@ -101,17 +101,26 @@ async def test_legacy_parse_unsupported_suffix_raises(tmp_path, archived):
     assert archived == []
 
 
-async def test_legacy_parse_whitespace_only_extraction_raises(
-    tmp_path, archived, monkeypatch
+@pytest.mark.parametrize(
+    "filename, data",
+    [
+        pytest.param("scanned.pdf", b"%PDF-fake", id="scanned-pdf"),
+        pytest.param("notes.txt", b"\x00 \t\x7f\n", id="controls-only"),
+    ],
+)
+async def test_legacy_parse_no_usable_text_raises(
+    tmp_path, archived, monkeypatch, filename, data
 ):
-    # A scanned PDF (no text layer) extracts to pure whitespace; the parser
-    # must fail the doc instead of persisting an empty document.
-    monkeypatch.setattr(
-        "lightrag.parser.legacy.extractors.extract_text",
-        lambda file_bytes, suffix, *, pdf_password=None, file_path=None: "\n \n\t\n",
-    )
-    source = tmp_path / "scanned.pdf"
-    source.write_bytes(b"%PDF-fake")
+    if filename == "scanned.pdf":
+        # A scanned PDF without a text layer extracts to pure whitespace.
+        monkeypatch.setattr(
+            "lightrag.parser.legacy.extractors.extract_text",
+            lambda file_bytes, suffix, *, pdf_password=None, file_path=None: (
+                "\n \n\t\n"
+            ),
+        )
+    source = tmp_path / filename
+    source.write_bytes(data)
     rag = _FakeRag()
 
     with pytest.raises(LegacyExtractionError, match="no usable text"):

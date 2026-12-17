@@ -8,6 +8,7 @@ import time
 
 from lightrag.constants import FULL_DOCS_FORMAT_RAW, PARSER_ENGINE_LEGACY
 from lightrag.parser.base import BaseParser, ParseContext, ParseResult
+from lightrag.utils import strip_control_characters
 
 
 class LegacyParser(BaseParser):
@@ -52,11 +53,9 @@ class LegacyParser(BaseParser):
             pdf_password=pdf_password,
             file_path=ctx.file_path,
         )
-        # The dedicated extractors (pdf/docx/pptx/xlsx/ipynb) return whatever the
-        # library yields — a scanned PDF with no text layer extracts to pure
-        # whitespace. Fail the parse (like the text-decode path already does)
-        # instead of persisting an empty document into chunking.
-        if not text.strip():
+        # Validate what _persist_parsed_full_docs will store. NULs and other
+        # controls can pass str.strip() but leave only whitespace after cleanup.
+        if not strip_control_characters(text).strip():
             raise LegacyExtractionError(
                 f"extracted no usable text from {ctx.file_path} (doc_id={ctx.doc_id})"
             )

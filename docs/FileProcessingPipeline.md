@@ -292,7 +292,7 @@ LightRAG caches the parsing results of the `mineru` and `docling` engines locall
 - **It never writes sidecars.** Its output is `parse_format=raw`, so there is no `drawings.json` / `tables.json` / `equations.json` for the analyze stage to read. The `i` / `t` / `e` options therefore do nothing on a legacy-parsed document, and `P` degrades to `R` because there is no heading structure to split on (§2.7).
 - **It has no raw cache directory**, so `LIGHTRAG_FORCE_REPARSE_*` does not apply to it (§3.7).
 - **Its only configuration knob is `PDF_DECRYPT_PASSWORD`**, the password used to open protected PDFs.
-- **A scanned PDF with no text layer fails hard** rather than producing an empty document. Route such files to `mineru` or `docling`, which can OCR them.
+- **Parsing fails if no usable text remains** after removing control characters. This includes files containing only NUL bytes and whitespace, and scanned PDFs without a text layer. Route scanned PDFs to `mineru` or `docling` for OCR.
 
 ### 3.3 Using the Native File Parsing Engine
 
