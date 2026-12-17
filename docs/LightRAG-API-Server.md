@@ -820,6 +820,8 @@ The command prompts for the password and prints an `admin:{bcrypt}...` entry rea
 
 > Currently, only the configuration of an administrator account and password is supported. A comprehensive account system is yet to be developed and implemented.
 
+To review these settings before you start or expose the server, run `lightrag-security-check` in the directory that holds `.env`. It reads the same configuration as `lightrag-server`, starts nothing, and reports missing authentication, broad `WHITELIST_PATHS` entries, short or reused secrets, plaintext passwords, `CORS_ORIGINS=*`, plain HTTP on a network address and similar settings, with the fix for each. It exits with status 1 on a high or critical finding, so it can gate a deployment. See [Security configuration check](SecurityCheck.md).
+
 ### WebUI compatibility change: account-only protected access
 
 Both `/webui` and `/workspace` no longer prompt for, store, or send API keys.

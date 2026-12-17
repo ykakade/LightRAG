@@ -818,6 +818,8 @@ lightrag-hash-password --username admin
 
 > 目前仅支持配置一个管理员账户和密码。尚未开发和实现完整的账户系统。
 
+启动服务器或将其暴露到网络之前，可在 `.env` 所在目录运行 `lightrag-security-check` 检查这些设置。它读取与 `lightrag-server` 相同的配置，不启动任何服务，并报告未配置认证、过宽的 `WHITELIST_PATHS` 条目、过短或重复使用的密钥、明文密码、`CORS_ORIGINS=*`、在网络地址上使用明文 HTTP 等设置，同时给出每项的修复方法。出现 high 或 critical 级别的问题时退出码为 1，可用于部署前的检查。参见 [Security configuration check](SecurityCheck.md)。
+
 ### WebUI 兼容性变更：受保护访问仅使用账户登录
 
 `/webui` 和 `/workspace` 均不再提示输入、保存或发送 API Key。API Key 继续用于程序化 API 访问；本次迁移不改变后端凭据接受规则、双凭据失败行为或 token 续期规则。
