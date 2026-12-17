@@ -1348,6 +1348,10 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 - This parameter only works when `include_references=true`. Setting `include_chunk_content=true` without including references has no effect.
 - **Breaking Change**: Prior versions returned `content` as a single concatenated string. Now it returns an array of strings to preserve individual chunk boundaries. If you need a single string, join the array elements with your preferred separator (e.g., `"\n\n".join(content)`).
 
+### Structured Answers
+
+`/query` and `/query/stream` accept an optional `response_schema`: a JSON Schema whose root is `"type": "object"`. The answer is then one JSON object that validates against it, and `/query` also returns the parsed object as `structured`. A reply that still fails validation after one repair turn returns 502. See [Structured answers](StructuredAnswers.md).
+
 ### Retrieval Stage Diagnostics
 
 `POST /query/data` accepts an optional `include_retrieval_diagnostics` flag (default: `false`). When it is `true`, `metadata.retrieval_diagnostics` lists the chunk IDs that survive each retrieval stage of that same query. It is meant for finding where a needed chunk was lost. It adds no retrieval and no LLM call, and the query result is unchanged.

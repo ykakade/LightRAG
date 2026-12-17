@@ -97,6 +97,19 @@ class ReasoningOnlyResponseError(RuntimeError):
     """
 
 
+class StructuredAnswerError(RuntimeError):
+    """A query answer that did not validate against ``QueryParam.response_schema``.
+
+    Raised after the one repair turn also failed, so an answer that breaks the
+    caller's schema is never returned or cached as a valid one. The message
+    names the last validation error. The server answers it with HTTP 502: the
+    request was valid, the upstream model's output was not.
+
+    Message-only constructor, like the other errors here, so
+    ``create_prefixed_exception`` can rebuild it with ``type(e)(*args)``.
+    """
+
+
 class ContentPolicyViolationError(RuntimeError):
     """A provider-side content-moderation verdict rejected the request or output.
 

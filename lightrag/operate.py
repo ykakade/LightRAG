@@ -20,6 +20,13 @@ from lightrag.exceptions import (
     PipelineCancelledException,
     QueryDocFilterError,
 )
+from lightrag.structured_answer import (
+    apply_response_schema,
+    parse_structured_answer,
+    raise_invalid,
+    repair_prompt,
+    serialize_structured_answer,
+)
 from lightrag.utils import (
     logger,
     compute_mdhash_id,
@@ -47,6 +54,7 @@ from lightrag.utils import (
     run_in_tokenizer_executor,
     compute_args_hash,
     resolve_user_prompt,
+    EffectiveUserPrompt,
     handle_cache,
     save_to_cache,
     CacheData,
@@ -5440,6 +5448,106 @@ def _resolve_response_type(response_type: str | None) -> str:
     return _DEFAULT_RESPONSE_TYPE
 
 
+def _resolve_answer_instructions(
+    query_param: QueryParam, global_config: dict
+) -> tuple[EffectiveUserPrompt, str]:
+    """The user instructions and response type an answer prompt renders.
+
+    Every place that renders, budgets or cache-keys the answer prompt must go
+    through here, so a ``response_schema`` reaches all of them identically.
+    Without a schema this is ``resolve_user_prompt`` plus
+    ``_resolve_response_type``, unchanged.
+    """
+    effective_user_prompt = resolve_user_prompt(
+        query_param.user_prompt,
+        global_config.get("user_prompt_prefix", ""),
+        query_param.disable_user_prompt_prefix,
+    )
+    return apply_response_schema(
+        effective_user_prompt,
+        _resolve_response_type(query_param.response_type),
+        query_param.response_schema,
+    )
+
+
+async def _generate_answer(
+    use_model_func: Callable[..., Any],
+    user_query: str,
+    *,
+    system_prompt: str | None,
+    query_param: QueryParam,
+) -> Any:
+    """Call the answering LLM; with ``response_schema``, return validated JSON.
+
+    Without a schema this is the plain answer call (streaming allowed). With
+    one, the call is never streamed, asks the provider for JSON mode (dropped
+    once if the provider rejects the field, as keyword extraction does), and
+    the reply is validated. One repair turn follows an invalid reply; a second
+    invalid reply raises ``StructuredAnswerError``. The returned text is the
+    canonical serialization of the validated object, so only valid answers
+    reach the answer cache.
+    """
+    history = query_param.conversation_history
+    schema = query_param.response_schema
+    if schema is None:
+        return await use_model_func(
+            user_query,
+            system_prompt=system_prompt,
+            history_messages=history,
+            enable_cot=True,
+            stream=query_param.stream,
+        )
+
+    json_mode: dict[str, Any] = {"response_format": {"type": "json_object"}}
+
+    async def call(prompt: str, messages: list[dict[str, Any]]) -> str:
+        nonlocal json_mode
+        try:
+            reply = await use_model_func(
+                prompt,
+                system_prompt=system_prompt,
+                history_messages=messages,
+                enable_cot=False,
+                stream=False,
+                **json_mode,
+            )
+        except Exception as error:
+            if not (json_mode and _is_unsupported_response_format_error(error)):
+                raise
+            logger.warning(
+                "Structured answer: provider rejected response_format=json_object "
+                "(%s); retrying once without it",
+                error,
+            )
+            json_mode = {}
+            reply = await use_model_func(
+                prompt,
+                system_prompt=system_prompt,
+                history_messages=messages,
+                enable_cot=False,
+                stream=False,
+            )
+        reject_reasoning_only_answer(reply)
+        return reply
+
+    reply = await call(user_query, history)
+    value, error = parse_structured_answer(reply, schema)
+    if error is not None:
+        logger.info(
+            "Structured answer: invalid reply (%s); asking once to repair", error
+        )
+        repair_history = [
+            *history,
+            {"role": "user", "content": user_query},
+            {"role": "assistant", "content": str(reply)},
+        ]
+        reply = await call(repair_prompt(error), repair_history)
+        value, error = parse_structured_answer(reply, schema)
+        if error is not None:
+            raise_invalid(error, attempts=2)
+    return serialize_structured_answer(value)
+
+
 def _start_retrieval_diagnostics(
     query_param: QueryParam, diagnostics: dict | None
 ) -> dict | None:
@@ -5599,12 +5707,9 @@ async def kg_query(
             llm_generated=False,
         )
 
-    effective_user_prompt = resolve_user_prompt(
-        query_param.user_prompt,
-        global_config.get("user_prompt_prefix", ""),
-        query_param.disable_user_prompt_prefix,
+    effective_user_prompt, response_type = _resolve_answer_instructions(
+        query_param, global_config
     )
-    response_type = _resolve_response_type(query_param.response_type)
 
     # Build system prompt
     sys_prompt_temp = system_prompt if system_prompt else PROMPTS["rag_response"]
@@ -5772,12 +5877,11 @@ async def kg_query(
     else:
         if progress_callback:
             await progress_callback(QueryProgress.GENERATING_RESPONSE)
-        response = await use_model_func(
+        response = await _generate_answer(
+            use_model_func,
             user_query,
             system_prompt=sys_prompt,
-            history_messages=query_param.conversation_history,
-            enable_cot=True,
-            stream=query_param.stream,
+            query_param=query_param,
         )
         # A reasoning trace with no answer is a failed generation, not an
         # answer: never return it as one, never cache it.
@@ -5801,6 +5905,13 @@ async def kg_query(
                 "hl_keywords": hl_keywords_str,
                 "ll_keywords": ll_keywords_str,
                 "user_prompt": query_param.user_prompt or "",
+                # Informational: the key already carries it through the
+                # composed instructions (see _resolve_answer_instructions).
+                **(
+                    {"response_schema": query_param.response_schema}
+                    if query_param.response_schema is not None
+                    else {}
+                ),
                 "enable_rerank": query_param.enable_rerank,
                 "enable_content_headings": enable_content_headings,
                 "related_chunk_number": related_chunk_number,
@@ -6952,12 +7063,10 @@ def _fit_kg_context_to_total_budget(
     tokenizer = global_config["tokenizer"]
     limit = query_param.max_total_tokens
     template = system_prompt or PROMPTS["rag_response"]
-    response_type = _resolve_response_type(query_param.response_type)
-    user_prompt = resolve_user_prompt(
-        query_param.user_prompt,
-        global_config.get("user_prompt_prefix", ""),
-        query_param.disable_user_prompt_prefix,
-    ).slot
+    user_prompt, response_type = _resolve_answer_instructions(
+        query_param, global_config
+    )
+    user_prompt = user_prompt.slot
 
     # INVARIANT: the memo dict is only read/written inside the single-worker
     # tokenizer executor. All fitter invocations go through
@@ -7327,12 +7436,9 @@ async def _build_context_str(
     kg_context_template = PROMPTS["kg_query_context"]
     # This preliminary estimate retains the legacy empty-prefix behavior;
     # the final rendered-budget check below accounts for the actual slot.
-    effective_user_prompt = resolve_user_prompt(
-        query_param.user_prompt,
-        global_config.get("user_prompt_prefix", ""),
-        query_param.disable_user_prompt_prefix,
+    effective_user_prompt, response_type = _resolve_answer_instructions(
+        query_param, global_config
     )
-    response_type = _resolve_response_type(query_param.response_type)
 
     entities_str = "\n".join(
         json.dumps(entity, ensure_ascii=False) for entity in entities_context
@@ -8523,12 +8629,9 @@ async def naive_query(
     )
 
     # Calculate system prompt template tokens (excluding content_data)
-    effective_user_prompt = resolve_user_prompt(
-        query_param.user_prompt,
-        global_config.get("user_prompt_prefix", ""),
-        query_param.disable_user_prompt_prefix,
+    effective_user_prompt, response_type = _resolve_answer_instructions(
+        query_param, global_config
     )
-    response_type = _resolve_response_type(query_param.response_type)
 
     # Use the provided system prompt or default
     sys_prompt_template = (
@@ -8712,12 +8815,11 @@ async def naive_query(
         )
         response = cached_response
     else:
-        response = await use_model_func(
+        response = await _generate_answer(
+            use_model_func,
             user_query,
             system_prompt=sys_prompt,
-            history_messages=query_param.conversation_history,
-            enable_cot=True,
-            stream=query_param.stream,
+            query_param=query_param,
         )
         # A reasoning trace with no answer is a failed generation, not an
         # answer: never return it as one, never cache it.
@@ -8740,6 +8842,13 @@ async def naive_query(
                 "max_relation_tokens": query_param.max_relation_tokens,
                 "max_total_tokens": query_param.max_total_tokens,
                 "user_prompt": query_param.user_prompt or "",
+                # Informational: the key already carries it through the
+                # composed instructions (see _resolve_answer_instructions).
+                **(
+                    {"response_schema": query_param.response_schema}
+                    if query_param.response_schema is not None
+                    else {}
+                ),
                 "enable_rerank": query_param.enable_rerank,
                 "enable_content_headings": global_config.get(
                     "enable_content_headings", False

@@ -159,8 +159,13 @@ from lightrag.query_validation import (
     validate_rag_query,
 )
 from lightrag.chunker import chunking_by_token_size
+from lightrag.structured_answer import (
+    bypass_system_prompt,
+    validate_response_schema,
+)
 from lightrag.operate import (
     KGRebuildReport,
+    _generate_answer,
     _truncate_vdb_content,
     collect_kg_merge_candidates,
     extract_entities,
@@ -7096,6 +7101,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # A copy: the caller's QueryParam keeps the ids as given.
             param = replace(param, doc_ids=list(doc_ids))
 
+        if param.response_schema is not None:
+            # Fail before retrieval spends anything on a schema that cannot be used.
+            validate_response_schema(param.response_schema)
+
         logger.debug(f"[aquery_llm] Query param: {param}")
 
         global_config = self._build_global_config()
@@ -7138,12 +7147,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             )
 
             param.stream = True if param.stream is None else param.stream
-            response = await use_llm_func(
+            response = await _generate_answer(
+                use_llm_func,
                 query,
-                system_prompt=system_prompt,
-                history_messages=param.conversation_history,
-                enable_cot=True,
-                stream=param.stream,
+                system_prompt=(
+                    system_prompt
+                    if param.response_schema is None
+                    else bypass_system_prompt(system_prompt, param.response_schema)
+                ),
+                query_param=param,
             )
             # A reasoning trace with no answer is a failed generation.
             reject_reasoning_only_answer(response)

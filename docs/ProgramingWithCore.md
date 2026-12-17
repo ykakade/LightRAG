@@ -300,6 +300,10 @@ class QueryParam:
 
     doc_ids: list[str] | None = None
     """Restrict retrieval to these documents. Every mode except bypass; see below."""
+
+    response_schema: dict[str, Any] | None = None
+    """Answer with one JSON object that validates against this JSON Schema.
+    See [Structured answers](StructuredAnswers.md)."""
 ```
 
 > The default value of `top_k` can be changed by the environment variable `TOP_K`.

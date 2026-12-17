@@ -11,7 +11,7 @@ import anyio
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from lightrag.base import QueryParam
-from lightrag.exceptions import QueryDocFilterError
+from lightrag.exceptions import QueryDocFilterError, StructuredAnswerError
 from lightrag.api.input_limits import count_conversation_input_chars
 from lightrag.api.utils_api import (
     ManagedStreamingResponse,
@@ -34,6 +34,7 @@ from lightrag.constants import (
     MAX_ROLE_CHARS,
 )
 from lightrag.query_validation import validate_query_not_empty, validate_rag_query
+from lightrag.structured_answer import validate_response_schema
 from lightrag.utils import logger
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -195,6 +196,32 @@ class QueryRequest(BaseModel):
         ),
     )
 
+    response_schema: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description=(
+            'A JSON Schema (root "type": "object") the answer must follow. '
+            "The answer is then one JSON object instead of Markdown: the "
+            "prompt asks for it, the provider is asked for JSON mode, and the "
+            "reply is validated with one repair turn. /query returns the "
+            "parsed object as `structured`; /query/stream sends it as one "
+            "complete response line. A reply that still fails validation "
+            "returns 502. Replaces response_type in the prompt. /query/data "
+            "returns no answer, but the schema still counts against "
+            "max_total_tokens there, so it retrieves the context /query "
+            "would. See docs/StructuredAnswers.md."
+        ),
+        json_schema_extra={
+            "example": {
+                "type": "object",
+                "properties": {
+                    "answer": {"type": "string"},
+                    "confidence": {"type": "string", "enum": ["high", "low"]},
+                },
+                "required": ["answer"],
+            }
+        },
+    )
+
     stream: Optional[bool] = Field(
         default=None,
         description="If True, enables streaming output. Defaults to False for /query, True for /query/stream.",
@@ -207,6 +234,15 @@ class QueryRequest(BaseModel):
         # from having to carry a prompt at all. `min_length` on the field would
         # run before the strip and let "   " through.
         return validate_query_not_empty(query)
+
+    @field_validator("response_schema", mode="after")
+    @classmethod
+    def response_schema_usable(
+        cls, response_schema: Optional[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        if response_schema is None:
+            return None
+        return validate_response_schema(response_schema)
 
     @field_validator("response_type", mode="after")
     @classmethod
@@ -342,6 +378,15 @@ class QueryResponse(BaseModel):
     response_time: Optional[float] = Field(
         default=None,
         description="Total server-side processing time in seconds (retrieval + LLM generation)",
+    )
+    structured: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "The answer parsed as JSON, present only when the request set "
+            "response_schema and the LLM wrote the answer. It has been "
+            "validated against that schema. Absent for the canned no-context "
+            "reply and the only_need_context / only_need_prompt output."
+        ),
     )
     llm_generated: bool = Field(
         default=True,
@@ -706,12 +751,24 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     references, data.get("chunks", [])
                 )
 
+            # The core returns a schema answer only after validating it, as
+            # its canonical JSON text, so parsing cannot fail here.
+            structured = (
+                json.loads(response_content)
+                if request.response_schema is not None
+                and llm_generated
+                and not param.only_need_context
+                and not param.only_need_prompt
+                else None
+            )
+
             # Return response with or without references based on request
             if request.include_references:
                 return QueryResponse(
                     response=response_content,
                     references=references,
                     response_time=response_time,
+                    structured=structured,
                     llm_generated=llm_generated,
                 )
             else:
@@ -719,10 +776,16 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     response=response_content,
                     references=None,
                     response_time=response_time,
+                    structured=structured,
                     llm_generated=llm_generated,
                 )
         except QueryDocFilterError as e:
             raise HTTPException(status_code=400, detail=str(e))
+        except StructuredAnswerError as e:
+            # The request was valid; the upstream model's output was not.
+            # The message names the validation error only, safe to show.
+            logger.warning(f"Structured answer failed validation: {e}")
+            raise HTTPException(status_code=502, detail=str(e))
         except Exception as e:
             logger.error(f"Error processing query: {str(e)}", exc_info=True)
             raise internal_server_error(e)
@@ -1168,7 +1231,9 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                             # other failure gets the redacted message.
                             message = (
                                 str(e)
-                                if isinstance(e, QueryDocFilterError)
+                                if isinstance(
+                                    e, (QueryDocFilterError, StructuredAnswerError)
+                                )
                                 else stream_error_message(
                                     e, "Error in progress-enabled streaming query"
                                 )
@@ -1261,6 +1326,9 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                 )
         except QueryDocFilterError as e:
             raise HTTPException(status_code=400, detail=str(e))
+        except StructuredAnswerError as e:
+            logger.warning(f"Structured answer failed validation: {e}")
+            raise HTTPException(status_code=502, detail=str(e))
         except Exception as e:
             logger.error(f"Error processing streaming query: {str(e)}", exc_info=True)
             raise internal_server_error(e)

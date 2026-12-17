@@ -237,6 +237,24 @@ class QueryParam:
     retrieved, and workspaces remain the isolation mechanism.
     """
 
+    # Declared last for the same reason as ``disable_user_prompt_prefix``.
+    response_schema: dict[str, Any] | None = None
+    """Answer with one JSON object that validates against this JSON Schema.
+
+    ``None`` (default) keeps the usual Markdown answer. With a schema, whose
+    root must be ``"type": "object"``, the answer prompt asks for JSON only
+    (no Markdown, no References section) and the provider is asked for JSON
+    mode. The reply is parsed and validated; a reply that fails gets one
+    repair turn naming the error, and if that fails too the query raises
+    ``StructuredAnswerError``. The answer text is the validated object
+    serialized as JSON, so ``json.loads`` of it is safe.
+
+    The schema replaces ``response_type`` in the prompt and is part of the
+    answer-cache key. It counts against ``max_total_tokens``. The answer is
+    never streamed: ``stream`` is ignored. Retrieval is unchanged. Works in
+    every mode, ``bypass`` included. See docs/StructuredAnswers.md.
+    """
+
 
 @dataclass
 class StorageNameSpace(ABC):
