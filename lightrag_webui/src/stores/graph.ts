@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { createSelectors } from '@/lib/utils'
 import { DirectedGraph } from 'graphology'
 import MiniSearch from 'minisearch'
-import { resolveNodeColor, DEFAULT_NODE_COLOR } from '@/utils/graphColor'
+import { resolveNodeColor, entityTypeKey, DEFAULT_NODE_COLOR } from '@/utils/graphColor'
 
 // Minimal imperative handle the store needs to own a running layout: enough to
 // terminate the previous one before a new layout takes over.
@@ -118,6 +118,10 @@ interface GraphState {
 
   typeColorMap: Map<string, string>
 
+  // Entity type keys (entityTypeKey) the Legend filter hides. Kept across graph
+  // reloads, like typeColorMap, so a filter survives switching labels.
+  hiddenEntityTypes: ReadonlySet<string>
+
   // Global flags to track data fetching attempts
   graphDataFetchAttempted: boolean
   labelsFetchAttempted: boolean
@@ -163,6 +167,12 @@ interface GraphState {
 
   // Legend color mapping methods
   setTypeColorMap: (typeColorMap: Map<string, string>) => void
+  // Legend type filter. Hiding the type of the selected or focused node clears
+  // that selection, since a hidden node can no longer be seen or clicked;
+  // setSelectedNode on a hidden node shows its type again.
+  toggleEntityTypeHidden: (typeKey: string) => void
+  showOnlyEntityType: (typeKey: string, allTypeKeys: Iterable<string>) => void
+  showAllEntityTypes: () => void
 
   // Search engine methods
   setSearchEngine: (engine: MiniSearch | null) => void
@@ -189,6 +199,33 @@ interface GraphState {
   updateEdgeAndSelect: (edgeId: string, dynamicId: string, sourceId: string, targetId: string, propertyName: string, newValue: string) => Promise<void>
 }
 
+// The selection fields that point at a node whose type `hidden` hides, or at
+// an edge with such an endpoint, set to null. Sigma hides those edges too, so
+// a hidden item keeps neither its selection nor its hover focus.
+type SelectionFields = 'selectedNode' | 'focusedNode' | 'selectedEdge' | 'focusedEdge'
+const selectionClearedFor = (
+  state: Pick<GraphState, 'sigmaGraph' | SelectionFields>,
+  hidden: ReadonlySet<string>
+): Partial<Pick<GraphState, SelectionFields>> => {
+  const { sigmaGraph } = state
+  const cleared: Partial<Pick<GraphState, SelectionFields>> = {}
+  if (!sigmaGraph || hidden.size === 0) return cleared
+  const nodeHidden = (node: string) =>
+    sigmaGraph.hasNode(node) && hidden.has(sigmaGraph.getNodeAttribute(node, 'entityType'))
+  const edgeHidden = (edge: string) =>
+    sigmaGraph.hasEdge(edge) &&
+    (nodeHidden(sigmaGraph.source(edge)) || nodeHidden(sigmaGraph.target(edge)))
+  for (const field of ['selectedNode', 'focusedNode'] as const) {
+    const node = state[field]
+    if (node && nodeHidden(node)) cleared[field] = null
+  }
+  for (const field of ['selectedEdge', 'focusedEdge'] as const) {
+    const edge = state[field]
+    if (edge && edgeHidden(edge)) cleared[field] = null
+  }
+  return cleared
+}
+
 const useGraphStoreBase = create<GraphState>()((set, get) => ({
   selectedNode: null,
   focusedNode: null,
@@ -212,6 +249,8 @@ const useGraphStoreBase = create<GraphState>()((set, get) => ({
   graphEdgeCount: 0,
 
   typeColorMap: new Map<string, string>(),
+
+  hiddenEntityTypes: new Set<string>(),
 
   searchEngine: null,
 
@@ -248,8 +287,22 @@ const useGraphStoreBase = create<GraphState>()((set, get) => ({
     }
   },
 
-  setSelectedNode: (nodeId: string | null, moveToSelectedNode?: boolean) =>
-    set({ selectedNode: nodeId, moveToSelectedNode }),
+  setSelectedNode: (nodeId: string | null, moveToSelectedNode?: boolean) => {
+    // Search results and the properties panel's neighbor links can name a node
+    // the Legend filter hides: show its type again rather than select (and
+    // move the camera to) a node nobody can see.
+    const { sigmaGraph, hiddenEntityTypes } = get()
+    if (nodeId && hiddenEntityTypes.size > 0 && sigmaGraph?.hasNode(nodeId)) {
+      const typeKey = sigmaGraph.getNodeAttribute(nodeId, 'entityType')
+      if (hiddenEntityTypes.has(typeKey)) {
+        const next = new Set(hiddenEntityTypes)
+        next.delete(typeKey)
+        set({ selectedNode: nodeId, moveToSelectedNode, hiddenEntityTypes: next })
+        return
+      }
+    }
+    set({ selectedNode: nodeId, moveToSelectedNode })
+  },
   setFocusedNode: (nodeId: string | null) => set({ focusedNode: nodeId }),
   setSelectedEdge: (edgeId: string | null) => set({ selectedEdge: edgeId }),
   setFocusedEdge: (edgeId: string | null) => set({ focusedEdge: edgeId }),
@@ -303,6 +356,20 @@ const useGraphStoreBase = create<GraphState>()((set, get) => ({
   setSigmaInstance: (instance: any) => set({ sigmaInstance: instance }),
 
   setTypeColorMap: (typeColorMap: Map<string, string>) => set({ typeColorMap }),
+
+  toggleEntityTypeHidden: (typeKey: string) => {
+    const next = new Set(get().hiddenEntityTypes)
+    if (!next.delete(typeKey)) next.add(typeKey)
+    set({ hiddenEntityTypes: next, ...selectionClearedFor(get(), next) })
+  },
+  showOnlyEntityType: (typeKey: string, allTypeKeys: Iterable<string>) => {
+    const next = new Set<string>()
+    for (const key of allTypeKeys) {
+      if (key !== typeKey) next.add(key)
+    }
+    set({ hiddenEntityTypes: next, ...selectionClearedFor(get(), next) })
+  },
+  showAllEntityTypes: () => set({ hiddenEntityTypes: new Set<string>() }),
 
   setSearchEngine: (engine: MiniSearch | null) => set({ searchEngine: engine }),
   resetSearchEngine: () => set({ searchEngine: null }),
@@ -423,6 +490,7 @@ const useGraphStoreBase = create<GraphState>()((set, get) => ({
             const resolvedColor = color || DEFAULT_NODE_COLOR
             nodeRef.color = resolvedColor
             sigmaGraph.setNodeAttribute(String(nodeId), 'color', resolvedColor)
+            sigmaGraph.setNodeAttribute(String(nodeId), 'entityType', entityTypeKey(newValue))
             if (updated) {
               set({ typeColorMap: map })
             }

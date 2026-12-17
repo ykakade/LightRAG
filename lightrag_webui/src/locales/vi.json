@@ -228,6 +228,14 @@
       "description": "Xem trạng thái hệ thống hiện tại và thông tin kết nối"
     },
     "legend": "Chú thích",
+    "legendFilter": {
+      "showAll": "Hiện tất cả",
+      "only": "Chỉ",
+      "showOnly": "Chỉ hiện {{type}}",
+      "nodesShown": "Đang hiện {{shown}} / {{total}} nút",
+      "hint": "Nhấp vào một loại để ẩn hoặc hiện các nút của nó",
+      "hiddenTypes": "Loại đã ẩn: {{count}}"
+    },
     "nodeTypes": {
       "person": "Người",
       "location": "Địa Điểm",

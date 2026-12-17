@@ -228,6 +228,14 @@
       "description": "Afficher l'état actuel du système et les informations de connexion"
     },
     "legend": "Légende",
+    "legendFilter": {
+      "showAll": "Tout afficher",
+      "only": "Seul",
+      "showOnly": "Afficher seulement {{type}}",
+      "nodesShown": "{{shown}} nœuds affichés sur {{total}}",
+      "hint": "Cliquez sur un type pour masquer ou afficher ses nœuds",
+      "hiddenTypes": "Types masqués : {{count}}"
+    },
     "nodeTypes": {
       "person": "Personne",
       "location": "Emplacement",

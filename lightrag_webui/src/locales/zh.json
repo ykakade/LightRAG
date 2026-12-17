@@ -228,6 +228,14 @@
       "description": "查看当前系统状态和连接信息"
     },
     "legend": "图例",
+    "legendFilter": {
+      "showAll": "全部显示",
+      "only": "仅此",
+      "showOnly": "仅显示 {{type}}",
+      "nodesShown": "显示 {{shown}} / {{total}} 个节点",
+      "hint": "点击类型可隐藏或显示其节点",
+      "hiddenTypes": "已隐藏类型：{{count}}"
+    },
     "nodeTypes": {
       "person": "人物角色",
       "location": "位置",

@@ -187,11 +187,7 @@ interface ResolveNodeColorResult {
   updated: boolean
 }
 
-export const resolveNodeColor = (
-  nodeType: unknown,
-  currentMap: Map<string, string> | undefined
-): ResolveNodeColorResult => {
-  const typeColorMap = currentMap ?? new Map<string, string>()
+const splitEntityType = (nodeType: unknown): { key: string; standardType?: string } => {
   // entity_type is untrusted graph data. ainsert_custom_kg() writes the
   // caller-supplied value straight onto the node without type validation, so
   // /graphs can serve an object, array, number or boolean here. Guard against
@@ -203,7 +199,22 @@ export const resolveNodeColor = (
   // and LLM extraction does with the stored type: a type kept verbatim (custom
   // KG, manual edit) such as ' Equipment ' must resolve like 'equipment'.
   const standardType = TYPE_SYNONYMS[normalizedType.replace(/\s+/g, '')]
-  const cacheKey = standardType || normalizedType
+  return { key: standardType || normalizedType, standardType }
+}
+
+/**
+ * The key a node's entity_type is grouped under: the key of its color in the
+ * type color map, and so of its Legend row. Synonyms share one key ('person'
+ * and 'people' both give 'person'); empty and non-string values give 'unknown'.
+ */
+export const entityTypeKey = (nodeType: unknown): string => splitEntityType(nodeType).key
+
+export const resolveNodeColor = (
+  nodeType: unknown,
+  currentMap: Map<string, string> | undefined
+): ResolveNodeColorResult => {
+  const typeColorMap = currentMap ?? new Map<string, string>()
+  const { key: cacheKey, standardType } = splitEntityType(nodeType)
 
   if (typeColorMap.has(cacheKey)) {
     return {
@@ -232,7 +243,7 @@ export const resolveNodeColor = (
   const color = unusedColor || DEFAULT_NODE_COLOR
 
   const newMap = new Map(typeColorMap)
-  newMap.set(normalizedType, color)
+  newMap.set(cacheKey, color)
 
   return {
     color,

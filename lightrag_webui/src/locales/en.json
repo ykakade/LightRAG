@@ -228,6 +228,14 @@
       "description": "View current system status and connection information"
     },
     "legend": "Legend",
+    "legendFilter": {
+      "showAll": "Show all",
+      "only": "Only",
+      "showOnly": "Show only {{type}}",
+      "nodesShown": "{{shown}} of {{total}} nodes shown",
+      "hint": "Click a type to hide or show its nodes",
+      "hiddenTypes": "Hidden types: {{count}}"
+    },
     "nodeTypes": {
       "person": "Person",
       "location": "Location",

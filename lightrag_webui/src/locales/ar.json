@@ -228,6 +228,14 @@
       "description": "عرض حالة النظام الحالية ومعلومات الاتصال"
     },
     "legend": "المفتاح",
+    "legendFilter": {
+      "showAll": "إظهار الكل",
+      "only": "فقط",
+      "showOnly": "إظهار {{type}} فقط",
+      "nodesShown": "عرض {{shown}} من {{total}} عقدة",
+      "hint": "انقر على نوع لإخفاء عقده أو إظهارها",
+      "hiddenTypes": "الأنواع المخفية: {{count}}"
+    },
     "nodeTypes": {
       "person": "شخص",
       "location": "موقع",

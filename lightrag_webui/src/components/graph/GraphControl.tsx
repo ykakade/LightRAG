@@ -38,6 +38,7 @@ const GraphControl = ({ disableHoverEffect }: { disableHoverEffect?: boolean }) 
   const focusedEdge = useGraphStore.use.focusedEdge()
   const sigmaGraph = useGraphStore.use.sigmaGraph()
   const graphEdgeCount = useGraphStore.use.graphEdgeCount()
+  const hiddenEntityTypes = useGraphStore.use.hiddenEntityTypes()
 
   // Mirror GraphViewer's gating: above EDGE_PERF_LIMIT the sigma instance is
   // (re)built without the edge picking buffer, so edge events cannot fire even
@@ -387,7 +388,10 @@ const GraphControl = ({ disableHoverEffect }: { disableHoverEffect?: boolean }) 
     // we disabled edge events to avoid.
     const _focusedEdge = effectiveEdgeEvents ? focusedEdge || selectedEdge : null
 
-    if (disableHoverEffect || (!_focusedNode && !_focusedEdge)) {
+    const highlightActive = !disableHoverEffect && !!(_focusedNode || _focusedEdge)
+    const filterActive = hiddenEntityTypes.size > 0
+
+    if (!highlightActive && !filterActive) {
       setSettings({
         enableEdgeEvents: effectiveEdgeEvents,
         renderEdgeLabels,
@@ -401,14 +405,14 @@ const GraphControl = ({ disableHoverEffect }: { disableHoverEffect?: boolean }) 
     // Precompute the highlight context once, outside the reducers.
     const neighborSet = new Set<string>()
     let focusedNodeValid = false
-    if (_focusedNode && graph.hasNode(_focusedNode)) {
+    if (highlightActive && _focusedNode && graph.hasNode(_focusedNode)) {
       focusedNodeValid = true
       graph.forEachNeighbor(_focusedNode, (neighbor) => neighborSet.add(neighbor))
     }
     let focusedEdgeSource = ''
     let focusedEdgeTarget = ''
     let focusedEdgeValid = false
-    if (!focusedNodeValid && _focusedEdge && graph.hasEdge(_focusedEdge)) {
+    if (highlightActive && !focusedNodeValid && _focusedEdge && graph.hasEdge(_focusedEdge)) {
       focusedEdgeValid = true
       focusedEdgeSource = graph.source(_focusedEdge)
       focusedEdgeTarget = graph.target(_focusedEdge)
@@ -424,6 +428,14 @@ const GraphControl = ({ disableHoverEffect }: { disableHoverEffect?: boolean }) 
       renderLabels: effectiveRenderLabels,
 
       nodeReducer: (node, data) => {
+        // Legend type filter. Sigma also drops every edge with a hidden
+        // endpoint (edge programs skip them), so no edge-side check is needed.
+        if (filterActive && data.entityType !== undefined && hiddenEntityTypes.has(data.entityType)) {
+          return { ...data, hidden: true }
+        }
+        // Filter only: leave every visible node exactly as the null reducer would.
+        if (!highlightActive) return data
+
         const newData: NodeType & { labelColor?: string; borderColor?: string } = {
           ...data,
           highlighted: false,
@@ -456,7 +468,8 @@ const GraphControl = ({ disableHoverEffect }: { disableHoverEffect?: boolean }) 
         return newData
       },
 
-      edgeReducer: (edge, data) => {
+      // Filter only: no edge reducer, so visible edges keep their own colors.
+      edgeReducer: !highlightActive ? null : (edge, data) => {
         const newData = { ...data, hidden: false, labelColor, color: edgeColor }
 
         if (focusedNodeValid) {
@@ -491,6 +504,7 @@ const GraphControl = ({ disableHoverEffect }: { disableHoverEffect?: boolean }) 
     disableHoverEffect,
     isDarkTheme,
     hideUnselectedEdges,
+    hiddenEntityTypes,
     effectiveEdgeEvents,
     renderEdgeLabels,
     renderLabels

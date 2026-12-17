@@ -228,6 +228,14 @@
       "description": "現在のシステムステータスと接続情報を表示"
     },
     "legend": "凡例",
+    "legendFilter": {
+      "showAll": "すべて表示",
+      "only": "のみ",
+      "showOnly": "{{type}} のみ表示",
+      "nodesShown": "{{total}} 件中 {{shown}} 件のノードを表示",
+      "hint": "種類をクリックするとそのノードを非表示/表示します",
+      "hiddenTypes": "非表示の種類: {{count}}"
+    },
     "nodeTypes": {
       "person": "人物",
       "location": "場所",

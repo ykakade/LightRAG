@@ -9,7 +9,7 @@ import { queryGraphs } from '@/api/lightrag'
 import { useBackendState } from '@/stores/state'
 import { useSettingsStore } from '@/stores/settings'
 
-import { resolveNodeColor, DEFAULT_NODE_COLOR } from '@/utils/graphColor'
+import { resolveNodeColor, entityTypeKey, DEFAULT_NODE_COLOR } from '@/utils/graphColor'
 import { hasEdgeSafe, addUndirectedEdgeSafe } from '@/utils/graphEdgeSafety'
 
 // Every node gets this border (the node-border program reads `borderColor`).
@@ -137,6 +137,9 @@ export type NodeType = {
   label: string
   size: number
   color: string
+  // entityTypeKey() of the node's entity_type: the Legend row it belongs to,
+  // which the Legend's type filter hides or shows.
+  entityType?: string
   highlighted?: boolean
 }
 export type EdgeType = {
@@ -270,6 +273,7 @@ const createSigmaGraph = async (rawGraph: RawGraph | null): Promise<UndirectedGr
     graph.addNode(rawNode.id, {
       label: safeNodeLabel(rawNode.labels, rawNode.id),
       color: rawNode.color,
+      entityType: entityTypeKey(rawNode.properties?.entity_type),
       x,
       y,
       size: rawNode.size,
@@ -976,6 +980,7 @@ const useLightrangeGraph = () => {
           sigmaGraph.addNode(nodeId, {
             label: safeNodeLabel(newNode.labels, nodeId),
             color: newNode.color,
+            entityType: entityTypeKey(newNode.properties?.entity_type),
             x: x,
             y: y,
             size: nodeSize,

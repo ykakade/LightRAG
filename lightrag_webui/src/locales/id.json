@@ -228,6 +228,14 @@
       "description": "Lihat status sistem dan informasi koneksi saat ini"
     },
     "legend": "Legenda",
+    "legendFilter": {
+      "showAll": "Tampilkan semua",
+      "only": "Hanya",
+      "showOnly": "Tampilkan hanya {{type}}",
+      "nodesShown": "{{shown}} dari {{total}} simpul ditampilkan",
+      "hint": "Klik sebuah tipe untuk menyembunyikan atau menampilkan simpulnya",
+      "hiddenTypes": "Tipe tersembunyi: {{count}}"
+    },
     "nodeTypes": {
       "person": "Orang",
       "location": "Lokasi",

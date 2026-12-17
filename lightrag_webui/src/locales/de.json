@@ -228,6 +228,14 @@
       "description": "Aktuellen Systemstatus und Verbindungsinformationen anzeigen"
     },
     "legend": "Legende",
+    "legendFilter": {
+      "showAll": "Alle anzeigen",
+      "only": "Nur",
+      "showOnly": "Nur {{type}} anzeigen",
+      "nodesShown": "{{shown}} von {{total}} Knoten angezeigt",
+      "hint": "Typ anklicken, um seine Knoten aus- oder einzublenden",
+      "hiddenTypes": "Ausgeblendete Typen: {{count}}"
+    },
     "nodeTypes": {
       "person": "Person",
       "location": "Ort",

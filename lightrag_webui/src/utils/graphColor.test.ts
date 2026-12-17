@@ -1,7 +1,7 @@
 /// <reference types="bun" />
 import { describe, expect, test } from 'bun:test'
 
-import { resolveNodeColor } from '@/utils/graphColor'
+import { entityTypeKey, resolveNodeColor } from '@/utils/graphColor'
 import ar from '@/locales/ar.json'
 import de from '@/locales/de.json'
 import en from '@/locales/en.json'
@@ -101,6 +101,22 @@ describe('resolveNodeColor — non-string entity types (1b)', () => {
       assertSafe(value)
     })
   }
+})
+
+describe('entityTypeKey', () => {
+  // The Legend's type filter matches a node's entityTypeKey against the keys of
+  // the type-color map, so the two must agree for every kind of input.
+  test.each([
+    ['a standard type', 'Person', 'person'],
+    ['a synonym', 'company', 'organization'],
+    ['a padded synonym', ' Equipment ', 'artifact'],
+    ['a novel type', 'Quokka', 'quokka'],
+    ['an empty type', '', 'unknown'],
+    ['a non-string type', 42, 'unknown']
+  ] as const)('%s is keyed like its color', (_case, nodeType, expected) => {
+    expect(entityTypeKey(nodeType)).toBe(expected)
+    expect(Array.from(resolveNodeColor(nodeType, undefined).map.keys())).toEqual([expected])
+  })
 })
 
 describe('legend labels — graphPanel.nodeTypes', () => {

@@ -228,6 +228,14 @@
       "description": "현재 시스템 상태 및 연결 정보 보기"
     },
     "legend": "범례",
+    "legendFilter": {
+      "showAll": "모두 표시",
+      "only": "만",
+      "showOnly": "{{type}}만 표시",
+      "nodesShown": "노드 {{total}}개 중 {{shown}}개 표시",
+      "hint": "유형을 클릭하면 해당 노드를 숨기거나 표시합니다",
+      "hiddenTypes": "숨긴 유형: {{count}}"
+    },
     "nodeTypes": {
       "person": "사람",
       "location": "장소",
