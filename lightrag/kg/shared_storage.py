@@ -967,6 +967,39 @@ class KeyedUnifiedLock:
             str, int
         ] = {}  # local keyed locks referenced count
 
+        # Local tasks only. Track the requested key, not a snapshot of its
+        # owner: a queued waiter can see several handoffs before it runs.
+        self._owners: dict[str, asyncio.Task] = {}
+        self._waiting: dict[asyncio.Task, str] = {}
+
+    async def _acquire(self, combined_key: str, lock: UnifiedLock) -> None:
+        """Reject a cycle before suspending the task that would close it."""
+        task = asyncio.current_task()
+        if task is None:
+            await lock.__aenter__()
+            return
+
+        # Each task can wait on at most one key. Follow only this chain,
+        # synchronously, so no other task can change it during the check.
+        owner = self._owners.get(combined_key)
+        length = 1
+        while owner is not None:
+            if owner is task:
+                raise RuntimeError(f"keyed lock deadlock involving {length} task(s)")
+            requested = self._waiting.get(owner)
+            if requested is None:
+                break
+            owner = self._owners.get(requested)
+            length += 1
+
+        # Even an apparently free key can have a waiter ahead of us.
+        self._waiting[task] = combined_key
+        try:
+            await lock.__aenter__()
+        finally:
+            del self._waiting[task]
+        self._owners[combined_key] = task
+
     def __call__(
         self, namespace: str, keys: list[str], *, enable_logging: Optional[bool] = None
     ):
@@ -1184,7 +1217,9 @@ class _KeyedLockContext:
                     # Use try-finally to ensure state is updated atomically
                     lock_acquired = False
                     try:
-                        await lock.__aenter__()
+                        await self._parent._acquire(
+                            _get_combined_key(self._namespace, key), lock
+                        )
                         lock_acquired = True  # Lock successfully acquired
                     finally:
                         if lock_acquired:
@@ -1216,8 +1251,17 @@ class _KeyedLockContext:
             # Critical: if any exception occurs (including CancelledError) during lock acquisition,
             # we must rollback all already acquired locks to prevent lock leaks
             # Use shield to ensure rollback completes
+            self._detach_owners()
             await asyncio.shield(self._rollback_acquired_locks())
             raise
+
+    def _detach_owners(self) -> None:
+        # Once release is handed to shielded cleanup, progress no longer
+        # depends on the original task. A failed entry belongs to someone else.
+        for entry in self._ul:
+            if entry["entered"]:
+                combined_key = _get_combined_key(self._namespace, entry["key"])
+                self._parent._owners.pop(combined_key, None)
 
     async def _rollback_acquired_locks(self):
         """Rollback all acquired locks in case of exception during __aenter__"""
@@ -1301,6 +1345,7 @@ class _KeyedLockContext:
         # (cleared here) and skip releasing the underlying locks, deadlocking
         # every future acquirer. Iterating a stable snapshot keeps the deferred
         # release correct.
+        self._detach_owners()
         entries = list(self._ul)
         self._ul = None
 
@@ -1442,7 +1487,12 @@ def get_internal_lock(enable_logging: bool = False) -> UnifiedLock:
 def get_storage_keyed_lock(
     keys: str | list[str], namespace: str = "default", enable_logging: bool = False
 ) -> _KeyedLockContext:
-    """Return unified storage keyed lock for ensuring atomic operations across different namespaces"""
+    """Lock the distinct keys in sorted order within a namespace.
+
+    A nested acquisition that closes a cycle of keyed locks among asyncio
+    tasks in this worker raises RuntimeError. Dependencies through other
+    workers, child-task joins or unrelated locks are invisible to this check.
+    """
     global _storage_keyed_lock
     if _storage_keyed_lock is None:
         raise RuntimeError("Shared-Data is not initialized")

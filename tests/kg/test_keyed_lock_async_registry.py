@@ -151,6 +151,7 @@ async def test_cancelled_waiter_rolls_back_reference_without_deleting_entry():
             with pytest.raises(asyncio.CancelledError):
                 await wtask
 
+            assert wtask not in keyed._waiting
             # Rollback decremented the waiter's reference only; the holder's
             # entry is intact and is the very same asyncio.Lock object.
             assert keyed._async_lock_count[combined] == 1
@@ -301,5 +302,46 @@ async def test_duplicate_keys_acquire_once_instead_of_self_deadlocking():
 
         assert combined not in keyed._async_lock
         assert combined not in keyed._async_lock_count
+    finally:
+        finalize_share_data()
+
+
+@pytest.mark.parametrize("size", [1, 2, 3], ids=["recursive", "pair", "chain"])
+async def test_nested_keyed_lock_cycle_rolls_back_only_the_inner_request(size):
+    """Close a chain of nested acquisitions, including direct recursion."""
+    finalize_share_data()
+    initialize_share_data(1)
+    try:
+        keys = [f"node-{i}" for i in range(size)]
+        completed = []
+
+        async def worker(i, queued):
+            async with get_storage_keyed_lock(keys[i]):
+                queued.set()
+                async with get_storage_keyed_lock(keys[i - 1]):
+                    completed.append(i)
+
+        async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+            async with get_storage_keyed_lock(keys[0]):
+                # Each worker runs until it blocks on its predecessor.
+                for i in range(1, size):
+                    queued = asyncio.Event()
+                    group.create_task(worker(i, queued))
+                    await queued.wait()
+
+                # "first" sorts before the key closing the cycle. Roll it
+                # back while the outer lock still blocks the whole chain.
+                with pytest.raises(
+                    RuntimeError, match=f"keyed lock deadlock involving {size} "
+                ):
+                    async with get_storage_keyed_lock(["first", keys[-1]]):
+                        pytest.fail("entered a cyclic critical section")
+                assert get_keyed_lock_status()["total_async_locks"] == size
+                assert completed == []
+
+        assert completed == list(range(1, size))
+        assert get_keyed_lock_status()["total_async_locks"] == 0
+        assert not _registry()._waiting
+        assert not _registry()._owners
     finally:
         finalize_share_data()

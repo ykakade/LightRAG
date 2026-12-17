@@ -703,7 +703,9 @@ async def test_the_two_409_bodies_are_distinguishable_by_leading_phrase(
 
     async with get_storage_keyed_lock(["admin"], namespace="ws1:GraphAdmin"):
         with pytest.raises(AdminWriteGateRefusedError) as lock_refusal:
-            await rag.acreate_entity("New", {"description": "d"})
+            # A peer competes from a different task. Inline acquisition would
+            # exercise recursive locking instead of the admin timeout.
+            await asyncio.create_task(rag.acreate_entity("New", {"description": "d"}))
 
     assert lock_refusal.value.fence == "admin_lock"
     assert lock_refusal.value.recovery_required is False
