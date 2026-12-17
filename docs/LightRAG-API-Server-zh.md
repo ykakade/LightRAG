@@ -1178,6 +1178,23 @@ OpenSearch 存储已被标记为废弃，计划在 LightRAG 2.0 中正式移除�
 | `--embedding-binding` | `ollama` | Embedding 绑定类型（`lollms`、`ollama`、`openai`、`azure_openai`、`bedrock`、`jina`、`gemini`、`voyageai`） |
 | `--rerank-binding` | `null` | Rerank 绑定类型（`null`、`cohere`、`jina`、`aliyun`） |
 
+### JSON 服务器日志
+
+在环境变量或 `.env` 中设置 `LIGHTRAG_LOG_FORMAT=json`，然后重启
+`lightrag-server` 或 `lightrag-gunicorn`。默认值为 `text`，其他值会导致启动失败。
+控制台和轮转日志文件中的每条记录各占一行 JSON，多行异常堆栈也保存在同一行。
+直接打印到终端的启动横幅仍为纯文本。切换格式后，`lightrag.log` 中已有的记录保留原格式。
+
+每条记录包含 `timestamp`（UTC）、`level`、`logger`、`pid` 和 `message`。
+Uvicorn 访问记录还包含 `method`、去掉查询字符串的 `path`、`status`、`http_version` 和 `client`。
+异常堆栈保存在 `exception` 中。将下方的 ID 替换为客户端收到的错误 ID，即可查找对应记录。
+
+```sh
+jq -R 'fromjson? | select(.error_id == "ac82d7e6b913")' lightrag.log
+```
+
+请限制日志访问权限。路径、客户端地址、应用消息和异常可能包含敏感数据。
+
 ### Reranking 配置
 
 Reranking 查询召回的块可以显著提高检索质量，它通过基于优化的相关性评分模型对文档重新排序。LightRAG 目前支持以下 rerank 提供商：

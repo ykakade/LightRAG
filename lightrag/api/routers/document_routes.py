@@ -6716,7 +6716,8 @@ def create_document_routes(
                 error_id = new_error_id()
                 logger.error(
                     f"/documents/clear completed with errors "
-                    f"[error_id={error_id}]: {'; '.join(errors)}"
+                    f"[error_id={error_id}]: {'; '.join(errors)}",
+                    extra={"error_id": error_id},
                 )
                 final_message = (
                     f"Cleared documents with some errors. Deleted "

@@ -607,6 +607,7 @@ def setup_logger(
     add_filter: bool = False,
     log_file_path: str | None = None,
     enable_file_logging: bool = True,
+    formatter: logging.Formatter | None = None,
 ):
     """Set up a logger with console and optionally file handlers
 
@@ -615,6 +616,7 @@ def setup_logger(
         level: Log level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
         add_filter: Whether to add LightragPathFilter to the logger
         log_file_path: Path to the log file. If None and file logging is enabled, defaults to lightrag.log in LOG_DIR or cwd
+        formatter: Optional shared override for both console and file output.
         enable_file_logging: Whether to enable logging to a file (defaults to True)
     """
     # Configure formatters
@@ -630,7 +632,7 @@ def setup_logger(
 
     # Add console handler with safe stream handling
     console_handler = SafeStreamHandler()
-    console_handler.setFormatter(simple_formatter)
+    console_handler.setFormatter(formatter or simple_formatter)
     console_handler.setLevel(level)
     logger_instance.addHandler(console_handler)
 
@@ -658,7 +660,7 @@ def setup_logger(
                 backupCount=log_backup_count,
                 encoding="utf-8",
             )
-            file_handler.setFormatter(detailed_formatter)
+            file_handler.setFormatter(formatter or detailed_formatter)
             file_handler.setLevel(level)
             logger_instance.addHandler(file_handler)
         except PermissionError as e:

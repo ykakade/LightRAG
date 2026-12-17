@@ -1241,6 +1241,27 @@ If you deployed with the setup wizard, run `make env-storage` again and choose P
 | `--embedding-binding` | `ollama` | Embedding binding type (`lollms`, `ollama`, `openai`, `azure_openai`, `bedrock`, `jina`, `gemini`, `voyageai`) |
 | `--rerank-binding` | `null` | Rerank binding type (`null`, `cohere`, `jina`, `aliyun`) |
 
+### JSON server logs
+
+Set `LIGHTRAG_LOG_FORMAT=json` in the environment or `.env` and restart
+`lightrag-server` or `lightrag-gunicorn`. The default is `text`. Other
+values fail at startup. Console and rotating file handlers write one JSON
+object per record, including multiline tracebacks. Startup banners printed
+directly to the terminal remain plain text. When switching formats, existing
+lines in `lightrag.log` keep their original format.
+
+Each record includes `timestamp` (UTC), `level`, `logger`, `pid` and `message`.
+Uvicorn access records also include `method`, `path` without the query string,
+`status`, `http_version` and `client`. A traceback appears in `exception`.
+To find the record for an error ID returned to a client, substitute that ID below.
+
+```sh
+jq -R 'fromjson? | select(.error_id == "ac82d7e6b913")' lightrag.log
+```
+
+Restrict access to the logs. Paths, client addresses, application messages
+and exceptions can contain sensitive data.
+
 ### Reranking Configuration
 
 Reranking query-recalled chunks can significantly enhance retrieval quality by re-ordering documents based on an optimized relevance scoring model. LightRAG currently supports the following rerank providers:

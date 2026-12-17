@@ -77,7 +77,8 @@ def internal_server_error(exc: Exception) -> HTTPException:
     """
     error_id = new_error_id()
     logger.error(
-        f"Returning HTTP 500 to client [error_id={error_id}] ({type(exc).__name__})"
+        f"Returning HTTP 500 to client [error_id={error_id}] ({type(exc).__name__})",
+        extra={"error_id": error_id},
     )
     return HTTPException(
         status_code=500,
@@ -111,6 +112,7 @@ def stream_error_message(exc: BaseException, context: str) -> str:
     error_id = new_error_id()
     logger.error(
         f"{context} [error_id={error_id}] ({type(exc).__name__}): {exc}",
+        extra={"error_id": error_id},
         exc_info=exc,
     )
     return f"{_INTERNAL_SERVER_ERROR_MESSAGE} (error_id: {error_id})"

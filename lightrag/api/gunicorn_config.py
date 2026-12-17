@@ -1,6 +1,7 @@
 # gunicorn_config.py
 import os
 import logging
+from lightrag.api.log_format import JsonLogFormatter, json_logs_enabled
 from lightrag.kg.shared_storage import finalize_share_data
 from lightrag.utils import setup_logger, get_env_value
 from lightrag.constants import (
@@ -49,11 +50,14 @@ worker_class = "lightrag.api.gunicorn_worker.LightRAGUvicornWorker"
 errorlog = os.getenv("ERROR_LOG", log_file_path)  # Default write to lightrag.log
 accesslog = os.getenv("ACCESS_LOG", log_file_path)  # Default write to lightrag.log
 
+_use_json = json_logs_enabled()
 logconfig_dict = {
     "version": 1,
     "disable_existing_loggers": False,
     "formatters": {
-        "standard": {"format": "%(asctime)s [%(levelname)s] %(name)s: %(message)s"},
+        "standard": {"()": JsonLogFormatter}
+        if _use_json
+        else {"format": "%(asctime)s [%(levelname)s] %(name)s: %(message)s"},
     },
     "handlers": {
         "console": {
@@ -270,16 +274,19 @@ def post_fork(server, worker):
     """
     # Set up main loggers
     log_level = loglevel.upper() if loglevel else "INFO"
-    setup_logger("uvicorn", log_level, add_filter=False, log_file_path=log_file_path)
-    setup_logger(
-        "uvicorn.access", log_level, add_filter=True, log_file_path=log_file_path
+    formatter = JsonLogFormatter() if _use_json else None
+    names = ["uvicorn", "uvicorn.access", "lightrag"]
+    names.extend(
+        name for name in logging.root.manager.loggerDict if name.startswith("lightrag.")
     )
-    setup_logger("lightrag", log_level, add_filter=True, log_file_path=log_file_path)
-
-    # Set up lightrag submodule loggers
-    for name in logging.root.manager.loggerDict:
-        if name.startswith("lightrag."):
-            setup_logger(name, log_level, add_filter=True, log_file_path=log_file_path)
+    for name in names:
+        setup_logger(
+            name,
+            log_level,
+            add_filter=name != "uvicorn",
+            log_file_path=log_file_path,
+            formatter=formatter,
+        )
 
     # Disable uvicorn.error logger
     uvicorn_error_logger = logging.getLogger("uvicorn.error")

@@ -37,6 +37,7 @@ from lightrag.api.utils_api import (
     check_env_file,
     internal_server_error,
 )
+from lightrag.api.log_format import JsonLogFormatter, json_logs_enabled
 from lightrag.api.admission_middleware import AdmissionMiddleware
 from lightrag.api.startup_errors import StartupErrorMiddleware
 from lightrag.api.body_limit_middleware import BodyLimitMiddleware, resolve_body_limits
@@ -1861,6 +1862,7 @@ def create_app(args):
         logger.error(
             f"Unhandled exception [error_id={error_id}] on "
             f"{request.method} {request.url.path}",
+            extra={"error_id": error_id},
             exc_info=True,
         )
         return JSONResponse(
@@ -3497,6 +3499,8 @@ def get_application(args=None):
 def configure_logging():
     """Configure logging for uvicorn startup"""
 
+    use_json = json_logs_enabled()
+
     # Reset any existing handlers to ensure clean configuration
     for logger_name in ["uvicorn", "uvicorn.access", "uvicorn.error", "lightrag"]:
         logger = logging.getLogger(logger_name)
@@ -3519,14 +3523,18 @@ def configure_logging():
             "version": 1,
             "disable_existing_loggers": False,
             "formatters": {
-                "default": {
+                "default": {"()": JsonLogFormatter}
+                if use_json
+                else {
                     # Console only: highlights startup refusals on a terminal.
                     # The file handler keeps "detailed", so no escape reaches
                     # the log file.
                     "class": "lightrag.api.startup_errors.ConsoleFormatter",
                     "format": "%(levelname)s: %(message)s",
                 },
-                "detailed": {
+                "detailed": {"()": JsonLogFormatter}
+                if use_json
+                else {
                     "format": "%(asctime)s - %(name)s - %(levelname)s - %(message)s",
                 },
             },
