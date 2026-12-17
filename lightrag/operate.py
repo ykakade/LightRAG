@@ -1418,7 +1418,9 @@ async def rebuild_knowledge_from_chunks(
         # Cached rows hold the raw LLM output, from before the validator ran
         # (it runs after the cache write), so they get the same hook and the
         # same core-generated multimodal records as a fresh extraction. A hook
-        # failure fails the rebuild, which is retryable.
+        # failure fails the rebuild, which is retryable. Endpoint names are
+        # matched first, as extract_entities matches them.
+        _match_endpoint_case(nodes, edges)
         if kg_extraction_validator is not None:
             nodes, edges = await _apply_kg_extraction_validator(
                 kg_extraction_validator, chunk_id, chunk_data, nodes, edges
@@ -1813,6 +1815,73 @@ def _align_edge_to_held(
                 for record in records
             ]
     return edge_key, records
+
+
+def _match_endpoint_case(
+    nodes: dict[str, list[dict]],
+    edges: dict[tuple[str, str], list[dict]],
+) -> int:
+    """Name relation endpoints as the chunk's own entities when only case differs.
+
+    One extraction often names an entity ``OpenAI`` and a relation endpoint
+    ``openai``. Graph names are case-sensitive, so the merge would create an
+    ``UNKNOWN`` placeholder node for ``openai`` beside the real entity. This
+    rewrites, in place, an endpoint that is not an entity of this chunk but
+    equals exactly one of them after ``str.casefold``. An endpoint that matches
+    no entity, or two entities that differ only in case, is left as written.
+
+    Only the chunk's own records are compared, so the result depends on the
+    extraction output alone: ``extract_entities`` and the deletion rebuild both
+    call this on a chunk's folded records (initial plus gleaning) and produce
+    the same names. It only merges names that used to differ, the direction the
+    entity name normalization contract allows.
+
+    A rewritten relation that then names one entity at both ends is dropped,
+    as the merge would drop it. One that now equals a relation already held,
+    in either direction, is folded into it, and the longer description wins
+    as in :func:`_merge_chunk_records`. Returns the number of endpoints
+    rewritten.
+    """
+    if not nodes or not edges:
+        return 0
+    by_folded: dict[str, list[str]] = defaultdict(list)
+    for name in nodes:
+        by_folded[name.casefold()].append(name)
+
+    def _resolve(name: str) -> str:
+        if name in nodes:
+            return name
+        matches = by_folded.get(name.casefold())
+        return matches[0] if matches and len(matches) == 1 else name
+
+    rewrites: list[tuple[tuple[str, str], tuple[str, str]]] = []
+    for key in edges:
+        new_key = (_resolve(key[0]), _resolve(key[1]))
+        if new_key != key:
+            rewrites.append((key, new_key))
+    if not rewrites:
+        return 0
+
+    rewritten = 0
+    for old_key, new_key in rewrites:
+        records = edges.pop(old_key, None)
+        rewritten += (old_key[0] != new_key[0]) + (old_key[1] != new_key[1])
+        if not records or new_key[0] == new_key[1]:
+            continue
+        held_key = new_key
+        if new_key not in edges and (new_key[1], new_key[0]) in edges:
+            held_key = (new_key[1], new_key[0])
+        records = [
+            {**record, "src_id": held_key[0], "tgt_id": held_key[1]}
+            for record in records
+        ]
+        existing = edges.get(held_key)
+        if existing and len(existing[0].get("description", "") or "") >= len(
+            records[0].get("description", "") or ""
+        ):
+            continue
+        edges[held_key] = records
+    return rewritten
 
 
 def _merge_chunk_records(
@@ -5079,6 +5148,14 @@ async def extract_entities(
                     # New edge from gleaning stage
                     maybe_edges[edge_key] = list(glean_edge_list)
                 await _cooperative_yield(i, every=8)
+
+        # Before the validator, as the rebuild does in _finish_cached_chunk.
+        matched = _match_endpoint_case(maybe_nodes, maybe_edges)
+        if matched:
+            logger.debug(
+                f"Chunk {chunk_key}: named {matched} relation endpoint(s) as "
+                "the chunk's entities (case-only difference)"
+            )
 
         # No end-of-chunk cache-key attach here, by design. Each extract cache
         # row is attached to this chunk BEFORE it is written, inside
