@@ -298,8 +298,60 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
         yield row
 
 
+def _pptx_chart_points(points) -> dict[int, str]:
+    """Index only stored points. A duplicate index makes that point ambiguous."""
+    from pptx.oxml.ns import qn
+
+    value_tag = qn("c:v")
+    result: dict[int, str] = {}
+    for point in points:
+        raw = point.get("idx", "").strip()
+        if not raw:
+            continue
+        raw = raw.lstrip("0") or "0"
+        if not re.fullmatch(r"[0-9]{1,10}", raw):
+            continue
+        index = int(raw)
+        if index > 0xFFFFFFFF:
+            continue
+        result[index] = "" if index in result else point.findtext(value_tag, "")
+    return result
+
+
+def _pptx_chart_rows(chart) -> Iterator[str]:
+    """Pair single-level categories with values by point index within each series.
+
+    Read literals and cached references only. Blank cells can be absent from
+    either cache. Never allocate rows from ptCount or the largest index.
+    """
+    for series in chart.element.xpath("c:chart/c:plotArea/*/c:ser"):
+        labels = _pptx_chart_points(
+            series.xpath(
+                "c:cat/c:strRef/c:strCache/c:pt | c:cat/c:strLit/c:pt | "
+                "c:cat/c:numRef/c:numCache/c:pt | c:cat/c:numLit/c:pt"
+            )
+        )
+        if not labels:
+            continue
+        values = _pptx_chart_points(
+            series.xpath("c:val/c:numRef/c:numCache/c:pt | c:val/c:numLit/c:pt")
+        )
+        first = True
+        for index in sorted(labels.keys() & values.keys()):
+            label, value = labels[index], values[index]
+            if not label.strip() or not value.strip():
+                continue
+            if first:
+                name = series.xpath(
+                    "string(c:tx/c:v | c:tx/c:strRef/c:strCache/c:pt/c:v)"
+                )
+                yield "Category\t" + _escape_table_cell(name or "Value") + "\n"
+                first = False
+            yield _escape_table_cell(label) + "\t" + _escape_table_cell(value) + "\n"
+
+
 def _extract_pptx(file_bytes: bytes) -> str:
-    """Extract slide text, including tables and stored chart titles, in shape order.
+    """Extract slide text, including tables and cached chart data, in shape order.
 
     A table yields one line per row that has text, its cells joined by tabs
     and escaped by :func:`_escape_table_cell`. A merged cell keeps its text in
@@ -311,7 +363,7 @@ def _extract_pptx(file_bytes: bytes) -> str:
 
     Read a chart title from its rich text or cached cell value. Do not open
     the source workbook or infer a title from the series data. Repeated
-    references to one chart count toward a document-wide title expansion limit.
+    references to one chart count toward a document-wide chart text limit.
     A chart frame that does not resolve to a chart part (no relationship, an
     external or non-chart target) contributes no text, as before charts were
     read: PowerPoint repairs such a frame rather than refusing the deck.
@@ -322,23 +374,23 @@ def _extract_pptx(file_bytes: bytes) -> str:
     from pptx.shapes.group import GroupShape
     from pptx.shapes.shapetree import GroupShapes, SlideShapes
 
-    from lightrag.constants import PPTX_MAX_REPEATED_CHART_TITLE_CHARS
+    from lightrag.constants import PPTX_MAX_REPEATED_CHART_CHARS
 
     pptx_file = BytesIO(file_bytes)
     prs = Presentation(pptx_file)
-    title_lines: dict[ChartPart, str] = {}
-    remaining = PPTX_MAX_REPEATED_CHART_TITLE_CHARS
+    chart_texts: dict[ChartPart, str] = {}
+    remaining = PPTX_MAX_REPEATED_CHART_CHARS
 
-    def chart_title_line(part: ChartPart) -> str:
+    def chart_text(part: ChartPart) -> str:
         nonlocal remaining
-        if part in title_lines:
-            line = title_lines[part]
-            remaining -= len(line)
+        if part in chart_texts:
+            block = chart_texts[part]
+            remaining -= len(block)
             if remaining < 0:
                 raise LegacyExtractionError(
-                    "PPTX repeated chart titles exceed the text limit"
+                    "PPTX repeated chart contents exceed the text limit"
                 )
-            return line
+            return block
 
         text = ""
         if part.chart.has_title:
@@ -347,9 +399,10 @@ def _extract_pptx(file_bytes: bytes) -> str:
                 text = title.text_frame.text
             else:
                 text = title.element.xpath("string(c:tx/c:strRef/c:strCache/c:pt/c:v)")
-        line = text.replace("\v", "\n") + "\n" if text else ""
-        title_lines[part] = line
-        return line
+        heading = text.replace("\v", "\n") + "\n" if text else ""
+        block = heading + "".join(_pptx_chart_rows(part.chart))
+        chart_texts[part] = block
+        return block
 
     def iter_text(shapes: SlideShapes | GroupShapes) -> Iterator[str]:
         for shape in shapes:
@@ -373,7 +426,7 @@ def _extract_pptx(file_bytes: bytes) -> str:
                 except (KeyError, ValueError, InvalidXmlError):
                     continue
                 if isinstance(part, ChartPart):
-                    yield chart_title_line(part)
+                    yield chart_text(part)
             elif hasattr(shape, "text"):
                 # python-pptx reads a soft break (Shift+Enter) as "\v", which
                 # the pipeline's sanitizer deletes, gluing the words together.

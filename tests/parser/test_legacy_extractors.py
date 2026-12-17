@@ -505,7 +505,7 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
 
 
 @pytest.mark.offline
-def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
+def test_extract_text_pptx_reads_tables_and_charts_in_shape_order():
     presentation = Presentation()
     slide = presentation.slides.add_slide(presentation.slide_layouts[6])
     slide.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "Heading"
@@ -528,18 +528,44 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
     ).table
     empty_table.cell(0, 0).text = ""
 
-    chart_data = CategoryChartData()
-    chart_data.categories = ["Projected units"]
-    chart_data.add_series("Units", [12])
-
     def add_chart():
         return slide.shapes.add_chart(
             XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, Inches(2), Inches(1), chart_data
         ).chart
 
-    add_chart()  # A chart without a title contributes no line.
-    add_chart().chart_title.text_frame.text = "Units sold\vQuarterly"
-    linked = add_chart().chart_title
+    # A sparse cache must not shift March into February or expand ptCount.
+    chart_data = CategoryChartData()
+    chart_data.categories = ["Jan", "Feb", "Mar"]
+    chart_data.add_series("Units", [12, None, 18])
+    chart_data.add_series("Returns", [0, 2, 1])
+    untitled = add_chart()
+    untitled.element.xpath(".//c:val/c:numRef/c:numCache/c:ptCount")[0].set(
+        "val", "4294967295"
+    )
+
+    chart_data = CategoryChartData()
+    chart_data.categories = ["Projected units", "Ambiguous"]
+    chart_data.add_series("Units", [12, 3])
+    literal = add_chart()
+    literal.chart_title.text_frame.text = "Units sold\vQuarterly"
+    # Inline points can arrive out of order. Ignore ambiguous and invalid keys.
+    series = literal.element.xpath(".//c:ser")[0]
+    series.replace(
+        series.xpath("c:val")[0],
+        parse_xml(
+            '<c:val xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+            '<c:numLit><c:ptCount val="4"/>'
+            '<c:pt idx="1"><c:v>2</c:v></c:pt>'
+            '<c:pt idx="0"><c:v>12</c:v></c:pt>'
+            '<c:pt idx="1"><c:v>3</c:v></c:pt>'
+            '<c:pt idx="bad"><c:v>4</c:v></c:pt></c:numLit></c:val>'
+        ),
+    )
+    # Without a value cache the linked title still survives on its own.
+    chart = add_chart()
+    cache = chart.element.xpath(".//c:val/c:numRef/c:numCache")[0]
+    cache.getparent().remove(cache)
+    linked = chart.chart_title
     linked.element.insert(
         0,
         parse_xml(
@@ -575,12 +601,15 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
         "Heading\n"
         "Metric\t\tNotes\n"
         "Latency\t12&emsp;&emsp;ms\tp95<br>p99<br>tail\\\\ref\n"
-        "Units sold\nQuarterly\nProjected units\nFooter\n"
+        "Category\tUnits\nJan\t12\nMar\t18\n"
+        "Category\tReturns\nJan\t0\nFeb\t2\nMar\t1\n"
+        "Units sold\nQuarterly\nCategory\tUnits\nProjected units\t12\n"
+        "Projected units\nFooter\n"
     )
 
 
 @pytest.mark.offline
-def test_extract_text_pptx_counts_repeated_chart_titles_across_slides(monkeypatch):
+def test_extract_text_pptx_counts_repeated_chart_text_across_slides(monkeypatch):
     def deck_bytes(references: int) -> bytes:
         deck = Presentation()
         first = deck.slides.add_slide(deck.slide_layouts[6])
@@ -602,12 +631,11 @@ def test_extract_text_pptx_counts_repeated_chart_titles_across_slides(monkeypatc
         deck.save(stream)
         return stream.getvalue()
 
-    # The first title is paid for by its XML; only the repeats count.
-    monkeypatch.setattr(
-        "lightrag.constants.PPTX_MAX_REPEATED_CHART_TITLE_CHARS", len("Sales\n")
-    )
-    assert extract_text(deck_bytes(2), "pptx") == "Sales\nSales\n"
-    with pytest.raises(LegacyExtractionError, match="repeated chart titles"):
+    # The first chart is paid for by its XML; only the repeats count.
+    chart = "Sales\nCategory\tOrders\nMay\t12\n"
+    monkeypatch.setattr("lightrag.constants.PPTX_MAX_REPEATED_CHART_CHARS", len(chart))
+    assert extract_text(deck_bytes(2), "pptx") == chart * 2
+    with pytest.raises(LegacyExtractionError, match="repeated chart contents"):
         extract_text(deck_bytes(3), "pptx")
 
 
