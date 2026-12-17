@@ -932,55 +932,52 @@ class RedisKVStorage(BaseKVStorage):
                 return {"status": "error", "message": str(e)}
 
     async def _migrate_legacy_cache_structure(self):
-        """Migrate legacy nested cache structure to flattened structure for Redis
-
-        Redis already stores data in a flattened way, but we need to check for
-        legacy keys that might contain nested JSON structures and migrate them.
-
-        Early exit if any flattened key is found (indicating migration already done).
-        """
+        """Skip migration as soon as any mode:cache_type:hash key is found."""
         from lightrag.utils import generate_cache_key
 
+        prefix = f"{self.final_namespace}:"
+        pattern = _scan_match(prefix)
         async with self._get_redis_connection() as redis:
-            # Get all keys for this namespace
-            keys = await redis.keys(_scan_match(f"{self.final_namespace}:"))
+            # SCAN can repeat keys and return empty pages with a live cursor.
+            # Defer all reads and writes until we know no later page vetoes
+            # migration. A legacy cache normally has just one key per mode.
+            modes: dict[str, str] = {}
+            cursor = 0
+            while True:
+                cursor, keys = await redis.scan(cursor, match=pattern, count=256)
+                for key in keys:
+                    mode = key[len(prefix) :]
+                    if mode.count(":") == 2:
+                        logger.debug(
+                            f"[{self.workspace}] Found flattened cache keys in {self.namespace}, skipping migration"
+                        )
+                        return
+                    modes[key] = mode
+                if cursor == 0:
+                    break
 
-            if not keys:
-                return
-
-            # Check if we have any flattened keys already - if so, skip migration
-            has_flattened_keys = False
+            # Legacy values can each contain many entries. Limit the number
+            # retrieved per round trip and keep the final write transactional.
             keys_to_migrate = []
-
-            for key in keys:
-                # Extract the ID part (after namespace:)
-                key_id = key[len(self.final_namespace) + 1 :]
-
-                # Check if already in flattened format (contains exactly 2 colons for mode:cache_type:hash)
-                if ":" in key_id and len(key_id.split(":")) == 3:
-                    has_flattened_keys = True
-                    break  # Early exit - migration already done
-
-                # Get the data to check if it's a legacy nested structure
-                data = await redis.get(key)
-                if data:
+            candidates = list(modes)
+            batch_size = 64
+            for start in range(0, len(candidates), batch_size):
+                batch = candidates[start : start + batch_size]
+                reads = redis.pipeline(transaction=False)
+                for key in batch:
+                    reads.get(key)
+                for key, data in zip(batch, await reads.execute()):
+                    if not data:
+                        continue
                     try:
                         parsed_data = json.loads(data)
-                        # Check if this looks like a legacy cache mode with nested structure
-                        if isinstance(parsed_data, dict) and all(
-                            isinstance(v, dict) and "return" in v
-                            for v in parsed_data.values()
-                        ):
-                            keys_to_migrate.append((key, key_id, parsed_data))
                     except json.JSONDecodeError:
                         continue
-
-            # If we found any flattened keys, assume migration is already done
-            if has_flattened_keys:
-                logger.debug(
-                    f"[{self.workspace}] Found flattened cache keys in {self.namespace}, skipping migration"
-                )
-                return
+                    if isinstance(parsed_data, dict) and all(
+                        isinstance(v, dict) and "return" in v
+                        for v in parsed_data.values()
+                    ):
+                        keys_to_migrate.append((key, modes[key], parsed_data))
 
             if not keys_to_migrate:
                 return

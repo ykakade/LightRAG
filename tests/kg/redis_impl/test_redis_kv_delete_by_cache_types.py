@@ -7,7 +7,8 @@ what ``DEL`` actually removed.
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+import json
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -99,3 +100,36 @@ async def test_only_matching_rows_in_this_workspace_are_deleted(
     assert remaining == set(_ROWS) - expected_gone
     other_remaining = {k for k in _ROWS if await other.get_by_id(k) is not None}
     assert other_remaining == set(_ROWS), "a sibling workspace was touched"
+
+
+@pytest.mark.parametrize("flattened", [True, False], ids=["mixed", "legacy"])
+async def test_cache_startup_checks_key_format_before_reading_values(fake, flattened):
+    prefix = "a*:_llm_response_cache:"
+    legacy = prefix + "default"
+    sibling = "ab:_llm_response_cache:mix:query:other"
+    fake.store[legacy] = json.dumps({"abc": {"return": "entity"}})
+    fake.store[sibling] = "{}"
+    if flattened:
+        fake.store[prefix + "mix:query:current"] = "{}"
+    fake.store[prefix + "unrelated"] = "invalid JSON"
+    before = fake.store.copy()
+
+    # Force one match per page. A current key on page two must stop the
+    # scan before page three, even when page one looked like a legacy mode.
+    scan = fake.scan
+
+    async def one_key(cursor, match, count):
+        return await scan(cursor, match=match, count=1)
+
+    fake.scan = AsyncMock(side_effect=one_key)
+    await _storage("a*:")
+
+    assert fake.scan.await_count == 2
+    if flattened:
+        assert fake.store == before
+        assert fake.command_counts["get"] == 0
+    else:
+        del before[legacy]
+        migrated = fake.store.pop(prefix + "default:extract:abc")
+        assert json.loads(migrated) == {"return": "entity"}
+        assert fake.store == before
