@@ -2,6 +2,7 @@ import asyncio
 import os
 from collections import deque
 from dataclasses import dataclass
+from heapq import nsmallest
 from operator import itemgetter
 from typing import ClassVar, final
 
@@ -1076,6 +1077,12 @@ class NetworkXStorage(BaseGraphStorage):
 
         # Return sorted list
         return sorted(list(labels))
+
+    async def _get_labels_after(self, after: str, limit: int) -> list[str]:
+        graph = await self._get_graph()
+        return nsmallest(
+            limit, (label for label in map(str, graph.nodes) if label > after)
+        )
 
     async def iter_labels(self, batch_size: int):
         """Yield node ids in bounded batches, read from the live graph.

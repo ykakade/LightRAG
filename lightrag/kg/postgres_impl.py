@@ -10011,6 +10011,27 @@ class PGGraphStorage(BaseGraphStorage):
                 labels.append(result["label"])
         return labels
 
+    async def _get_labels_after(self, after: str, limit: int) -> list[str]:
+        # Read plain text directly. The AGE record decoder interprets some
+        # literal label suffixes (e.g. "::vertex") as serialized graph data.
+        rows = await self.db.query(
+            f"""
+            WITH labels AS (
+                SELECT ag_catalog.agtype_access_operator(
+                    VARIADIC ARRAY[properties, '"entity_id"'::agtype]
+                )::text COLLATE "C" AS label
+                FROM {self.graph_name}.base
+            )
+            SELECT DISTINCT label FROM labels
+            WHERE label > $1 ORDER BY label LIMIT $2
+            """,
+            [after, limit],
+            multirows=True,
+            with_age=True,
+            graph_name=self.graph_name,
+        )
+        return [row["label"] for row in rows]
+
     async def iter_labels(self, batch_size: int):
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")

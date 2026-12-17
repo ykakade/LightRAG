@@ -932,25 +932,28 @@ class PGTableGraphStorage(BaseGraphStorage):
         )
         return sorted(r["id"] for r in rows)
 
+    async def _get_labels_after(self, after: str, limit: int) -> list[str]:
+        rows = await self._fetch(
+            """
+            SELECT id FROM lightrag_graph_nodes
+            WHERE workspace = $1 AND namespace = $2 AND id COLLATE "C" > $3
+            ORDER BY id COLLATE "C" ASC LIMIT $4
+            """,
+            self.workspace,
+            self.namespace,
+            after,
+            limit,
+        )
+        return [r["id"] for r in rows]
+
     async def iter_labels(self, batch_size: int):
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
         after = ""
         while True:
-            rows = await self._fetch(
-                """
-                SELECT id FROM lightrag_graph_nodes
-                WHERE workspace = $1 AND namespace = $2 AND id COLLATE "C" > $3
-                ORDER BY id COLLATE "C" ASC LIMIT $4
-                """,
-                self.workspace,
-                self.namespace,
-                after,
-                batch_size,
-            )
-            if not rows:
+            batch = await self._get_labels_after(after, batch_size)
+            if not batch:
                 break
-            batch = [r["id"] for r in rows]
             yield batch
             after = batch[-1]
 

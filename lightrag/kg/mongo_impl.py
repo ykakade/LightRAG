@@ -3142,6 +3142,16 @@ class MongoGraphStorage(BaseGraphStorage):
             labels.append(doc["_id"])
         return labels
 
+    async def _get_labels_after(self, after: str, limit: int) -> list[str]:
+        cursor = (
+            self.collection.find(
+                {"_id": {"$gt": after}}, {"_id": 1}, collation={"locale": "simple"}
+            )
+            .sort("_id", 1)
+            .limit(limit)
+        )
+        return [doc["_id"] async for doc in cursor]
+
     async def iter_labels(self, batch_size: int):
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")

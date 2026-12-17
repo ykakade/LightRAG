@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from lightrag.base import DeletionResult
 from lightrag.exceptions import (
     AdminWriteHoldExceededError,
+    StorageCapabilityError,
     PipelineReservationConflictError,
 )
 from lightrag.utils import logger
@@ -218,6 +219,13 @@ class RelationCreateRequest(BaseModel):
         return _require_nonempty_entity_name(entity_name)
 
 
+class GraphLabelPage(BaseModel):
+    labels: list[str]
+    next_after: str | None = Field(
+        description="Exclusive cursor, null on the last page"
+    )
+
+
 def create_graph_routes(rag, api_key: Optional[str] = None):
     # Fresh router per call. A module-level instance would accumulate
     # duplicate routes when the factory is invoked more than once in the
@@ -240,6 +248,29 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
         except Exception as e:
             logger.error(f"Error getting graph labels: {str(e)}")
             logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+
+    @router.get("/graph/label/page", dependencies=[Depends(combined_auth)])
+    async def get_graph_labels_page(
+        after: str = Query(
+            "",
+            description="Previous next_after, passed unchanged",
+            pattern=r"^[^\x00]*$",
+        ),
+        limit: int = Query(100, ge=1, le=1000),
+    ) -> GraphLabelPage:
+        """List entity names in ascending order. Pages reflect live graph changes."""
+        try:
+            labels, cursor = await rag.chunk_entity_relation_graph.get_labels_page(
+                after=after, limit=limit
+            )
+            return GraphLabelPage(labels=labels, next_after=cursor)
+        except StorageCapabilityError as e:
+            raise HTTPException(
+                status_code=501, detail="Label pagination unavailable"
+            ) from e
+        except Exception as e:
+            logger.exception("Error paging graph labels")
             raise internal_server_error(e)
 
     @router.get("/graph/label/popular", dependencies=[Depends(combined_auth)])

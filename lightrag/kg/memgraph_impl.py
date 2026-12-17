@@ -452,6 +452,26 @@ class MemgraphStorage(BaseGraphStorage):
                     )  # Ensure the result is consumed even on error
                 raise
 
+    async def _get_labels_after(self, after: str, limit: int) -> list[str]:
+        workspace_label = self._get_workspace_label()
+        async with self._driver.session(
+            database=self._DATABASE, default_access_mode="READ"
+        ) as session:
+            result = await session.run(
+                f"""
+                MATCH (n:`{workspace_label}`)
+                WHERE n.entity_id > $after
+                RETURN DISTINCT n.entity_id AS label
+                ORDER BY label LIMIT $limit
+                """,
+                after=after,
+                limit=limit,
+            )
+            try:
+                return [record["label"] async for record in result]
+            finally:
+                await result.consume()
+
     async def iter_labels(self, batch_size: int):
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")

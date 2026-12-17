@@ -5971,6 +5971,22 @@ class OpenSearchGraphStorage(BaseGraphStorage):
             logger.error(f"[{self.workspace}] Error getting all labels: {e}")
             raise
 
+    async def _get_labels_after(self, after: str, limit: int) -> list[str]:
+        if not self._indices_ready:
+            return []
+        await self._refresh_graph_indices_if_dirty(refresh_nodes=True)
+        # entity_id mirrors _id and is a unique keyword sort key.
+        response = await self.client.search(
+            index=self._nodes_index,
+            body={
+                "_source": False,
+                "size": limit,
+                "sort": [{"entity_id": {"order": "asc"}}],
+                "search_after": [after],
+            },
+        )
+        return [hit["_id"] for hit in response["hits"]["hits"]]
+
     async def iter_labels(self, batch_size: int):
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")

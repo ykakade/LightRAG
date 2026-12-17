@@ -1588,6 +1588,21 @@ You can test the API endpoints using the provided curl commands or through the S
 
 The `/health` endpoint reports operational state and selected configuration, including role LLM configuration, LLM/embedding/rerank queue status, workspace/storage workspace mapping, VLM enablement, rerank enablement, and pipeline busy/scanning/destructive status. It always returns HTTP 200 so it stays usable as a liveness probe, but the configuration and operational diagnostics are returned **only to authenticated callers** (valid JWT or `X-API-Key`). Unauthenticated callers receive only liveness signals (`status`, `auth_mode`, `core_version`, `api_version`, `pipeline_busy`/`pipeline_active`, and the WebUI title/availability fields — all of which are also exposed by the unauthenticated `/auth-status` endpoint or are plain booleans). Provide credentials to retrieve the full payload, e.g. `curl -H "X-API-Key: <key>" http://localhost:9621/health`.
 
+### Page through graph labels
+
+Use `GET /graph/label/page` to browse nonempty entity names in ascending, case-sensitive order. The default page size is 100. Set `limit` from 1 to 1000. The existing `/graph/label/list` route still returns the entire list.
+
+```bash
+curl -G -H "X-API-Key: $LIGHTRAG_API_KEY" http://localhost:9621/graph/label/page --data-urlencode 'limit=2'
+```
+
+For a graph containing Alice, Bob and Carol, the first response is
+`{"labels":["Alice","Bob"],"next_after":"Bob"}`. Add `--data-urlencode 'after=Bob'` to the next request to get `{"labels":["Carol"],"next_after":null}`.
+
+Pass the returned `next_after` unchanged, including spaces and punctuation. Stop when it is null. Each request reads the current graph and starts strictly after the cursor, even if that entity was deleted. Names inserted or renamed behind the cursor will be missed. For a consistent inventory, pause writes during the walk.
+
+Database backends limit the rows returned to the application to the page size plus one. Sorting may still require a scan. NetworkX scans the in-memory graph on each page and keeps only the smallest qualifying names. For offline bulk processing, prefer the storage backend's `iter_labels` iterator.
+
 ## Asynchronous Document Indexing with Progress Tracking
 
 LightRAG implements asynchronous document indexing to enable frontend monitoring and querying of document processing progress. Upon uploading files or inserting text through designated endpoints, a unique Track ID is returned to facilitate real-time progress monitoring.

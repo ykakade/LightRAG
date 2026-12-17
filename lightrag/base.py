@@ -1656,6 +1656,31 @@ class BaseGraphStorage(StorageNameSpace, ABC):
             A list of all node labels in the graph, sorted alphabetically
         """
 
+    async def get_labels_page(
+        self, after: str = "", limit: int = 100
+    ) -> tuple[list[str], str | None]:
+        """Page through nonempty entity names in ascending label order.
+
+        Pass the last page's next_after verbatim. The cursor is exclusive and
+        need not still exist. Each request reads the current graph independently.
+        """
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        labels = await self._get_labels_after(after, limit + 1)
+        if len(labels) > limit:
+            return labels[:limit], labels[limit - 1]
+        return labels, None
+
+    async def _get_labels_after(self, after: str, limit: int) -> list[str]:
+        """Return up to limit distinct labels strictly greater than after.
+
+        Push the bound into storage. Falling back to get_all_labels would
+        materialize the entire graph's label list on every request.
+        """
+        raise StorageCapabilityError(
+            f"{type(self).__name__} does not support label pagination"
+        )
+
     async def iter_labels(self, batch_size: int) -> AsyncIterator[list[str]]:
         """Yield all graph labels in bounded batches.
 
