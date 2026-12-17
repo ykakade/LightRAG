@@ -73,6 +73,92 @@ HTML_WRAPPER_TAG_RE = re.compile(
     r"<(?P<slash>/?)(?P<name>thead|tbody|tfoot)\b", re.IGNORECASE
 )
 
+# A ``<table>`` start tag, a ``</table>`` end tag or a comment opener, for
+# counting how deep a position sits in nested tables. ``_table_tags`` finds
+# the end of each with ``str.find``.
+_TABLE_DEPTH_TAG_RE = re.compile(
+    r"<(?:(?P<close>/)?table(?=[\s/>])|(?P<comment>!--))", re.IGNORECASE
+)
+
+
+def _table_tags(text: str, start: int):
+    """Yield ``(is_close, start, end)`` for each table tag of ``text[start:]``.
+
+    Tags inside a ``<!-- ... -->`` comment are not read; a comment with no
+    end is text, as in ``_tail_tags``. A tag with no ``>`` ends the scan.
+    Linear: a search that finds no closer is never repeated.
+    """
+    pos = start
+    comments_end = True
+    while (match := _TABLE_DEPTH_TAG_RE.search(text, pos)) is not None:
+        if match.group("comment") is not None:
+            end = text.find("-->", match.end()) if comments_end else -1
+            if end < 0:
+                comments_end = False
+                pos = match.end()
+                continue
+            pos = end + 3
+            continue
+        end = text.find(">", match.end())
+        if end < 0:
+            return
+        yield match.group("close") is not None, match.start(), end + 1
+        pos = end + 1
+
+
+def _nested_table_spans(body: str) -> list[tuple[int, int]]:
+    """Return the ``(start, end)`` of each outermost table nested in ``body``.
+
+    A nested table whose end tag is missing runs to the end of ``body``. An
+    end tag with no table open is not a span.
+    """
+    spans: list[tuple[int, int]] = []
+    depth = 0
+    open_at = 0
+    for is_close, start, end in _table_tags(body, 0):
+        if not is_close:
+            if depth == 0:
+                open_at = start
+            depth += 1
+        elif depth:
+            depth -= 1
+            if depth == 0:
+                spans.append((open_at, end))
+    if depth:
+        spans.append((open_at, len(body)))
+    return spans
+
+
+def match_table_tag(text: str) -> tuple[str, str] | None:
+    """Return ``(attrs, body)`` of the ``<table …>`` tag ``text`` starts with.
+
+    Unlike a bare ``TABLE_TAG_RE.match``, the body of an HTML table that holds
+    a nested ``<table>`` runs to the ``</table>`` that closes the outer table,
+    not to the first one. Text after that end tag is ignored, as it is by
+    ``TABLE_TAG_RE.match``. ``None`` when ``text`` does not start with a table
+    tag or the outer table is never closed: no reading of such a body keeps
+    all of it, so callers must fall back to treating ``text`` as plain text.
+    """
+    text = (text or "").strip()
+    match = TABLE_TAG_RE.match(text)
+    if match is None:
+        return None
+    attrs = match.group("attrs")
+    body = match.group("body")
+    # A JSON body may hold the text ``<table>`` in a cell; only its closing
+    # tag is escaped (see ``escape_json_table_body``), so it nests nothing.
+    if "<table" not in body.lower() or detect_table_format(attrs, body) != "html":
+        return attrs, body
+    depth = 0
+    for is_close, start, _end in _table_tags(text, match.start("body")):
+        if not is_close:
+            depth += 1
+        elif depth:
+            depth -= 1
+        else:
+            return attrs, text[match.start("body") : start]
+    return None
+
 
 def escape_json_table_body(body: str) -> str:
     """Make serialized JSON safe to use as the body of a ``<table>`` tag.
@@ -232,13 +318,27 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     tag omitted *before* a later ``</tr>`` is not recovered: those rows
     come back as one.
 
+    A ``<table>`` nested in a cell belongs to the row of that cell: its own
+    ``<tr>`` rows are not rows of ``body``. One whose end tag is missing runs
+    to the end of the body.
+
     Whitespace, captions, comments, ``<colgroup>`` and any other text
     outside the recognised row-wrappers is dropped — this is a regex
     extractor, not a full DOM parser.  Wrapper attributes (e.g.
     ``<thead class="…">``) are also dropped on re-emission; chunked
     output uses bare wrapper tags.
     """
-    body = body or ""
+    source = body or ""
+    # A table nested in a cell has rows of its own: blank it out (keeping
+    # every offset) so only the outer rows are found, and cut each row from
+    # ``source`` so the nested table stays in its cell.
+    parts: list[str] = []
+    pos = 0
+    for start, end in _nested_table_spans(source):
+        parts += (source[pos:start], "x" * (end - start))
+        pos = end
+    parts.append(source[pos:])
+    body = "".join(parts)
     rows: list[tuple[str, str]] = []
     current_wrapper = ""
     # Where the last complete row ended, and the row group open at that point.
@@ -249,7 +349,7 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
         if wrap is not None:
             current_wrapper = _wrapper_after(current_wrapper, wrap)
         else:
-            rows.append((current_wrapper, match.group("tr")))
+            rows.append((current_wrapper, source[match.start() : match.end()]))
             tail_start = match.end()
             tail_wrapper = current_wrapper
 
@@ -272,7 +372,7 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
         nonlocal current_wrapper
         cut = cut_start is not None and not body[cut_end:end].strip()
         row_end = cut_start if cut else end
-        rows.append((current_wrapper, body[open_row:row_end].rstrip()))
+        rows.append((current_wrapper, source[open_row:row_end].rstrip()))
         if trail_start is not None and not body[trail_end:end].strip():
             for wrap in trail_wraps:
                 current_wrapper = _wrapper_after(current_wrapper, wrap)

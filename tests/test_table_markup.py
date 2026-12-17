@@ -19,6 +19,7 @@ from lightrag.table_markup import (
     escape_json_table_body,
     extract_table_id,
     parse_table_tag,
+    match_table_tag,
     split_html_rows,
 )
 
@@ -263,6 +264,31 @@ _CLOSED = "<tr><td>A</td></tr>"
             id="comment-between-groups",
         ),
         pytest.param(
+            # A table nested in a cell keeps its rows inside the outer row,
+            # and the cell text after it stays there too (#5360).
+            "<tbody><tr><td>a<TABLE><tr><td>x</td></tr><tr><td>y</td></tr></TABLE>"
+            f"after</td></tr>{_CLOSED}</tbody>",
+            [
+                (
+                    "tbody",
+                    "<tr><td>a<TABLE><tr><td>x</td></tr><tr><td>y</td></tr>"
+                    "</TABLE>after</td></tr>",
+                ),
+                ("tbody", _CLOSED),
+            ],
+            id="nested-table-in-a-cell",
+        ),
+        pytest.param(
+            # A nested table that is never closed runs to the end of the body,
+            # so its rows are not taken as rows of the outer table.
+            f"{_CLOSED}<tr><td>a<table><tr><td>x</td></tr><tr><td>y</td></tr>",
+            [
+                ("", _CLOSED),
+                ("", "<tr><td>a<table><tr><td>x</td></tr><tr><td>y</td></tr>"),
+            ],
+            id="nested-table-without-end-tag",
+        ),
+        pytest.param(
             # Not recovered: an end tag omitted before a later ``</tr>``.
             f"<thead><tr><th>H</thead><tbody>{_CLOSED}</tbody>",
             [("thead", f"<tr><th>H</thead><tbody>{_CLOSED}")],
@@ -274,6 +300,49 @@ def test_split_html_rows_returns_each_row_with_its_wrapper(
     body: str, expected: list[tuple[str, str]]
 ) -> None:
     assert split_html_rows(body) == expected
+
+
+_OPEN = '<table id="tb-1" format="html">'
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_body"),
+    [
+        pytest.param(f"{_OPEN}{_CLOSED}</table>\n", _CLOSED, id="no-nested-table"),
+        pytest.param(
+            f"{_OPEN}<tr><td>a<table><tr><td>x</td></tr></table>b</td></tr></table>",
+            "<tr><td>a<table><tr><td>x</td></tr></table>b</td></tr>",
+            id="body-runs-past-the-nested-end-tag",
+        ),
+        pytest.param(
+            # A table tag inside a comment does not change the depth.
+            f"{_OPEN}<tr><td>a<!-- <table> --></td></tr></table>tail",
+            "<tr><td>a<!-- <table> --></td></tr>",
+            id="table-tag-in-a-comment",
+        ),
+        pytest.param(
+            # A JSON cell may hold an opening tag as text; it nests nothing.
+            '<table id="tb-1" format="json">[["<table>", "<\\/table>"]]</table>',
+            '[["<table>", "<\\/table>"]]',
+            id="json-cell-with-table-text",
+        ),
+        pytest.param(
+            # The outer table is never closed: no reading keeps all its text.
+            f"{_OPEN}<tr><td>a<table><tr><td>x</td></tr></table>b</td></tr>",
+            None,
+            id="outer-table-not-closed",
+        ),
+    ],
+)
+def test_match_table_tag_ends_the_body_at_the_outer_end_tag(
+    text: str, expected_body: str | None
+) -> None:
+    parsed = match_table_tag(text)
+    if expected_body is None:
+        assert parsed is None
+    else:
+        assert parsed is not None
+        assert parsed[1] == expected_body
 
 
 def test_extract_table_id_variants() -> None:

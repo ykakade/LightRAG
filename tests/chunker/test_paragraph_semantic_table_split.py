@@ -423,12 +423,29 @@ def test_split_table_text_multirow_one_huge_row_degrades_whole_table_to_recursiv
     assert not any(p.startswith("<table ") and p.endswith("</table>") for p in pieces)
 
 
+_NESTED_ROW = "<tr><td>a<table><tr><td>x</td></tr></table>after</td><td>c2</td></tr>"
+
+
 @pytest.mark.offline
-def test_split_table_text_html_table_split_by_tr():
+@pytest.mark.parametrize(
+    "rows",
+    [
+        pytest.param([f"<tr><td>{'r' * 200}</td></tr>"] * 5, id="flat"),
+        # #5360: the first inner </table> used to end the body, so every row
+        # after a nested table, and the cell text after it, was dropped.
+        pytest.param(
+            [f"<tr><td>{i}{'r' * 200}</td></tr>" for i in range(2)]
+            + [_NESTED_ROW]
+            + [f"<tr><td>{i}{'r' * 200}</td></tr>" for i in range(2, 5)],
+            id="nested-table-in-a-cell",
+        ),
+    ],
+)
+def test_split_table_text_html_table_split_by_tr(rows):
     # HTML-format table: rows are <tr>...</tr>; each output fragment must
     # remain a legal <table {attrs}>{rows}</table> string.
     tokenizer = _make_tokenizer()
-    body = "".join(f"<tr><td>{'r' * 200}</td></tr>" for _ in range(5))
+    body = "".join(rows)
     table_text = f'<table id="tb-h1" format="html">{body}</table>'
 
     pieces = _split_table_text(

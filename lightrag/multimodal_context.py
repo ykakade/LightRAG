@@ -75,6 +75,7 @@ from lightrag.table_markup import (
     TABLE_TAG_RE,
     detect_table_format,
     dumps_json_table_body,
+    match_table_tag,
     parse_table_tag,
     serialize_html_rows,
     split_html_rows,
@@ -320,11 +321,10 @@ def _row_trim_table_leading(
     the last ``k`` ``<tr>``s with their wrapper context.  Returns
     ``None`` when no row-bounded trim fits.
     """
-    match = TABLE_TAG_RE.match(tag_text.strip())
-    if not match:
+    parsed = match_table_tag(tag_text)
+    if parsed is None:
         return None
-    attrs = match.group("attrs")
-    body = match.group("body")
+    attrs, body = parsed
     fmt = detect_table_format(attrs, body)
     if fmt == "json":
         parsed = parse_table_tag(tag_text)
@@ -372,11 +372,10 @@ def _row_trim_table_trailing(
     tag_text: str, max_tokens: int, tokenizer: Tokenizer
 ) -> str | None:
     """Return a smaller ``<table>…</table>`` whose head rows fit ``max_tokens``."""
-    match = TABLE_TAG_RE.match(tag_text.strip())
-    if not match:
+    parsed = match_table_tag(tag_text)
+    if parsed is None:
         return None
-    attrs = match.group("attrs")
-    body = match.group("body")
+    attrs, body = parsed
     fmt = detect_table_format(attrs, body)
     if fmt == "json":
         parsed = parse_table_tag(tag_text)
@@ -867,14 +866,14 @@ def _trim_content_inner(
 ) -> str:
     """Kind-aware head trim for ``trim_content_to_budget`` (tables row-aware)."""
     if kind == "tables":
-        match = TABLE_TAG_RE.match(content.strip())
-        if match:
+        parsed = match_table_tag(content)
+        if parsed is not None:
             trimmed = _row_trim_table_trailing(content, budget, tokenizer)
             if trimmed is not None:
                 return trimmed
             # Budget too small for a valid <table> wrapper; trim body text only
             # so we never emit a partial opening tag.
-            return _char_trim_trailing(match.group("body"), budget, tokenizer)
+            return _char_trim_trailing(parsed[1], budget, tokenizer)
     return _char_trim_trailing(content, budget, tokenizer)
 
 

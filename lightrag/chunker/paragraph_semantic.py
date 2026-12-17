@@ -70,6 +70,7 @@ from lightrag.table_markup import (
     detect_table_format as _detect_table_format,
     dumps_json_table_body as _dumps_json_table_body,
     extract_table_id as _extract_table_id,
+    match_table_tag as _match_table_tag,
     serialize_html_rows as _serialize_rows_with_wrappers,
     split_html_rows as _split_html_rows,
 )
@@ -541,14 +542,13 @@ def _inject_header_into_table_slice(text: str, header_body: str) -> str | None:
     HTML slice, or an HTML header into a JSON slice) — a corrupted / foreign
     sidecar — rather than silently emitting a malformed slice.
     """
-    match = _TABLE_TAG_RE.match((text or "").strip())
-    if not match:
+    parsed = _match_table_tag(text)
+    if parsed is None:
         return None
     header_fmt = _classify_header_format(header_body)
     if header_fmt is None:
         return None
-    attrs = match.group("attrs")
-    body = match.group("body")
+    attrs, body = parsed
     slice_fmt = _detect_table_format(attrs, body)
 
     # CONSISTENCY DEFENSIVE CHECK: a clear json-vs-html disagreement means the
@@ -800,8 +800,10 @@ def _split_table_text(
     ``docs/ParagraphSemanticChunking-zh.md`` — row boundary first,
     character fallback last):
 
-      1. Match the outer ``<table {attrs}>{body}</table>``. If the regex
-         fails, character-split the original text and return.
+      1. Match the outer ``<table {attrs}>{body}</table>`` with
+         :func:`lightrag.table_markup.match_table_tag`, so a nested table
+         does not end the body early. If that fails, character-split the
+         original text and return.
       2. Detect the body format via :func:`_detect_table_format` (with
          body sniffing when ``attrs`` is silent).
       3. Row-boundary split: JSON via :func:`_split_rows_by_tokens`,
@@ -844,11 +846,10 @@ def _split_table_text(
       - a character-fallback fragment (no ``<table>`` wrapper, callers
         should mark ``is_table=False``).
     """
-    match = _TABLE_TAG_RE.match((table_text or "").strip())
-    if not match:
+    parsed = _match_table_tag(table_text)
+    if parsed is None:
         return _character_split_text(table_text, tokenizer, target_max=target_max)
-    attrs = match.group("attrs")
-    body = match.group("body")
+    attrs, body = parsed
     fmt = _detect_table_format(attrs, body)
 
     # Budget the <table {attrs}></table> wrapper out of the per-chunk
