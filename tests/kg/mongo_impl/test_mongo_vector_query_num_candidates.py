@@ -1,5 +1,5 @@
 """Regression test: MongoVectorDBStorage.query must keep $vectorSearch's
-numCandidates >= limit and both within Atlas's [1..10000] bound.
+ANN numCandidates >= limit and both within Atlas's [1..10000] bound.
 
 Atlas rejects the whole query otherwise ("limit should be less than or equal
 to numCandidates"), so a fixed numCandidates of 100 failed every query whose
@@ -58,28 +58,48 @@ def _vector_search_stage(storage) -> dict:
 
 
 @pytest.mark.parametrize(
-    ("top_k", "expected_num_candidates", "expected_limit"),
+    ("setting", "top_k", "expected_num_candidates", "expected_limit"),
     [
         # top_k at or below the previous fixed pool keeps it unchanged,
         # including the default top_k (40) and chunk_top_k (20).
-        pytest.param(5, 100, 5, id="small"),
-        pytest.param(100, 100, 100, id="at-floor"),
+        pytest.param(None, 5, 100, 5, id="small"),
+        pytest.param(None, 100, 100, 100, id="at-floor"),
         # Above it, the pool widens to top_k so limit never exceeds it.
-        pytest.param(101, 101, 101, id="just-above-floor"),
-        pytest.param(10_000, 10_000, 10_000, id="atlas-ceiling"),
+        pytest.param(None, 101, 101, 101, id="just-above-floor"),
+        pytest.param(None, 10_000, 10_000, 10_000, id="atlas-ceiling"),
         # Core-API callers may exceed Atlas's ceiling; both values clamp.
-        pytest.param(20_000, 10_000, 10_000, id="above-atlas-ceiling"),
+        pytest.param(None, 20_000, 10_000, 10_000, id="above-atlas-ceiling"),
+        pytest.param("20x", 200, 4000, 200, id="oversample"),
+        pytest.param("3x", 12, 100, 12, id="keep-floor"),
+        pytest.param("20x", 800, 10_000, 800, id="cap-pool-only"),
+        pytest.param("exact", 40, None, 40, id="exact"),
     ],
 )
 @pytest.mark.asyncio
-async def test_vector_search_bounds(top_k, expected_num_candidates, expected_limit):
+async def test_vector_search_bounds(
+    monkeypatch, setting, top_k, expected_num_candidates, expected_limit
+):
+    if setting is None:
+        monkeypatch.delenv("MONGO_VECTOR_SEARCH", raising=False)
+    else:
+        monkeypatch.setenv("MONGO_VECTOR_SEARCH", setting)
     storage = _make_storage()
 
     await storage.query("q", top_k=top_k, query_embedding=[0.1] * 8)
 
     stage = _vector_search_stage(storage)
-    assert (stage["numCandidates"], stage["limit"]) == (
-        expected_num_candidates,
-        expected_limit,
-    )
-    assert stage["limit"] <= stage["numCandidates"] <= 10_000
+    assert stage["limit"] == expected_limit
+    if expected_num_candidates is None:
+        assert stage["exact"] is True
+        assert "numCandidates" not in stage
+    else:
+        assert "exact" not in stage
+        assert stage["numCandidates"] == expected_num_candidates
+        assert stage["limit"] <= stage["numCandidates"] <= 10_000
+
+
+@pytest.mark.parametrize("setting", ["0x", "1.5x", "10001x"])
+def test_invalid_vector_search_setting(monkeypatch, setting):
+    monkeypatch.setenv("MONGO_VECTOR_SEARCH", setting)
+    with pytest.raises(ValueError, match="MONGO_VECTOR_SEARCH"):
+        _make_storage()

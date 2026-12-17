@@ -138,7 +138,7 @@ _EDGE_MIGRATION_PROGRESS_INTERVAL = 50_000
 # Atlas Vector Search rejects a $vectorSearch stage whose limit exceeds
 # numCandidates ("limit should be less than or equal to numCandidates") and
 # one whose numCandidates is outside [1..10000]; the query fails rather than
-# returning fewer rows. numCandidates therefore only widens to top_k: a top_k
+# returning fewer rows. By default numCandidates only widens to top_k: a top_k
 # at or below the floor keeps the previous fixed pool of 100, so the default
 # query is unchanged. top_k above the ceiling (core API only; the REST
 # endpoints cap it at MAX_QUERY_TOP_K) is clamped to the ceiling too.
@@ -4477,6 +4477,21 @@ class _PendingVectorDoc:
     vector: list[float] | None = None
 
 
+def _vector_candidate_multiplier() -> int | None:
+    """Return the ANN candidate multiplier, or None for exact search."""
+    setting = os.getenv("MONGO_VECTOR_SEARCH", "1x").strip().lower()
+    if setting == "exact":
+        return None
+    if re.fullmatch(r"[1-9][0-9]{0,4}x", setting):
+        multiplier = int(setting[:-1])
+        if multiplier <= _VECTOR_SEARCH_MAX_NUM_CANDIDATES:
+            return multiplier
+    raise ValueError(
+        "MONGO_VECTOR_SEARCH must be 'exact' or an integer multiplier "
+        f"from 1x to {_VECTOR_SEARCH_MAX_NUM_CANDIDATES}x"
+    )
+
+
 @final
 @dataclass
 class MongoVectorDBStorage(BaseVectorStorage):
@@ -4514,6 +4529,7 @@ class MongoVectorDBStorage(BaseVectorStorage):
                 "cosine_better_than_threshold must be specified in vector_db_storage_cls_kwargs"
             )
         self.cosine_better_than_threshold = cosine_threshold
+        self._candidate_multiplier = _vector_candidate_multiplier()
         self._collection_name = self.final_namespace
         self._max_batch_size = self.global_config["embedding_batch_num"]
         # Whether the collection records an embedding model: True / False once
@@ -5033,22 +5049,27 @@ class MongoVectorDBStorage(BaseVectorStorage):
             # Convert numpy array to a list to ensure compatibility with MongoDB
             query_vector = embedding[0].tolist()
 
-        # Atlas rejects limit > numCandidates and numCandidates > 10000 (see
-        # _VECTOR_SEARCH_MIN_NUM_CANDIDATES above): widen the candidate pool
-        # to top_k, never below the previous fixed 100.
+        # Keep the same result budget in both modes for recall comparisons.
         limit = min(top_k, _VECTOR_SEARCH_MAX_NUM_CANDIDATES)
-        num_candidates = max(limit, _VECTOR_SEARCH_MIN_NUM_CANDIDATES)
-
         vector_search: dict[str, Any] = {
             "index": self._index_name,  # Use stored index name for consistency
             "path": "vector",
             "queryVector": query_vector,
-            "numCandidates": num_candidates,
             "limit": limit,
         }
+        if self._candidate_multiplier is None:
+            # Atlas exact search excludes numCandidates.
+            vector_search["exact"] = True
+        else:
+            vector_search["numCandidates"] = min(
+                _VECTOR_SEARCH_MAX_NUM_CANDIDATES,
+                max(
+                    _VECTOR_SEARCH_MIN_NUM_CANDIDATES,
+                    limit * self._candidate_multiplier,
+                ),
+            )
         if allowed is not None:
-            # A pre-filter inside the search, not a cut of the global top
-            # ``limit`` afterwards (still approximate, as the search is).
+            # Apply the filter before selecting the nearest neighbors.
             vector_search["filter"] = {"full_doc_id": {"$in": allowed}}
 
         # Define the aggregation pipeline with the converted query vector
