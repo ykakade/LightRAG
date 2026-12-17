@@ -67,6 +67,14 @@
       "failed": "清空文件失敗：\n{{message}}",
       "error": "清空文件失敗：\n{{error}}"
     },
+    "retrySelected": {
+      "button": "重試",
+      "tooltip": "重試選取的失敗文件",
+      "started": "正在重試 {{count}} 個失敗文件",
+      "skipped": "{{count}} 個選取的文件不是失敗狀態，已略過",
+      "noneFailed": "選取的文件中沒有失敗文件，無需重試",
+      "error": "重試失敗：\n{{error}}"
+    },
     "deleteDocuments": {
       "button": "刪除",
       "tooltip": "刪除選取的文件",

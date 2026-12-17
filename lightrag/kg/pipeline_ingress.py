@@ -119,12 +119,17 @@ class PipelineIngressMessage:
     (``retry_failed=False``) travel through the auto-rescan dirty flag, manual
     ones (``retry_failed=True``) through the sticky manual-retry channel keyed
     by ``request_id``.
+
+    ``doc_ids`` scopes a manual retry: ``None`` retries every FAILED document,
+    a tuple retries only those ids. It is a tuple so the frozen message stays
+    hashable and survives a Manager round-trip unchanged.
     """
 
     kind: Literal["document", "rescan"]
     doc_id: str | None = None
     retry_failed: bool = False
     request_id: str | None = None
+    doc_ids: tuple[str, ...] | None = None
 
 
 class ManualRetryPublishResult(str, Enum):
@@ -194,10 +199,10 @@ def _validate_document_message(msg: PipelineIngressMessage) -> None:
             "document channel requires kind='document' with a non-empty "
             f"doc_id (got {msg!r})"
         )
-    if msg.retry_failed or msg.request_id is not None:
+    if msg.retry_failed or msg.request_id is not None or msg.doc_ids is not None:
         raise ValueError(
             "document messages must not carry control fields "
-            f"(retry_failed/request_id): {msg!r}"
+            f"(retry_failed/request_id/doc_ids): {msg!r}"
         )
 
 
@@ -208,6 +213,15 @@ def _validate_manual_request(request_id: str, msg: PipelineIngressMessage) -> No
         raise ValueError(
             "manual retry message must be kind='rescan' with retry_failed=True "
             f"and a matching request_id (got {msg!r} for {request_id!r})"
+        )
+    if msg.doc_ids is not None and (
+        not isinstance(msg.doc_ids, tuple)
+        or not msg.doc_ids
+        or not all(isinstance(doc_id, str) and doc_id for doc_id in msg.doc_ids)
+    ):
+        raise ValueError(
+            "a scoped manual retry needs a non-empty tuple of non-empty doc ids "
+            f"(got {msg.doc_ids!r})"
         )
 
 

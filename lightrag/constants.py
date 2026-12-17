@@ -758,6 +758,12 @@ QDRANT_SUBMIT_LIMIT = 8
 # 429; an already-finalized id is a client error, not backpressure.
 DEFAULT_MAX_UNACKED_MANUAL_RETRIES = 64
 
+# Most document ids one scoped manual retry (``POST /documents/reprocess_failed``
+# with ``doc_ids``) may name. The scope rides on the sticky request and on the
+# shared freeze-owner record, so it is bounded like every other value kept in
+# shared pipeline state; a larger selection is a whole-workspace retry anyway.
+MAX_MANUAL_RETRY_DOC_IDS = 1000
+
 # Fixed capacity of the human-facing pipeline status history (LR2 §10.3). Every
 # write funnels through ``append_pipeline_history``, which drops the oldest lines
 # past this many, making the log a ring instead of an append-only list whose only

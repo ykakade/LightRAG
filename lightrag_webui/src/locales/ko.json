@@ -67,6 +67,14 @@
       "failed": "문서 삭제 실패:\n{{message}}",
       "error": "문서 삭제 실패:\n{{error}}"
     },
+    "retrySelected": {
+      "button": "재시도",
+      "tooltip": "선택한 실패 문서 재시도",
+      "started": "실패한 문서 {{count}}개를 재시도하는 중",
+      "skipped": "선택한 문서 중 {{count}}개는 실패 상태가 아니어서 건너뛰었습니다",
+      "noneFailed": "선택한 문서 중 실패한 문서가 없습니다",
+      "error": "재시도 실패:\n{{error}}"
+    },
     "deleteDocuments": {
       "button": "삭제",
       "tooltip": "선택한 문서 삭제",

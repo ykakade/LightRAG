@@ -260,6 +260,67 @@ def test_exclusive_reset_pages_failed_backlog(tmp_path):
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("page_size", [0, 2], ids=["paging-off", "page-2"])
+def test_scoped_reset_retries_only_the_selected_failed_docs(tmp_path, page_size):
+    """A "retry selected" request resets only its own FAILED ids: the others
+    stay FAILED, an unknown id is ignored, FAILED is never paged as a whole,
+    and the request is ACKed like an unscoped one."""
+
+    async def _run():
+        extract = _CountingExtract()
+        rag = await _build_rag(tmp_path, extract)
+        try:
+            rag.pipeline_scheduling_page_size = page_size
+            ids = [await _make_failed(rag, f"s{i}.txt", extract) for i in range(5)]
+            selected = (ids[3], "doc-not-there", ids[0], ids[4])
+
+            failed_scans = {"count": 0}
+            original_page = rag.doc_status.get_docs_by_statuses_page
+            original_scan = rag.doc_status.get_docs_by_statuses
+
+            async def counting_page(statuses, *, limit, position, strict=False):
+                if list(statuses) == [DocStatus.FAILED]:
+                    failed_scans["count"] += 1
+                return await original_page(
+                    statuses, limit=limit, position=position, strict=strict
+                )
+
+            async def counting_scan(statuses, *args, **kwargs):
+                if list(statuses) == [DocStatus.FAILED]:
+                    failed_scans["count"] += 1
+                return await original_scan(statuses, *args, **kwargs)
+
+            rag.doc_status.get_docs_by_statuses_page = counting_page
+            rag.doc_status.get_docs_by_statuses = counting_scan
+
+            extract.fail = False
+            await request_failed_retry(rag, doc_ids=selected)
+            await rag.apipeline_process_enqueue_documents()
+
+            statuses = [await _status_of(rag, doc_id) for doc_id in ids]
+            assert statuses == [
+                DocStatus.PROCESSED.value,
+                DocStatus.FAILED.value,
+                DocStatus.FAILED.value,
+                DocStatus.PROCESSED.value,
+                DocStatus.PROCESSED.value,
+            ]
+            assert failed_scans["count"] == 0
+            ingress = await get_pipeline_ingress(rag.workspace)
+            assert ingress.snapshot_manual_retries() == []
+            pipeline_status = await get_namespace_data(
+                "pipeline_status", workspace=rag.workspace
+            )
+            assert any(
+                "reset 3 FAILED document(s) of 4 selected document(s)" in line
+                for line in pipeline_status["history_messages"]
+            )
+        finally:
+            await rag.finalize_storages()
+
+    asyncio.run(_run())
+
+
 def test_exclusive_reset_preserves_created_at(tmp_path):
     """FAILED→PENDING reset preserves the immutable created_at (LR2 §4.4/§7.3)."""
 

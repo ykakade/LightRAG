@@ -67,6 +67,14 @@
       "failed": "Gagal Membersihkan Dokumen:\n{{message}}",
       "error": "Gagal Membersihkan Dokumen:\n{{error}}"
     },
+    "retrySelected": {
+      "button": "Coba lagi",
+      "tooltip": "Proses ulang dokumen gagal yang dipilih",
+      "started": "Mencoba ulang {{count}} dokumen gagal",
+      "skipped": "{{count}} dokumen terpilih tidak gagal dan dilewati",
+      "noneFailed": "Tidak ada dokumen terpilih yang gagal",
+      "error": "Gagal mencoba ulang:\n{{error}}"
+    },
     "deleteDocuments": {
       "button": "Hapus",
       "tooltip": "Hapus dokumen yang dipilih",

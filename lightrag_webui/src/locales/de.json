@@ -67,6 +67,14 @@
       "failed": "Dokumente löschen fehlgeschlagen:\n{{message}}",
       "error": "Dokumente löschen fehlgeschlagen:\n{{error}}"
     },
+    "retrySelected": {
+      "button": "Wiederholen",
+      "tooltip": "Ausgewählte fehlgeschlagene Dokumente erneut verarbeiten",
+      "started": "{{count}} fehlgeschlagene(s) Dokument(e) werden erneut verarbeitet",
+      "skipped": "{{count}} ausgewählte(s) Dokument(e) sind nicht fehlgeschlagen und wurden übersprungen",
+      "noneFailed": "Keines der ausgewählten Dokumente ist fehlgeschlagen",
+      "error": "Wiederholen fehlgeschlagen:\n{{error}}"
+    },
     "deleteDocuments": {
       "button": "Löschen",
       "tooltip": "Ausgewählte Dokumente löschen",

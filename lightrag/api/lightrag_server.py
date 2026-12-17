@@ -1419,6 +1419,13 @@ def _build_scheduling_status(pipeline_snapshot: dict, ingress_counts: dict) -> d
             owner.get("request_id") if isinstance(owner, dict) else None
         ),
         "manual_owner_pid": owner.get("pid") if isinstance(owner, dict) else None,
+        # A scoped retry ("retry selected") names how many documents it covers;
+        # None means the request retries every FAILED document.
+        "manual_owner_doc_count": (
+            len(owner["doc_ids"])
+            if isinstance(owner, dict) and isinstance(owner.get("doc_ids"), list)
+            else None
+        ),
         # What a DRAIN_TO_IDLE is still waiting for: reservations whose rows are
         # not written yet, plus whether a processing run still holds busy.
         "drain_pending_enqueues": pending_enqueues,

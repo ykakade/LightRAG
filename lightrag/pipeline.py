@@ -34,6 +34,7 @@ from typing import Any
 from lightrag.base import (
     CURSOR_END,
     CURSOR_START,
+    CursorAfter,
     CursorPosition,
     DocProcessingStatus,
     DocStatus,
@@ -377,6 +378,9 @@ class PipelineNextDecision:
     # Set only for CONTINUE_MANUAL: the sticky request this continuation
     # serves; ACKed after the FAILED→PENDING reset persists.
     manual_request_id: str | None = None
+    # Set only for CONTINUE_MANUAL: the request's scope (None = every FAILED
+    # document), stored on the freeze owner for the exclusive reset to read.
+    manual_doc_ids: tuple[str, ...] | None = None
     # Set only for CANCELLED: True when the cancellation is an internal-error
     # abort, whose exit path surfaces the actionable halt message.
     internal_error: bool = False
@@ -1843,7 +1847,11 @@ class _PipelineMixin:
             manual_msg = ingress.peek_next_manual_retry()
             if manual_msg is not None:
                 await self._begin_manual_drain(
-                    manual_msg.request_id, token, pipeline_status, pipeline_status_lock
+                    manual_msg.request_id,
+                    token,
+                    pipeline_status,
+                    pipeline_status_lock,
+                    doc_ids=manual_msg.doc_ids,
                 )
                 absorbed_auto_rescan = False
             else:
@@ -3158,14 +3166,18 @@ class _PipelineMixin:
         token: str,
         pipeline_status: dict,
         pipeline_status_lock,
+        *,
+        doc_ids: tuple[str, ...] | None = None,
     ) -> bool:
         """Enter DRAIN_TO_IDLE for a manual retry (owner-checked, atomic).
 
         Sets ``manual_freeze_requested=True`` (rejects new enqueue reservations),
         ``manual_phase=DRAIN_TO_IDLE`` and ``manual_owner`` in ONE update, only
         while we still own ``busy`` — never a True freeze flag with no owner
-        (LR2 §6.1). Returns False if we no longer own the slot."""
-        owner = make_manual_owner_record(request_id, token)
+        (LR2 §6.1). ``doc_ids`` is the request's scope, recorded on the owner so
+        the exclusive reset touches only those documents. Returns False if we no
+        longer own the slot."""
+        owner = make_manual_owner_record(request_id, token, doc_ids)
 
         def _apply(status):
             status.update(
@@ -3303,6 +3315,37 @@ class _PipelineMixin:
         }
         return failed, page.next_position
 
+    async def _next_scoped_failed_page(
+        self, doc_ids: list[str], position: CursorPosition
+    ) -> tuple[dict[str, DocProcessingStatus], CursorPosition]:
+        """Fetch ONE bounded page of a scoped retry's documents that are FAILED.
+
+        The scoped twin of :meth:`_next_failed_page`: ``position`` is
+        ``CURSOR_START`` or a :class:`CursorAfter` holding the offset of the
+        next id in ``doc_ids``, and a page holds at most
+        ``pipeline_scheduling_page_size`` ids (all of them when paging is
+        disabled). Ids that are missing or in any other status are dropped, so a
+        document that was retried, deleted or reprocessed since the request was
+        accepted is not reset again. Reads are strict for the same reason as the
+        unscoped page: an error must propagate, never read as "not FAILED"."""
+        start = 0 if position is CURSOR_START else int(position.opaque)
+        page_size = getattr(self, "pipeline_scheduling_page_size", 0)
+        end = len(doc_ids) if page_size <= 0 else min(len(doc_ids), start + page_size)
+        page_ids = doc_ids[start:end]
+        next_position: CursorPosition = (
+            CURSOR_END if end >= len(doc_ids) else CursorAfter(str(end))
+        )
+        if not page_ids:
+            return {}, CURSOR_END
+        hydrated = await self.doc_status.get_full_docs_by_ids(page_ids, strict=True)
+        failed = {
+            doc_id: doc
+            for doc_id, doc in hydrated.items()
+            if doc is not None
+            and getattr(doc, "status", None) in {DocStatus.FAILED.value}
+        }
+        return failed, next_position
+
     async def _reset_failed_page(
         self,
         docs: dict[str, DocProcessingStatus],
@@ -3383,8 +3426,14 @@ class _PipelineMixin:
         token: str,
         pipeline_status: dict,
         pipeline_status_lock,
+        *,
+        doc_ids: list[str] | None = None,
     ) -> bool:
         """Phase two (LR2 §7.3): page FAILED→PENDING with NO worker running.
+
+        ``doc_ids`` scopes the reset to those documents (a "retry selected"
+        request): they are read by id instead of paging every FAILED row, and
+        any that are no longer FAILED are left alone. ``None`` resets all.
 
         Precondition (guaranteed by the caller): DRAIN_TO_IDLE reached strict
         idle — pending_enqueues/inflight/routing are 0 and no AUTO record
@@ -3433,7 +3482,10 @@ class _PipelineMixin:
                 token, pipeline_status, pipeline_status_lock
             ):
                 return False
-            docs, cursor = await self._next_failed_page(cursor)
+            if doc_ids is None:
+                docs, cursor = await self._next_failed_page(cursor)
+            else:
+                docs, cursor = await self._next_scoped_failed_page(doc_ids, cursor)
             pages += 1
             if docs:
                 total_reset += await self._reset_failed_page(
@@ -3450,9 +3502,12 @@ class _PipelineMixin:
         pipeline_metrics.increment(pipeline_metrics.MANUAL_RESET_PAGES, pages)
         pipeline_metrics.increment(pipeline_metrics.MANUAL_RESET_DOCS, total_reset)
 
+        scope_note = (
+            "" if doc_ids is None else f" of {len(doc_ids)} selected document(s)"
+        )
         reset_message = (
             f"Manual retry {request_id[:8]}: reset {total_reset} FAILED "
-            "document(s) to PENDING (exclusive phase, no worker running)"
+            f"document(s){scope_note} to PENDING (exclusive phase, no worker running)"
         )
         logger.info(reset_message)
         async with pipeline_status_lock:
@@ -3902,6 +3957,7 @@ class _PipelineMixin:
                 return PipelineNextDecision(
                     PipelineNextStep.CONTINUE_MANUAL,
                     manual_request_id=manual_msg.request_id,
+                    manual_doc_ids=manual_msg.doc_ids,
                 )
             # The in-progress bounded sweep has more pages: finish draining the
             # KNOWN backlog before consuming any quiescence signal. Preempted
@@ -4033,6 +4089,7 @@ class _PipelineMixin:
                 token,
                 pipeline_status,
                 pipeline_status_lock,
+                doc_ids=decision.manual_doc_ids,
             ):
                 return {}, _AUTO_RESUME_DOC_STATUSES, CURSOR_END
         if step is PipelineNextStep.CONTINUE_DOCUMENT:
@@ -4121,9 +4178,14 @@ class _PipelineMixin:
         request_id = (manual_owner or {}).get("request_id")
         if request_id is None:
             return {}, _AUTO_RESUME_DOC_STATUSES, CURSOR_END
+        scope = (manual_owner or {}).get("doc_ids")
 
         if await self._run_exclusive_failed_reset(
-            request_id, token, pipeline_status, pipeline_status_lock
+            request_id,
+            token,
+            pipeline_status,
+            pipeline_status_lock,
+            doc_ids=list(scope) if scope is not None else None,
         ):
             # ACK only after every FAILED→PENDING reset persisted (LR2 §7.3
             # completion point): a crash before this re-runs the reset; a crash

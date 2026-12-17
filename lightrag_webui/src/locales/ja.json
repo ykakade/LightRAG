@@ -67,6 +67,14 @@
       "failed": "ドキュメントのクリアに失敗しました:\n{{message}}",
       "error": "ドキュメントのクリアに失敗しました:\n{{error}}"
     },
+    "retrySelected": {
+      "button": "再試行",
+      "tooltip": "選択した失敗ドキュメントを再試行",
+      "started": "{{count}} 件の失敗ドキュメントを再試行しています",
+      "skipped": "選択したドキュメントのうち {{count}} 件は失敗していないためスキップしました",
+      "noneFailed": "選択したドキュメントに失敗したものはありません",
+      "error": "再試行に失敗しました:\n{{error}}"
+    },
     "deleteDocuments": {
       "button": "削除",
       "tooltip": "選択したドキュメントを削除",

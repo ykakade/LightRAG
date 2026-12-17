@@ -20,7 +20,7 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
             break
 
 
-async def request_failed_retry(rag) -> str:
+async def request_failed_retry(rag, doc_ids: tuple[str, ...] | None = None) -> str:
     """Publish a sticky manual retry request for ``rag``'s workspace.
 
     Since the FAILED-retry semantics split, automatic pipeline runs resume
@@ -30,12 +30,19 @@ async def request_failed_retry(rag) -> str:
     publish the sticky request, then drive
     ``apipeline_process_enqueue_documents()`` as before.
 
+    ``doc_ids`` scopes the request like the endpoint's ``doc_ids`` body.
+
     Returns the request id (useful for ACK assertions).
     """
     ingress = await get_pipeline_ingress(rag.workspace)
     request_id = uuid4().hex
     ingress.request_manual_retry(
         request_id,
-        PipelineIngressMessage(kind="rescan", retry_failed=True, request_id=request_id),
+        PipelineIngressMessage(
+            kind="rescan",
+            retry_failed=True,
+            request_id=request_id,
+            doc_ids=doc_ids,
+        ),
     )
     return request_id

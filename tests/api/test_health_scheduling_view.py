@@ -58,6 +58,7 @@ def test_idle_pipeline_reports_zeros_not_nulls():
     assert view["drain_waiting_on_workers"] is False
     assert view["manual_retries_queued"] == 0
     assert view["manual_retries_capacity"] == 64
+    assert view["manual_owner_doc_count"] is None
 
 
 def test_freeze_is_reported_with_its_holder_and_age():
@@ -68,7 +69,11 @@ def test_freeze_is_reported_with_its_holder_and_age():
             "manual_freeze_requested": True,
             "manual_resetting": True,
             "manual_freeze_started_at": time.time() - 9,
-            "manual_owner": {"request_id": "req-42", "pid": 4242},
+            "manual_owner": {
+                "request_id": "req-42",
+                "pid": 4242,
+                "doc_ids": ["doc-a", "doc-b", "doc-c"],
+            },
             "pending_enqueues": 2,
             "busy": True,
         }
@@ -81,6 +86,7 @@ def test_freeze_is_reported_with_its_holder_and_age():
     assert 8.0 <= view["manual_freeze_seconds"] <= 15.0
     assert view["manual_owner_request_id"] == "req-42"
     assert view["manual_owner_pid"] == 4242
+    assert view["manual_owner_doc_count"] == 3
     # What the drain is still waiting for.
     assert view["drain_pending_enqueues"] == 2
     assert view["drain_waiting_on_workers"] is True

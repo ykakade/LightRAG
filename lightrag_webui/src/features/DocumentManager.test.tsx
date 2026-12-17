@@ -88,7 +88,9 @@ const backend = {
   paginatedMode: 'ok' as 'ok' | 'hang' | 'reject',
   paginatedCalls: 0,
   healthCalls: 0,
-  deleteCalls: 0
+  deleteCalls: 0,
+  /** doc_ids bodies sent to /documents/reprocess_failed. */
+  retryBodies: [] as unknown[]
 }
 
 const resetBackend = () => {
@@ -105,6 +107,7 @@ const resetBackend = () => {
   backend.paginatedCalls = 0
   backend.healthCalls = 0
   backend.deleteCalls = 0
+  backend.retryBodies = []
 }
 
 const paginate = (statusFilter: string | null): PaginatedDocsResponse => {
@@ -171,6 +174,18 @@ const backendAdapter = async (config: any) => {
   if (url.endsWith('/documents/scan')) {
     backend.scanInFlight = true
     return respond(config, { status: 'scanning_started', message: 'ok' })
+  }
+
+  if (url.endsWith('/documents/reprocess_failed')) {
+    const docIds: string[] = JSON.parse(config.data ?? '{}').doc_ids ?? []
+    backend.retryBodies.push(docIds)
+    return respond(config, {
+      status: 'reprocessing_started',
+      message: 'started',
+      track_id: '',
+      doc_ids: docIds.slice(0, 1),
+      skipped: Object.fromEntries(docIds.slice(1).map((id) => [id, 'processed']))
+    })
   }
 
   if (url.endsWith('/documents/delete_document')) {
@@ -315,6 +330,25 @@ describe('DocumentManager post-action refreshes', () => {
     await user.click(screen.getByRole('button', { name: /^Deleting/ }))
     await waitFor(() => {
       expect(backend.requestedFilters.includes('deleting')).toBe(true)
+    })
+  })
+
+  test('Retry sends only the selected documents and clears the selection', async () => {
+    const user = userEvent.setup()
+    renderWithProviders(<DocumentManager />)
+    await waitFor(() => {
+      expect(rowFor(SURVIVOR_ID) === null).toBe(false)
+    })
+    await user.click(within(rowFor(SURVIVOR_ID) as HTMLElement).getByRole('checkbox'))
+    await user.click(within(rowFor(DOC_ID) as HTMLElement).getByRole('checkbox'))
+
+    await user.click(screen.getByRole('button', { name: /^Retry$/ }))
+
+    await waitFor(() => {
+      expect(backend.retryBodies).toEqual([[SURVIVOR_ID, DOC_ID]])
+    })
+    await waitFor(() => {
+      expect(screen.queryAllByRole('button', { name: /^Retry$/ }).length).toBe(0)
     })
   })
 

@@ -67,6 +67,14 @@
       "failed": "Échec de l'effacement des documents :\n{{message}}",
       "error": "Échec de l'effacement des documents :\n{{error}}"
     },
+    "retrySelected": {
+      "button": "Réessayer",
+      "tooltip": "Réessayer les documents en échec sélectionnés",
+      "started": "Nouvelle tentative pour {{count}} document(s) en échec",
+      "skipped": "{{count}} document(s) sélectionné(s) ne sont pas en échec et ont été ignorés",
+      "noneFailed": "Aucun des documents sélectionnés n'est en échec",
+      "error": "Échec de la nouvelle tentative :\n{{error}}"
+    },
     "deleteDocuments": {
       "button": "Supprimer",
       "tooltip": "Supprimer les documents sélectionnés",

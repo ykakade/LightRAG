@@ -67,6 +67,14 @@
       "failed": "Xóa Tài Liệu Thất Bại:\n{{message}}",
       "error": "Xóa Tài Liệu Thất Bại:\n{{error}}"
     },
+    "retrySelected": {
+      "button": "Thử lại",
+      "tooltip": "Thử lại các tài liệu lỗi đã chọn",
+      "started": "Đang thử lại {{count}} tài liệu lỗi",
+      "skipped": "{{count}} tài liệu đã chọn không bị lỗi và đã được bỏ qua",
+      "noneFailed": "Không có tài liệu nào được chọn bị lỗi",
+      "error": "Thử lại thất bại:\n{{error}}"
+    },
     "deleteDocuments": {
       "button": "Xóa",
       "tooltip": "Xóa tài liệu đã chọn",

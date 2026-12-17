@@ -999,12 +999,13 @@ A few follow-ups:
 
 ### 8.3 Retrying After a Failure
 
-There are three ways to recover a failed document, widest coverage first:
+There are four ways to recover a failed document, widest coverage first:
 
 | Method | What it does | When to use it |
 | --- | --- | --- |
 | `POST /documents/scan` (the WebUI "Scan/Retry" button) | First resets every recoverable `FAILED` back to `PENDING`, then scans `INPUT_DIR` for new files; it can also handle failure records whose content was never extracted (delete the record and re-run the file as a new document) | **First choice**, widest coverage |
 | `POST /documents/reprocess_failed` | Retries `FAILED` records from storage only, with no directory discovery; but a document that failed *during parsing* is **re-parsed**, which still reads the source file its record points at | When you do not want to trigger a full directory scan |
+| `POST /documents/reprocess_failed` with `{"doc_ids": [...]}` (select rows in the WebUI and press "Retry") | The same retry limited to the listed documents; every other `FAILED` document stays `FAILED` | You fixed the cause for some documents only, or want to retry one before the rest |
 | Delete + re-upload | Starts over completely | You need a different engine or different processing options, or neither of the above can recover it |
 
 Four rules you have to know:
@@ -1029,6 +1030,8 @@ Which failures a retry fixes, and which need a delete + re-upload:
 | Deleting the document returns 409 (missing recovery anchor) | ❌ retrying unchanged is refused again; run `audit_kg_integrity(..., apply=True)` first |
 
 Two more things about `/documents/reprocess_failed`. It first freezes ingestion and drains the pipeline to idle — during which uploads return 409 and `/documents/scan` is refused — then rewrites `FAILED` back to `PENDING` with no worker running, and finally resumes normal processing; with many documents this takes a while. It can return 429 (too many unacknowledged retry requests, capped by `MAX_UNACKED_MANUAL_RETRIES`) or 503 (the fence is up, or a clear/delete is running); a drain that cannot reach idle raises the fence, see [§8.5](#85-everything-returns-503-the-recovery_required-fence).
+
+A retry with `doc_ids` (at most 1000 ids) follows the same protocol — it still drains the pipeline to idle first — but the exclusive reset reads only the listed documents instead of paging through every `FAILED` row. The response's `doc_ids` lists the documents that were `FAILED` when the request was accepted, and `skipped` maps every other id to its current status or `not_found`; when none of them is `FAILED` the request is refused with 409 and nothing is queued. A listed document that leaves `FAILED` before the reset runs (deleted, or retried by an earlier request) is not reset again. While such a request holds the freeze, `/health` reports how many documents it covers as `manual_owner_doc_count` (`null` for an unscoped retry).
 
 ### 8.4 Deleting a Document: What the Two Checkboxes Remove
 

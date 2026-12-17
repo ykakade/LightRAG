@@ -3211,6 +3211,71 @@ async def test_reprocess_starts_managed_task(tmp_path):
     assert rag.process_calls == 1
 
 
+async def test_reprocess_selected_queues_only_failed_ids(tmp_path):
+    """A doc_ids body publishes a request scoped to the FAILED ids, reports the
+    rest in ``skipped``, and refuses (409, nothing published) when none is
+    FAILED."""
+    import importlib
+
+    doc_manager = DocumentManager(str(tmp_path))
+    rag = _ScanRag(
+        {
+            "doc-failed-1": {"status": DocStatus.FAILED},
+            "doc-done": {"status": DocStatus.PROCESSED},
+            "doc-failed-2": {"status": DocStatus.FAILED},
+        }
+    )
+    shared_storage = importlib.import_module("lightrag.kg.shared_storage")
+    await shared_storage.initialize_pipeline_status(workspace=rag.workspace)
+    ingress = await shared_storage.get_pipeline_ingress(rag.workspace)
+
+    router = create_document_routes(rag, doc_manager)
+    reprocess_endpoint = [
+        route.endpoint
+        for route in router.routes
+        if getattr(route, "name", "") == "reprocess_failed_documents"
+    ][-1]
+
+    with pytest.raises(_document_routes.HTTPException) as refused:
+        await reprocess_endpoint(
+            set(), _document_routes.ReprocessRequest(doc_ids=["doc-done", "doc-x"])
+        )
+    assert refused.value.status_code == 409
+    assert refused.value.detail["skipped"] == {
+        "doc-done": "processed",
+        "doc-x": "not_found",
+    }
+    assert ingress.snapshot_manual_retries() == []
+
+    managed: set = set()
+    response = await reprocess_endpoint(
+        managed,
+        _document_routes.ReprocessRequest(
+            doc_ids=["doc-failed-2", "doc-done", "doc-failed-1", "doc-failed-2"]
+        ),
+    )
+    await _await_managed(managed)
+
+    assert response.doc_ids == ["doc-failed-2", "doc-failed-1"]
+    assert response.skipped == {"doc-done": "processed"}
+    [published] = ingress.snapshot_manual_retries()
+    assert published.doc_ids == ("doc-failed-2", "doc-failed-1")
+
+
+@pytest.mark.parametrize(
+    ("doc_ids", "error"),
+    [
+        ([], "cannot be empty"),
+        (["doc-1", "  "], "cannot be empty"),
+        ([f"doc-{i}" for i in range(1001)], "At most 1000"),
+    ],
+    ids=["empty-list", "blank-id", "over-limit"],
+)
+def test_reprocess_request_rejects_bad_scopes(doc_ids, error):
+    with pytest.raises(ValueError, match=error):
+        _document_routes.ReprocessRequest(doc_ids=doc_ids)
+
+
 def test_delete_file_variants_removes_canonical_hint_variants(tmp_path):
     parsed_dir = tmp_path / PARSED_DIR_NAME
     parsed_dir.mkdir()

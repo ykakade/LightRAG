@@ -67,6 +67,14 @@
       "failed": "Clear Documents Failed:\n{{message}}",
       "error": "Clear Documents Failed:\n{{error}}"
     },
+    "retrySelected": {
+      "button": "Retry",
+      "tooltip": "Retry the selected failed documents",
+      "started": "Retrying {{count}} failed document(s)",
+      "skipped": "{{count}} selected document(s) are not failed and were skipped",
+      "noneFailed": "None of the selected documents has failed; nothing to retry",
+      "error": "Retry failed:\n{{error}}"
+    },
     "deleteDocuments": {
       "button": "Delete",
       "tooltip": "Delete selected documents",

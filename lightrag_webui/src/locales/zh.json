@@ -67,6 +67,14 @@
       "failed": "清空文档失败：\n{{message}}",
       "error": "清空文档失败：\n{{error}}"
     },
+    "retrySelected": {
+      "button": "重试",
+      "tooltip": "重试选中的失败文档",
+      "started": "正在重试 {{count}} 个失败文档",
+      "skipped": "{{count}} 个选中文档不是失败状态，已跳过",
+      "noneFailed": "选中的文档中没有失败文档，无需重试",
+      "error": "重试失败：\n{{error}}"
+    },
     "deleteDocuments": {
       "button": "删除",
       "tooltip": "删除选中的文档",

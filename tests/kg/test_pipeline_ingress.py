@@ -352,6 +352,10 @@ async def test_document_message_validation(single_process_share_data):
         ingress.put_document(
             PipelineIngressMessage(kind="document", doc_id="d1", request_id="r1")
         )
+    with pytest.raises(ValueError, match="control fields"):
+        ingress.put_document(
+            PipelineIngressMessage(kind="document", doc_id="d1", doc_ids=("d1",))
+        )
     # The mailbox backend shares the same validator and exception type.
     mailbox = PipelineIngressMailbox()
     with pytest.raises(ValueError, match="kind='document'"):
@@ -366,6 +370,16 @@ async def test_manual_request_message_validation(single_process_share_data):
         ingress.request_manual_retry("r1", _doc("d1"))
     with pytest.raises(ValueError, match="matching request_id"):
         ingress.request_manual_retry("r1", _manual("other"))
+    # A scoped request names at least one non-empty id, as a tuple.
+    for bad_scope in [(), ("",), ["d1"]]:
+        with pytest.raises(ValueError, match="scoped manual retry"):
+            ingress.request_manual_retry(
+                "r1",
+                PipelineIngressMessage(
+                    kind="rescan", retry_failed=True, request_id="r1", doc_ids=bad_scope
+                ),
+            )
+    assert ingress.snapshot_manual_retries() == []
 
 
 async def test_document_overflow_coalesces_into_auto_rescan():
@@ -467,7 +481,10 @@ def _child_publish(hub, final_namespace):
     ingress.request_manual_retry(
         "req-child",
         PipelineIngressMessage(
-            kind="rescan", retry_failed=True, request_id="req-child"
+            kind="rescan",
+            retry_failed=True,
+            request_id="req-child",
+            doc_ids=("doc-1", "doc-2"),
         ),
     )
 
@@ -512,6 +529,8 @@ async def test_multiprocess_cross_process_publish_and_sticky_survival(
 
     # The publisher process is dead; the sticky request lives in the server.
     assert ingress.peek_next_manual_retry().request_id == "req-child"
+    # A scoped request keeps its scope across the Manager round-trip.
+    assert ingress.peek_next_manual_retry().doc_ids == ("doc-1", "doc-2")
     assert ingress.counts()["manual_retries"] == 1
 
     # ACK + bounded-window replay guard, across namespace views.

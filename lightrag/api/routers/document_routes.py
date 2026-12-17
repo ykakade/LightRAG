@@ -94,6 +94,7 @@ from lightrag.constants import (
     DEFAULT_SCAN_ENQUEUE_BATCH_SIZE,
     FILE_EXTRACTION_SUMMARY_PREFIX,
     FULL_DOCS_FORMAT_PENDING_PARSE,
+    MAX_MANUAL_RETRY_DOC_IDS,
     MAX_R_SEPARATOR_CHARS,
     MAX_R_SEPARATORS,
     MIN_CHUNK_TOKEN_SIZE,
@@ -580,6 +581,45 @@ class SourceConflictRepairResponse(BaseModel):
     )
 
 
+class ReprocessRequest(BaseModel):
+    """Optional body of ``POST /documents/reprocess_failed``.
+
+    Without ``doc_ids`` every FAILED document is retried; with it only the
+    listed documents are, and the rest stay FAILED.
+    """
+
+    doc_ids: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "Retry only these FAILED documents. Omit to retry every FAILED "
+            f"document. At most {MAX_MANUAL_RETRY_DOC_IDS} ids; duplicates are "
+            "ignored."
+        ),
+    )
+
+    @field_validator("doc_ids", mode="after")
+    @classmethod
+    def validate_doc_ids(cls, doc_ids: Optional[List[str]]) -> Optional[List[str]]:
+        if doc_ids is None:
+            return None
+        cleaned: list[str] = []
+        for doc_id in doc_ids:
+            if not doc_id or not doc_id.strip():
+                raise ValueError("Document ID cannot be empty")
+            cleaned.append(doc_id.strip())
+        cleaned = list(dict.fromkeys(cleaned))
+        if not cleaned:
+            raise ValueError(
+                "doc_ids cannot be empty; omit it to retry every FAILED document"
+            )
+        if len(cleaned) > MAX_MANUAL_RETRY_DOC_IDS:
+            raise ValueError(
+                f"At most {MAX_MANUAL_RETRY_DOC_IDS} document ids can be retried "
+                "in one request; omit doc_ids to retry every FAILED document"
+            )
+        return cleaned
+
+
 class ReprocessResponse(BaseModel):
     """Response model for reprocessing failed documents operation
 
@@ -587,6 +627,10 @@ class ReprocessResponse(BaseModel):
         status: Status of the reprocessing operation
         message: Message describing the operation result
         track_id: Always empty string. Reprocessed documents retain their original track_id.
+        doc_ids: For a scoped retry, the FAILED documents the request covers;
+            None when every FAILED document is retried.
+        skipped: For a scoped retry, the requested ids that are not FAILED,
+            mapped to their current status (or "not_found").
     """
 
     status: Literal["reprocessing_started"] = Field(
@@ -597,6 +641,20 @@ class ReprocessResponse(BaseModel):
         default="",
         description="Always empty string. Reprocessed documents retain their original track_id from initial upload.",
     )
+    doc_ids: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "Scoped retry only: the FAILED documents this request retries. "
+            "None when every FAILED document is retried."
+        ),
+    )
+    skipped: Dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Scoped retry only: requested ids that were not retried, mapped to "
+            'their current status, or "not_found".'
+        ),
+    )
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -604,6 +662,8 @@ class ReprocessResponse(BaseModel):
                 "status": "reprocessing_started",
                 "message": "Reprocessing of failed documents has been initiated in background",
                 "track_id": "",
+                "doc_ids": None,
+                "skipped": {},
             }
         }
     )
@@ -7398,6 +7458,32 @@ def create_document_routes(
             engines=doc_manager.engine_capabilities,
         )
 
+    async def _select_failed_doc_ids(
+        doc_ids: list[str],
+    ) -> tuple[list[str], dict[str, str]]:
+        """Split a scoped retry's ids into the FAILED ones and the rest.
+
+        Returns ``(failed_ids, skipped)`` with ``failed_ids`` in request order
+        and ``skipped`` mapping every other id to its status or "not_found".
+        The read is strict: a storage error must fail the request rather than
+        report a FAILED document as missing. The pipeline re-checks the status
+        when the reset runs, so a document that changes state in between is
+        simply not reset."""
+        rows = await rag.doc_status.get_full_docs_by_ids(doc_ids, strict=True)
+        failed: list[str] = []
+        skipped: dict[str, str] = {}
+        for doc_id in doc_ids:
+            row = rows.get(doc_id)
+            if row is None:
+                skipped[doc_id] = "not_found"
+                continue
+            status = getattr(row.status, "value", row.status)
+            if status == DocStatus.FAILED.value:
+                failed.append(doc_id)
+            else:
+                skipped[doc_id] = str(status)
+        return failed, skipped
+
     @router.post(
         "/reprocess_failed",
         response_model=ReprocessResponse,
@@ -7405,10 +7491,18 @@ def create_document_routes(
     )
     async def reprocess_failed_documents(
         managed_tasks: set = Depends(get_managed_background_tasks),
+        request: Optional[ReprocessRequest] = None,
     ):
         """
         Reprocess existing failed, pending, or interrupted document records
         without scanning the input directory for new files.
+
+        An optional ``{"doc_ids": [...]}`` body retries only those documents:
+        the ids that are FAILED right now are queued (``doc_ids`` in the
+        response), the others are reported in ``skipped`` with their current
+        status, and every other FAILED document stays FAILED. A scoped request
+        still drains the pipeline to idle first, like an unscoped one. 409 when
+        none of the ids is FAILED.
 
         Pure storage-driven recovery: this endpoint publishes a sticky manual
         retry request into the workspace ingress and drives the processing
@@ -7435,9 +7529,10 @@ def create_document_routes(
                 retain their original track_id from initial upload.
 
         Raises:
-            HTTPException: 503 when the workspace is fenced (recovery
-                required, or a clear/delete is dropping storages); 500 on
-                unexpected errors while initiating reprocessing.
+            HTTPException: 409 when a scoped request names no FAILED document;
+                503 when the workspace is fenced (recovery required, or a
+                clear/delete is dropping storages); 500 on unexpected errors
+                while initiating reprocessing.
         """
         from lightrag.exceptions import PipelineNotInitializedError
         from lightrag.kg.shared_storage import (
@@ -7451,6 +7546,20 @@ def create_document_routes(
         )
 
         request_id = uuid4().hex
+
+        scope: list[str] | None = None
+        skipped: dict[str, str] = {}
+        if request is not None and request.doc_ids is not None:
+            scope, skipped = await _select_failed_doc_ids(request.doc_ids)
+            if not scope:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "message": "None of the selected documents is FAILED; "
+                        "nothing to retry.",
+                        "skipped": skipped,
+                    },
+                )
 
         try:
             pipeline_status = await get_namespace_data(
@@ -7505,6 +7614,7 @@ def create_document_routes(
                 ingress,
                 request_id,
                 state,
+                doc_ids=scope,
             )
 
         async def _work():
@@ -7520,15 +7630,21 @@ def create_document_routes(
                 work=_work,
                 backstop_release=_noop_backstop,
             )
+            scope_note = (
+                "" if scope is None else f" for {len(scope)} selected document(s)"
+            )
             logger.info(
-                f"Reprocessing of failed documents initiated (request {request_id})"
+                f"Reprocessing of failed documents initiated{scope_note} "
+                f"(request {request_id})"
             )
             return ReprocessResponse(
                 status="reprocessing_started",
-                message="Reprocessing of failed documents has been initiated in "
-                "background (one retry attempt per failed document). If the "
-                "pipeline is busy the request executes at its next quiescence "
-                "point. Documents retain their original track_id.",
+                message=f"Reprocessing of failed documents{scope_note} has been "
+                "initiated in background (one retry attempt per failed "
+                "document). If the pipeline is busy the request executes at its "
+                "next quiescence point. Documents retain their original track_id.",
+                doc_ids=scope,
+                skipped=skipped,
             )
         except ManualIntentRefused as refusal:
             # 429 only for a full manual channel (retry later works); every other

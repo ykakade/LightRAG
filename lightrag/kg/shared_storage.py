@@ -21,6 +21,7 @@ from typing import (
     Mapping,
     NamedTuple,
     Optional,
+    Sequence,
     TypeVar,
     Union,
 )
@@ -2317,9 +2318,16 @@ def make_owner_record(token: str, kind: str) -> Dict[str, Any]:
     }
 
 
-def make_manual_owner_record(request_id: str, token: str) -> Dict[str, Any]:
+def make_manual_owner_record(
+    request_id: str, token: str, doc_ids: Optional[Sequence[str]] = None
+) -> Dict[str, Any]:
     """Build the manual-retry freeze owner record (LR2 §6.1):
-    ``{request_id, owner_token, pid, process_start_id}``.
+    ``{request_id, owner_token, pid, process_start_id, doc_ids}``.
+
+    ``doc_ids`` is the request's scope: ``None`` for "every FAILED document",
+    otherwise the list the exclusive reset is limited to. It rides on the owner
+    record because the reset reads the request from here, and a reaped owner
+    re-runs the sticky request, which carries its scope again.
 
     The freeze/drain/reset is driven BY the busy processing run, so the process
     identity reuses :func:`make_owner_record` (same pid / process_start_id as the
@@ -2331,6 +2339,7 @@ def make_manual_owner_record(request_id: str, token: str) -> Dict[str, Any]:
         "owner_token": owner["token"],
         "pid": owner["pid"],
         "process_start_id": owner["process_start_id"],
+        "doc_ids": list(doc_ids) if doc_ids is not None else None,
     }
 
 
@@ -3505,8 +3514,13 @@ async def commit_manual_retry_request(
     ingress,
     request_id: str,
     state: Dict[str, Any],
+    *,
+    doc_ids: Optional[Sequence[str]] = None,
 ) -> Optional[str]:
     """Fence recheck + sticky manual-retry publish in ONE critical section.
+
+    ``doc_ids`` limits the request to those documents (``None`` = every FAILED
+    document); the caller validates and de-duplicates them.
 
     The commit step of the two-state startup protocol for
     ``/documents/reprocess_failed``: checking the fence and publishing in
@@ -3527,7 +3541,10 @@ async def commit_manual_retry_request(
     Returns ``None`` on success, or the human-readable refusal message.
     """
     message = PipelineIngressMessage(
-        kind="rescan", retry_failed=True, request_id=request_id
+        kind="rescan",
+        retry_failed=True,
+        request_id=request_id,
+        doc_ids=tuple(doc_ids) if doc_ids is not None else None,
     )
     async with pipeline_status_lock:
         snapshot, recovery_updates = _prepare_pipeline_reservation_decision(

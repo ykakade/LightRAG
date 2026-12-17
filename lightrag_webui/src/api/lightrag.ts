@@ -281,6 +281,10 @@ export type ReprocessFailedResponse = {
   status: 'reprocessing_started'
   message: string
   track_id: string
+  /** Scoped retry only: the FAILED documents queued; null for a full retry. */
+  doc_ids?: string[] | null
+  /** Scoped retry only: requested ids not retried, mapped to their status or "not_found". */
+  skipped?: Record<string, string>
 }
 
 export type DeleteDocResponse = {
@@ -653,8 +657,16 @@ export const scanNewDocuments = async (): Promise<ScanResponse> => {
   return response.data
 }
 
-export const reprocessFailedDocuments = async (): Promise<ReprocessFailedResponse> => {
-  const response = await axiosInstance.post('/documents/reprocess_failed')
+/**
+ * Retry FAILED documents. With `docIds`, only those documents are retried (the
+ * server answers 409 when none of them is FAILED); without it, every one is.
+ */
+export const reprocessFailedDocuments = async (
+  docIds?: string[]
+): Promise<ReprocessFailedResponse> => {
+  const response = docIds
+    ? await axiosInstance.post('/documents/reprocess_failed', { doc_ids: docIds })
+    : await axiosInstance.post('/documents/reprocess_failed')
   return response.data
 }
 

@@ -30,6 +30,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 
 import {
   scanNewDocuments,
+  reprocessFailedDocuments,
   getDocumentsPaginatedWithTimeout,
   DocStatus,
   DocStatusResponse,
@@ -1383,6 +1384,35 @@ export default function DocumentManager() {
     }
   }, [t, startActivityProbe, refreshDocumentsThrottled])
 
+  // Retry only the selected documents. The server queues the ones that are
+  // FAILED and reports the rest as skipped (409 when none of them is FAILED).
+  const [isRetryingSelected, setIsRetryingSelected] = useState(false)
+  const retrySelectedDocuments = useCallback(async () => {
+    if (selectedDocIds.length === 0) return
+    setIsRetryingSelected(true)
+    try {
+      const response = await reprocessFailedDocuments(selectedDocIds)
+      if (!isMountedRef.current) return
+      const queued = response.doc_ids?.length ?? 0
+      const skipped = Object.keys(response.skipped ?? {}).length
+      toast.success(t('documentPanel.retrySelected.started', { count: queued }))
+      if (skipped > 0) {
+        toast.message(t('documentPanel.retrySelected.skipped', { count: skipped }))
+      }
+      setSelectedDocIds([])
+      startActivityProbe('retry')
+    } catch (err) {
+      if (!isMountedRef.current) return
+      if ((err as { status?: number }).status === 409) {
+        toast.message(t('documentPanel.retrySelected.noneFailed'))
+      } else {
+        toast.error(t('documentPanel.retrySelected.error', { error: errorMessage(err) }))
+      }
+    } finally {
+      if (isMountedRef.current) setIsRetryingSelected(false)
+    }
+  }, [selectedDocIds, t, startActivityProbe])
+
   // Handle manual refresh with pagination reset logic
   const handleManualRefresh = useCallback(async () => {
     await enqueueRefresh({
@@ -1685,6 +1715,19 @@ export default function DocumentManager() {
           )}
 
           <div className="flex gap-2">
+            {isSelectionMode && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={retrySelectedDocuments}
+                disabled={isRetryingSelected}
+                side="bottom"
+                tooltip={t('documentPanel.retrySelected.tooltip')}
+              >
+                <RotateCcwIcon className="h-4 w-4" />
+                {t('documentPanel.retrySelected.button')}
+              </Button>
+            )}
             {isSelectionMode && (
               <DeleteDocumentsDialog
                 selectedDocIds={selectedDocIds}
