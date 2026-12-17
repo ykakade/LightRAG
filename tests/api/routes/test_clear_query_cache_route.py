@@ -24,6 +24,8 @@ sys.argv = [sys.argv[0]]
 _document_routes = importlib.import_module("lightrag.api.routers.document_routes")
 sys.argv = _original_argv
 
+from lightrag.lightrag import QueryCachePruneResult  # noqa: E402
+
 DocumentManager = _document_routes.DocumentManager
 create_document_routes = _document_routes.create_document_routes
 
@@ -35,12 +37,27 @@ class _StubRag:
         self.workspace = workspace
         self.error = error
         self.calls: list[list[str]] = []
+        self.prune_calls: list[bool] = []
 
     async def aclear_query_cache(self, cache_types):
         self.calls.append(list(cache_types))
         if self.error is not None:
             raise self.error
         return 7
+
+    async def aprune_query_cache(self, *, dry_run):
+        self.prune_calls.append(dry_run)
+        if self.error is not None:
+            raise self.error
+        return QueryCachePruneResult(
+            scanned=9,
+            kept=4,
+            stale_corpus=3,
+            stale_policy=2,
+            deleted=0 if dry_run else 5,
+            dry_run=dry_run,
+            corpus_versions=("v-now",),
+        )
 
 
 def _route(rag, input_dir):
@@ -123,3 +140,49 @@ def test_the_selector_is_parsed_and_validated_over_http(tmp_path):
     assert (both.status_code, both.json()["deleted"]) == (200, 7)
     assert refused.status_code == 422
     assert rag.calls == [["keywords", "query"]]
+
+
+@pytest.mark.parametrize(
+    ("query", "status", "body"),
+    [
+        (
+            "stale_only=true&cache_type=query",
+            200,
+            {"deleted": 5, "stale": 5, "kept": 4, "dry_run": False},
+        ),
+        (
+            "stale_only=true&dry_run=true",
+            200,
+            {"deleted": 0, "stale": 5, "kept": 4, "dry_run": True},
+        ),
+        ("stale_only=true&cache_type=keywords", 400, None),
+        ("dry_run=true", 400, None),
+    ],
+    ids=["prune", "dry-run", "keywords-refused", "dry-run-needs-stale-only"],
+)
+def test_stale_only_prunes_answers_and_refuses_what_it_cannot_do(
+    tmp_path, query, status, body
+):
+    """``stale_only`` routes to ``aprune_query_cache`` and never to the
+    whole-type clear; keyword rows never go stale, and a dry run of a plain
+    clear is not offered, so both are refused before the core is reached."""
+    rag = _StubRag("unused")
+    app = FastAPI()
+    app.include_router(
+        create_document_routes(rag, DocumentManager(str(tmp_path)), api_key="test-key")
+    )
+    client = TestClient(app)
+
+    response = client.delete(
+        f"/documents/query_cache?{query}", headers={"X-API-Key": "test-key"}
+    )
+
+    assert response.status_code == status, response.text
+    assert rag.calls == []
+    if body is None:
+        assert rag.prune_calls == []
+    else:
+        payload = response.json()
+        assert {k: payload[k] for k in body} == body
+        assert (payload["stale_only"], payload["cache_types"]) == (True, ["query"])
+        assert rag.prune_calls == [body["dry_run"]]

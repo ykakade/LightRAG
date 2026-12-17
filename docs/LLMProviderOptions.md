@@ -343,7 +343,20 @@ processed, clear the relevant cache explicitly. Which one depends on what you tu
   ingested. The tool requires the LightRAG Server to be shut down first (it asks) — a
   running server holds the same namespace in memory and would republish it over the
   tool's work. The same route also refreshes answers that went stale after new
-  documents were ingested. While experimenting, `ENABLE_LLM_CACHE=false` bypasses the
+  documents were ingested.
+
+  Answers cached before a corpus change (an insert, a deletion, a graph edit) are
+  no longer served, but their rows stay. To remove only those rows and keep the
+  answers queries still hit:
+
+  ```bash
+  # count them first
+  curl -X DELETE "http://localhost:9621/documents/query_cache?stale_only=true&dry_run=true"
+  curl -X DELETE "http://localhost:9621/documents/query_cache?stale_only=true"
+  ```
+
+  From Python, `await rag.aprune_query_cache()` (or `rag.prune_query_cache()`) does
+  the same and returns the counts. While experimenting, `ENABLE_LLM_CACHE=false` bypasses the
   cache instead of clearing it.
 
 - **Extraction tuning** (options that change entity/relation extraction). The extraction

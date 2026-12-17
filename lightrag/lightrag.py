@@ -160,6 +160,7 @@ from lightrag.query_validation import (
 )
 from lightrag.chunker import chunking_by_token_size
 from lightrag.operate import (
+    _ANSWER_CACHE_POLICY_VERSION,
     KGRebuildReport,
     _truncate_vdb_content,
     collect_kg_merge_candidates,
@@ -206,6 +207,7 @@ from lightrag.config_store import (
     UPDATED_BY_DELETE,
     advance_corpus_version,
     bind_configuration_identity,
+    read_corpus_version,
     claim_embedding_baseline,
     configured_baseline,
     create_configuration_storage,
@@ -234,6 +236,7 @@ from lightrag.exceptions import (
 )
 from lightrag.utils import (
     Tokenizer,
+    cache_key_has_type,
     cancellation_was_deferred,
     mark_cancellation_deferred,
     TiktokenTokenizer,
@@ -798,6 +801,35 @@ _REFERENCE_CARRYING_CACHE_TYPES: frozenset[str] = frozenset({"extract"})
 # The query-answer cache: the only types ``aclear_query_cache`` may delete
 # outside the destructive reservation. Must stay disjoint from the set above.
 QUERY_CACHE_TYPES: frozenset[str] = frozenset({"query", "keywords"})
+
+# Rows ``aprune_query_cache`` deletes per ``delete`` call, so one call never
+# carries an unbounded id list to the backend.
+_QUERY_CACHE_PRUNE_DELETE_BATCH = 500
+
+
+@dataclass(frozen=True)
+class QueryCachePruneResult:
+    """What ``LightRAG.aprune_query_cache`` found and removed.
+
+    ``scanned`` counts the ``query`` rows read; ``kept`` the ones still
+    reachable; ``stale_corpus`` the rows filed under another corpus version;
+    ``stale_policy`` the rows of another answer-cache policy version, or that
+    record no versions at all. ``deleted`` is ``stale_corpus + stale_policy``
+    after a real run and 0 after a dry run. ``corpus_versions`` are the
+    tokens treated as current (two when the version moved during the scan).
+    """
+
+    scanned: int
+    kept: int
+    stale_corpus: int
+    stale_policy: int
+    deleted: int
+    dry_run: bool
+    corpus_versions: tuple[str, ...]
+
+    @property
+    def stale(self) -> int:
+        return self.stale_corpus + self.stale_policy
 
 
 def _real_graph_chunk_ids(source_id: Any) -> list[str]:
@@ -7543,13 +7575,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             return 0
 
         deleted = await self.llm_response_cache.delete_by_cache_types(types)
-        # A cache commit publishes the whole namespace, extract rows the
-        # pipeline has buffered included, so it must be the ordered, fenced
-        # pair a query commits -- never a bare index_done_callback. Unlike a
-        # query, this caller needs the outcome.
+        await self._commit_query_cache_deletion(f"{deleted} {sorted(types)} cache rows")
+        logger.info(f"Cleared {deleted} {sorted(types)} query cache rows")
+        return deleted
+
+    async def _commit_query_cache_deletion(self, what: str) -> None:
+        """Commit a query-cache deletion, or raise ``RuntimeError``.
+
+        A cache commit publishes the whole namespace, extract rows the
+        pipeline has buffered included, so it must be the ordered, fenced pair
+        a query commits -- never a bare index_done_callback. Unlike a query,
+        a caller that deleted rows needs the outcome.
+        """
         if not await self._query_done():
             raise RuntimeError(
-                f"Deleted {deleted} {sorted(types)} cache rows, but the commit "
+                f"Deleted {what}, but the commit "
                 "did not land: the ordered text_chunks -> llm_response_cache "
                 "commit was withheld or declined. The rows may return after a "
                 "restart; re-run to finish."
@@ -7560,13 +7600,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # buffered after that flush, so it does not fail a clean clear.
         if await self.llm_response_cache.has_retained_writes():
             raise RuntimeError(
-                f"Deleted {deleted} {sorted(types)} cache rows, but the commit "
+                f"Deleted {what}, but the commit "
                 "landed only in part: the cache storage kept operations it "
                 "could not write. They stay buffered in this process and are "
                 "lost with it; re-run to finish."
             )
-        logger.info(f"Cleared {deleted} {sorted(types)} query cache rows")
-        return deleted
 
     def clear_query_cache(self, cache_types: Iterable[str] = QUERY_CACHE_TYPES) -> int:
         """Synchronous version of aclear_query_cache."""
@@ -7574,6 +7612,110 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             lambda: self.aclear_query_cache(cache_types),
             sync_name="clear_query_cache",
             async_name="aclear_query_cache",
+            owning_loop=self._owning_loop,
+        )
+
+    async def _read_current_corpus_version(self) -> str:
+        """Strict-read this workspace's corpus version, or raise."""
+        config = getattr(self, "configuration_storage", None)
+        if config is None:
+            raise RuntimeError(
+                "No configuration storage: the corpus version cannot be read, "
+                "so the query cache cannot be pruned. Call initialize_storages()."
+            )
+        return await read_corpus_version(config, self.workspace)
+
+    async def aprune_query_cache(
+        self, *, dry_run: bool = False
+    ) -> QueryCachePruneResult:
+        """Delete the cached answers no query can look up any more.
+
+        A ``query`` row is kept when it records the current corpus version and
+        the current answer-cache policy version; every other ``query`` row is
+        unreachable and is deleted. ``keywords`` rows and every extraction-side
+        row are never touched. Like ``aclear_query_cache`` this takes no
+        pipeline reservation and is safe during ingestion.
+
+        Caller contract:
+            * The scan reads the whole ``llm_response_cache`` namespace through
+              ``iter_rows``: an operator call, not something for a hot path.
+            * The corpus version is read before and after the scan, and rows of
+              either token are kept. A version that moves twice or more during
+              the scan can still cost one recomputed answer per question; a
+              query that read an older token and writes after the scan leaves
+              its row for the next prune. Both are in *Pruning unreachable
+              answers* in ``docs/design/PurgeRecoveryContract.md``.
+            * ``dry_run=True`` only counts: nothing is deleted or committed.
+
+        Raises:
+            RuntimeError: no configuration storage, or the deletion did not
+                commit (in full). Re-run to finish it.
+            Exception: the corpus version could not be read (nothing deleted),
+                or propagated from the storage (the prune may be partial).
+        """
+        cache = self.llm_response_cache
+        if not cache:
+            logger.warning("No cache storage configured")
+            return QueryCachePruneResult(0, 0, 0, 0, 0, dry_run, ())
+
+        before = await self._read_current_corpus_version()
+        stale_corpus: list[tuple[str, str]] = []
+        stale_policy: list[str] = []
+        scanned = 0
+        async for row in cache.iter_rows():
+            key = row.get("_id")
+            if not isinstance(key, str) or not cache_key_has_type(key, {"query"}):
+                continue
+            scanned += 1
+            queryparam = row.get("queryparam")
+            if not isinstance(queryparam, dict):
+                queryparam = {}
+            token = queryparam.get("corpus_version")
+            if queryparam.get(
+                "answer_cache_version"
+            ) != _ANSWER_CACHE_POLICY_VERSION or not isinstance(token, str):
+                stale_policy.append(key)
+            elif token != before:
+                stale_corpus.append((key, token))
+        # A version written during the scan is the one new queries key on, so
+        # rows already filed under it are reachable: keep them too.
+        after = await self._read_current_corpus_version()
+        stale_corpus_ids = [key for key, token in stale_corpus if token != after]
+        versions = (before,) if after == before else (before, after)
+        stale = len(stale_corpus_ids) + len(stale_policy)
+        result = QueryCachePruneResult(
+            scanned=scanned,
+            kept=scanned - stale,
+            stale_corpus=len(stale_corpus_ids),
+            stale_policy=len(stale_policy),
+            deleted=0 if dry_run else stale,
+            dry_run=dry_run,
+            corpus_versions=versions,
+        )
+        if dry_run or not stale:
+            logger.info(
+                f"Query cache prune ({'dry run' if dry_run else 'nothing stale'}): "
+                f"{scanned} answers scanned, {stale} unreachable"
+            )
+            return result
+
+        ids = stale_corpus_ids + stale_policy
+        for start in range(0, len(ids), _QUERY_CACHE_PRUNE_DELETE_BATCH):
+            await cache.delete(ids[start : start + _QUERY_CACHE_PRUNE_DELETE_BATCH])
+        await self._commit_query_cache_deletion(f"{stale} unreachable query cache rows")
+        logger.info(
+            f"Pruned {stale} unreachable query cache rows "
+            f"({len(stale_corpus_ids)} older corpus versions, {len(stale_policy)} "
+            f"older answer-cache policy); kept {result.kept}"
+        )
+        return result
+
+    def prune_query_cache(self, *, dry_run: bool = False) -> QueryCachePruneResult:
+        """Synchronous version of aprune_query_cache."""
+        return _run_sync(
+            lambda: self.aprune_query_cache(dry_run=dry_run),
+            sync_name="prune_query_cache",
+            async_name="aprune_query_cache",
             owning_loop=self._owning_loop,
         )
 

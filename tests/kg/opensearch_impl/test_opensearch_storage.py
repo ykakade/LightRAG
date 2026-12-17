@@ -945,6 +945,7 @@ class TestKVStorageBatching:
 
         class _Rag:
             aclear_query_cache = LightRAG.aclear_query_cache
+            _commit_query_cache_deletion = LightRAG._commit_query_cache_deletion
             _query_done = LightRAG._query_done
             _chunk_reference_commit_failed = False
             text_chunks = _CommittedChunks()

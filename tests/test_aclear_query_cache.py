@@ -22,9 +22,13 @@ from __future__ import annotations
 import pytest
 
 from lightrag import LightRAG
+from lightrag import config_store as cs
+from lightrag import lightrag as lightrag_module
+from lightrag.exceptions import ConfigurationStorageError
 from lightrag.kg.json_kv_impl import JsonKVStorage
 from lightrag.kg.shared_storage import finalize_share_data, initialize_share_data
 from lightrag.lightrag import QUERY_CACHE_TYPES, _REFERENCE_CARRYING_CACHE_TYPES
+from lightrag.operate import _ANSWER_CACHE_POLICY_VERSION
 from lightrag.utils import load_json
 
 pytestmark = pytest.mark.offline
@@ -74,15 +78,21 @@ class _CacheOnlyRag:
     real implementations."""
 
     aclear_query_cache = LightRAG.aclear_query_cache
+    aprune_query_cache = LightRAG.aprune_query_cache
+    _read_current_corpus_version = LightRAG._read_current_corpus_version
+    _commit_query_cache_deletion = LightRAG._commit_query_cache_deletion
     _query_done = LightRAG._query_done
     _record_chunk_reference_commit_failure = (
         LightRAG._record_chunk_reference_commit_failure
     )
     _chunk_reference_commit_failed = False
 
-    def __init__(self, cache, chunks):
+    workspace = "clearquery"
+
+    def __init__(self, cache, chunks, config=None):
         self.llm_response_cache = cache
         self.text_chunks = chunks
+        self.configuration_storage = config
 
 
 async def _seeded_rag(tmp_path, order: list[str], chunks=_chunk_commit_lands):
@@ -206,3 +216,151 @@ async def test_any_other_type_is_refused_before_deleting(cache_types):
         await rag.aclear_query_cache(cache_types)
 
     assert rag.llm_response_cache.calls == []
+
+
+# --- aprune_query_cache: delete only the answers no query can look up -------
+
+
+class _VersionConfig:
+    """A configuration storage whose corpus version reads return ``tokens`` in
+    turn (the last one repeats), or raise ``error``."""
+
+    supports_strict_point_reads = True
+
+    def __init__(self, *tokens: str, error: Exception | None = None):
+        self._tokens = list(tokens)
+        self._error = error
+        self.reads = 0
+
+    async def get_by_id_strict(self, key):
+        assert key == cs.corpus_version_key("clearquery"), key
+        self.reads += 1
+        if self._error is not None:
+            raise self._error
+        token = self._tokens[min(self.reads, len(self._tokens)) - 1]
+        return cs.make_config_row(
+            scope_workspace="clearquery",
+            suffix=cs.CORPUS_VERSION_SUFFIX,
+            value={"token": token},
+            updated_by="test",
+        )
+
+
+def _answer(corpus_version, policy=_ANSWER_CACHE_POLICY_VERSION):
+    return {
+        "return": "an answer",
+        "cache_type": "query",
+        "queryparam": {
+            "answer_cache_version": policy,
+            "corpus_version": corpus_version,
+        },
+    }
+
+
+# Every way a query row can be (un)reachable, next to rows prune never touches.
+_PRUNE_ROWS = {
+    "mix:query:current": _answer("v-now"),
+    "naive:query:current": _answer("v-now"),
+    "local:query:older-corpus": _answer("v-old"),
+    "global:query:moved-mid-scan": _answer("v-mid"),
+    "hybrid:query:older-policy": _answer("v-now", policy="query-answer-cache-v1"),
+    "mix:query:unversioned": {"return": "an answer", "cache_type": "query"},
+    "hybrid:keywords:k1": {"return": "kw", "cache_type": "keywords"},
+    "default:extract:e1": {"return": "x", "cache_type": "extract"},
+    "default:summary:s1": {"return": "s", "cache_type": "summary"},
+}
+
+
+async def _pruning_rag(tmp_path, order, config):
+    cache = JsonKVStorage(
+        namespace="llm_response_cache",
+        workspace="clearquery",
+        global_config={"working_dir": str(tmp_path)},
+        embedding_func=None,
+    )
+    await cache.initialize()
+    await cache.upsert(_PRUNE_ROWS)
+    await cache.index_done_callback()
+    cache_commit = cache.index_done_callback
+
+    async def _cache_commit():
+        order.append("llm_response_cache")
+        return await cache_commit()
+
+    cache.index_done_callback = _cache_commit
+    return _CacheOnlyRag(cache, _Chunks(order, _chunk_commit_lands), config)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [False, True], ids=["prune", "dry-run"])
+async def test_prune_deletes_only_unreachable_answers(
+    tmp_path, _shared_data, monkeypatch, dry_run
+):
+    """Only query rows of another corpus version or answer-cache policy (or
+    with no versions recorded) go; current answers, keyword rows and the
+    extraction side stay. The deletion is on disk, spans several delete
+    batches and commits through the ordered pair; a dry run only counts."""
+    monkeypatch.setattr(lightrag_module, "_QUERY_CACHE_PRUNE_DELETE_BATCH", 2)
+    order: list[str] = []
+    rag = await _pruning_rag(tmp_path, order, _VersionConfig("v-now"))
+
+    result = await rag.aprune_query_cache(dry_run=dry_run)
+
+    unreachable = {
+        "local:query:older-corpus",
+        "global:query:moved-mid-scan",
+        "hybrid:query:older-policy",
+        "mix:query:unversioned",
+    }
+    assert (
+        result.scanned,
+        result.kept,
+        result.stale_corpus,
+        result.stale_policy,
+        result.deleted,
+        result.corpus_versions,
+    ) == (6, 2, 2, 2, 0 if dry_run else 4, ("v-now",))
+    if dry_run:
+        assert _on_disk(rag) == set(_PRUNE_ROWS)
+        assert order == []
+    else:
+        assert _on_disk(rag) == set(_PRUNE_ROWS) - unreachable
+        assert order == ["text_chunks", "llm_response_cache"], order
+
+
+@pytest.mark.asyncio
+async def test_prune_keeps_answers_of_a_version_written_during_the_scan(
+    tmp_path, _shared_data
+):
+    """The version moves from v-mid to v-now while the scan runs: answers
+    already filed under v-now are what new queries hit, so they stay along
+    with v-mid's; only older versions go."""
+    order: list[str] = []
+    config = _VersionConfig("v-mid", "v-now")
+    rag = await _pruning_rag(tmp_path, order, config)
+
+    result = await rag.aprune_query_cache()
+
+    assert config.reads == 2
+    assert result.corpus_versions == ("v-mid", "v-now")
+    assert (result.kept, result.stale_corpus) == (3, 1)
+    assert "global:query:moved-mid-scan" in _on_disk(rag)
+    assert "mix:query:current" in _on_disk(rag)
+    assert "local:query:older-corpus" not in _on_disk(rag)
+
+
+@pytest.mark.asyncio
+async def test_prune_deletes_nothing_when_the_version_cannot_be_read(
+    tmp_path, _shared_data
+):
+    """Without the current version nothing can be judged unreachable: an
+    unreadable record must refuse the prune, never read as the empty token."""
+    order: list[str] = []
+    config = _VersionConfig(error=RuntimeError("config store is down"))
+    rag = await _pruning_rag(tmp_path, order, config)
+
+    with pytest.raises(ConfigurationStorageError, match="config store is down"):
+        await rag.aprune_query_cache()
+
+    assert _on_disk(rag) == set(_PRUNE_ROWS)
+    assert order == []

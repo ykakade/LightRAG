@@ -625,6 +625,25 @@ class ClearQueryCacheResponse(BaseModel):
         description="The cache types that were cleared"
     )
     message: str = Field(description="Message describing the operation result")
+    stale_only: bool = Field(
+        default=False,
+        description=(
+            "True when only unreachable answers were selected: rows of an "
+            "older corpus version or answer-cache policy"
+        ),
+    )
+    dry_run: bool = Field(
+        default=False,
+        description="True when the rows were only counted; nothing was deleted",
+    )
+    stale: int | None = Field(
+        default=None,
+        description="With stale_only: the unreachable rows found",
+    )
+    kept: int | None = Field(
+        default=None,
+        description="With stale_only: the reachable answers left in place",
+    )
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -6788,14 +6807,39 @@ def create_document_routes(
                 )
             ),
         ] = None,
+        stale_only: Annotated[
+            bool,
+            Query(
+                description=(
+                    "Delete only the cached answers no query can look up any "
+                    "more: rows filed under an older corpus version (every "
+                    "insert, deletion or graph edit moves it) or an older "
+                    "answer-cache policy. Current answers and keyword rows "
+                    "stay. Implies cache_type=query."
+                )
+            ),
+        ] = False,
+        dry_run: Annotated[
+            bool,
+            Query(
+                description=(
+                    "With stale_only: count the unreachable rows without deleting them."
+                )
+            ),
+        ] = False,
     ):
         """
         Clear the query-answer cache without touching documents.
 
         Deletes the cached query answers (``query``) and query keyword
-        extractions (``keywords``) in every query mode. Use it after ingesting
-        documents when the query cache is enabled: a cached answer is keyed on
-        the query, not the corpus, so it is not refreshed by new documents.
+        extractions (``keywords``) in every query mode. A cached answer is
+        keyed on the corpus version, so after a corpus change it is no longer
+        served, but its row stays until this route removes it.
+
+        With ``stale_only=true`` only those unreachable answers go: rows of an
+        older corpus version or answer-cache policy. The answers queries can
+        still hit, and every keyword row, stay. ``dry_run=true`` counts them
+        without deleting. The scan reads the whole LLM cache namespace.
 
         Extraction cache rows are never touched, so documents can still reuse
         the extraction results already paid for. No pipeline reservation is
@@ -6813,6 +6857,41 @@ def create_document_routes(
                 commit landed only in part. The cache may be partly cleared;
                 re-run to finish it.
         """
+        if dry_run and not stale_only:
+            raise HTTPException(
+                status_code=400, detail="dry_run is only supported with stale_only"
+            )
+        if stale_only:
+            if cache_type and set(cache_type) != {"query"}:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "stale_only prunes cached answers only: keyword rows do "
+                        "not depend on the corpus and never become unreachable"
+                    ),
+                )
+            try:
+                result = await rag.aprune_query_cache(dry_run=dry_run)
+            except Exception as e:
+                logger.error(f"Error pruning the query cache: {e}")
+                logger.error(traceback.format_exc())
+                raise internal_server_error(e)
+            verb = "Found" if dry_run else "Deleted"
+            return ClearQueryCacheResponse(
+                status="success",
+                deleted=result.deleted,
+                cache_types=["query"],
+                stale_only=True,
+                dry_run=dry_run,
+                stale=result.stale,
+                kept=result.kept,
+                message=(
+                    f"{verb} {result.stale} unreachable cached answers "
+                    f"({result.stale_corpus} older corpus versions, "
+                    f"{result.stale_policy} older answer-cache policy); "
+                    f"kept {result.kept}."
+                ),
+            )
         types = sorted(set(cache_type or ("query", "keywords")))
         try:
             deleted = await rag.aclear_query_cache(types)

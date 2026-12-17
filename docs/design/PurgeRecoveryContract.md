@@ -272,7 +272,7 @@ are not versioned.
 | A deletion, an insert run, a custom-chunk insert or a rebuild that is **cancelled** or whose process dies after it changed data writes no version (a cancelled admin graph write gives its mutations up at the gate, so it has nothing to report); so does a deletion whose final flush failed and whose buffered writes land with a later flush | stale answers, not reported by this mechanism (the flush failure is logged) | the retry of that operation, the next corpus change, or the manual route |
 | A version write for an operation that changed nothing (a deletion that failed before its first mutation, a run whose documents all failed before any write, an admin graph write refused by its own validation: the gate cannot tell a failure before the first mutation from one after it) | one generation of answers recomputed needlessly | nothing to heal |
 | A storage driver that retries a version write whose first attempt had already committed (a lost acknowledgement) replays the same token; if another operation changed the corpus and wrote its own token inside that retry backoff, the replay restores the earlier one. The token is last-writer-wins by design: KV storages offer no compare-and-set, and a fresh token per retry would need every backend's retry loop to know this record. To recognise it afterwards: the server log has one `Corpus version moved to <token> by <writer>` line per write, the driver's retry warning (`PostgreSQL transient connection issue on attempt ...`) sits between two of them, and the stored row carries the EARLIER line's token and an `updated_at` older than the later line | answers cached between the two writes become reachable again | the next corpus change, or `DELETE /documents/query_cache` |
-| Unreachable rows accumulate, one generation per corpus change | space, and cached text at rest | `DELETE /documents/query_cache` |
+| Unreachable rows accumulate, one generation per corpus change | space, and cached text at rest | `DELETE /documents/query_cache?stale_only=true` removes only them ([Pruning unreachable answers](#pruning-unreachable-answers)); `DELETE /documents/query_cache` removes every cached answer |
 | A JSON configuration storage is one host's file, and a Redis KV deployment defaults to it. Two hosts sharing such a workspace's data do not share the version | stale answers on the host that did not run the operation | a database configuration storage, which [ServerInstanceContract.md](ServerInstanceContract.md) already requires of servers that share data |
 
 **Every operation that changes what a query retrieves moves the version:**
@@ -284,6 +284,43 @@ the insert pipeline, document deletion, the admin graph writes (`acreate_*` /
 retrieves) and both clear paths. A new
 writer of the graph, the chunks or the vectors must be added to that list:
 nothing else tells the answer cache that the corpus moved.
+
+### Pruning unreachable answers
+
+`aprune_query_cache` (`DELETE /documents/query_cache?stale_only=true`)
+deletes the `query` rows no lookup can reach and keeps the rest, so the
+answers of the current corpus survive a cleanup. Each answer row records the
+two versions its key hashed, in `queryparam`: `corpus_version` and
+`answer_cache_version` (`_ANSWER_CACHE_POLICY_VERSION`). A row is **kept**
+when both are current. A row of another policy version, or one that records
+no versions (written before either existed), is unreachable whatever the
+corpus version says. `keywords` rows are not versioned and are never pruned.
+
+- **The rule judges only what a row records.** Other key fields (the LLM
+  identity, the generation parameters, the cosine thresholds) can also make a
+  row unreachable after a configuration change. Those rows are kept: the
+  recorded fields cannot prove they are dead, and keeping a dead row costs
+  space, while deleting a live one costs an LLM call. `DELETE
+  /documents/query_cache` still removes them.
+- **The version is read before and after the scan**, and rows of either
+  token are kept. A corpus change during the scan therefore never deletes the
+  answers queries are now caching under the new token.
+- **A read of the version that fails refuses the prune** before any row is
+  deleted. It is never taken for the empty token: that would judge every
+  answer of a versioned workspace unreachable.
+- **No pipeline reservation**, for the reasons `aclear_query_cache` needs
+  none (the [ordering table](#llm-extraction-cache-reachability) row): the
+  rows name no chunk, and the deletion commits through the same ordered,
+  fenced pair, reported as a failure when it does not land in full.
+- **Cost.** The scan reads the whole `llm_response_cache` namespace through
+  `iter_rows`, extraction rows included, a page at a time. It is an operator
+  call, never run on the ingestion or query path.
+
+| State | Direction | Heals |
+|---|---|---|
+| The version moves twice or more during the scan: answers of an intermediate token, which were current for part of the scan, are deleted | one recomputed answer per question, never a stale answer | nothing to heal |
+| A query that read an older token before the scan writes its answer after the scan reached that key | one unreachable row left behind | the next prune |
+| A row whose `queryparam` was not stored by the backend (a custom KV backend that drops the field) is judged unversioned and deleted | one recomputed answer per question | nothing to heal; every bundled backend stores the field |
 
 ## Deletion rebuild evidence
 
