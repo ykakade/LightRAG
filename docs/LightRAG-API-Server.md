@@ -278,6 +278,8 @@ Minimum inputs per minute for one document:
 - Apart from that per-request bound, lowering `EMBEDDING_FUNC_MAX_ASYNC` or `EMBEDDING_BATCH_NUM` does **not** add capacity: it only spreads the same requests out, so fewer of them are throttled at once.
 - A provider that limits requests rather than inputs needs `vectors / EMBEDDING_BATCH_NUM` requests per commit instead, on bindings that send a batch in one request. Bedrock Titan models take one text per request, so they need `vectors` requests per commit.
 
+**HTTP 413 during embedding.** If an OpenAI or Azure OpenAI endpoint or proxy rejects a batch as too large, LightRAG halves that batch and sends the parts sequentially. It splits again only where needed. Individual texts stay intact and the vectors keep their original order. A 413 for one text still fails the call. Check the gateway body limit in that case. If splits happen often, lower `EMBEDDING_BATCH_NUM` to avoid paying for extra requests. Rate limits (HTTP 429) still use backoff.
+
 ### Create .env File With Setup Tool
 
 Instead of editing `env.example` by hand, you can use the interactive setup wizard to generate a configured `.env` and, when needed, `docker-compose.final.yml`:

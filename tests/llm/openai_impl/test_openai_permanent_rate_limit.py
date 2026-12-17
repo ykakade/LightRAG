@@ -37,6 +37,7 @@ from lightrag.llm.openai import (
     _RateLimitAwareRetry,
     _retry_after_seconds,
     openai_complete_if_cache,
+    _embed_request,
     openai_embed,
 )
 from lightrag.utils import bind_embedding_timeout
@@ -89,7 +90,7 @@ def no_retry_wait(monkeypatch):
     copies it, so patching the attribute here reaches the per-call copy.
     """
     monkeypatch.setattr(openai_complete_if_cache.retry, "wait", wait_none())
-    monkeypatch.setattr(openai_embed.func.retry, "wait", wait_none())
+    monkeypatch.setattr(_embed_request.retry, "wait", wait_none())
 
 
 # ---------------------------------------------------------------------------
@@ -237,7 +238,7 @@ def recorded_sleeps(monkeypatch):
         sleeps.append(seconds)
 
     monkeypatch.setattr(openai_complete_if_cache.retry, "sleep", sleep)
-    monkeypatch.setattr(openai_embed.func.retry, "sleep", sleep)
+    monkeypatch.setattr(_embed_request.retry, "sleep", sleep)
     return sleeps
 
 
@@ -481,7 +482,7 @@ async def test_embed_retries_transient_statuses(
     )
 
     with pytest.raises(error_type) as excinfo:
-        await openai_embed(["hello"])
+        await openai_embed(["hello", "world"])
 
     assert calls[0] == requests
     # The retryable wrapper carries the SDK's error as its cause.

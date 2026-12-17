@@ -27,6 +27,7 @@ from tenacity import wait_none
 from lightrag.llm.openai import (
     _caller_supplied_http_client,
     openai_complete_if_cache,
+    _embed_request,
     openai_embed,
 )
 
@@ -80,7 +81,7 @@ def _make_error_client(error: Exception) -> SimpleNamespace:
 @pytest.fixture
 def no_retry_wait(monkeypatch):
     monkeypatch.setattr(openai_complete_if_cache.retry, "wait", wait_none())
-    monkeypatch.setattr(openai_embed.func.retry, "wait", wait_none())
+    monkeypatch.setattr(_embed_request.retry, "wait", wait_none())
 
 
 @pytest.mark.parametrize(

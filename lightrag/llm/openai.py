@@ -1,6 +1,7 @@
 from ..utils import verbose_debug, VERBOSE_DEBUG
 import asyncio
 import os
+import time
 import logging
 import warnings
 from json import JSONDecodeError
@@ -1288,16 +1289,12 @@ async def nvidia_openai_complete(
 
 
 _EMBED_RETRY = _RateLimitAwareRetry(
-    wait_exponential(multiplier=1, min=4, max=60), embedding_rate_limit_budget
+    wait_exponential(multiplier=1, min=4, max=60),
+    # NVIDIA shares this policy but always sends one batch per call.
+    lambda state: embedding_rate_limit_budget(state) - state.kwargs.get("elapsed", 0.0),
 )
 
 
-@wrap_embedding_func_with_attrs(
-    embedding_dim=1536,
-    max_token_size=8192,
-    model_name="text-embedding-3-small",
-    supports_asymmetric=True,
-)
 @retry(
     stop=_EMBED_RETRY.stop,
     wait=_EMBED_RETRY.wait,
@@ -1317,6 +1314,77 @@ _EMBED_RETRY = _RateLimitAwareRetry(
     # Same as openai_complete_if_cache: surface the last attempt's own error,
     # not a tenacity.RetryError.
     reraise=True,
+)
+async def _embed_request(
+    client: AsyncOpenAI,
+    texts: list[str],
+    api_params: dict[str, Any],
+    token_tracker: Any | None,
+    *,
+    elapsed: float,
+) -> np.ndarray:
+    """Retry one request, with only the batch's remaining 429 budget."""
+    try:
+        response = await client.embeddings.create(input=texts, **api_params)
+    except BadRequestError as e:
+        # A "could not parse JSON body" 400 is transient (corrupted/truncated
+        # request body in transit) and succeeds on retry, exactly like the
+        # same gateway-level failure on the completion path -- the embeddings
+        # endpoint shares the client, the transport and the request-body
+        # parsing stage, so the same corruption can land here. Genuine 400s
+        # (bad params, an unsupported encoding_format/dimensions value) still
+        # fail fast.
+        if "could not parse" in str(e).lower():
+            logger.warning(f"Transient JSON-parse 400 from OpenAI, will retry: {e}")
+            raise TransientBadRequestError(str(e)) from e
+        raise
+
+    usage = getattr(response, "usage", None)
+    if token_tracker and usage is not None:
+        token_counts = {
+            "prompt_tokens": getattr(usage, "prompt_tokens", 0),
+            "total_tokens": getattr(usage, "total_tokens", 0),
+        }
+        token_tracker.add_usage(token_counts)
+    # For the embedding token counter check; a no-op unless one is running.
+    report_embedding_usage(getattr(usage, "prompt_tokens", None))
+
+    rows = response.data
+    # Some compatible endpoints omit indices entirely. Preserve their
+    # response order, but never accept an ambiguous partially indexed batch.
+    indices = [getattr(row, "index", None) for row in rows]
+    if any(index is not None for index in indices):
+        if (
+            len(indices) != len(texts)
+            or any(type(index) is not int for index in indices)
+            or set(indices) != set(range(len(texts)))
+        ):
+            raise ValueError(
+                f"OpenAI-compatible API returned invalid embedding indices "
+                f"for {len(texts)} texts (first 10: {indices[:10]})"
+            )
+        rows = sorted(rows, key=lambda row: row.index)
+    elif len(rows) != len(texts):
+        raise ValueError(
+            f"OpenAI-compatible API returned an invalid embedding count: "
+            f"expected {len(texts)}, got {len(rows)}"
+        )
+
+    return np.array(
+        [
+            np.array(dp.embedding, dtype=np.float32)
+            if isinstance(dp.embedding, list)
+            else np.frombuffer(base64.b64decode(dp.embedding), dtype=np.float32)
+            for dp in rows
+        ]
+    )
+
+
+@wrap_embedding_func_with_attrs(
+    embedding_dim=1536,
+    max_token_size=8192,
+    model_name="text-embedding-3-small",
+    supports_asymmetric=True,
 )
 async def openai_embed(
     texts: list[str],
@@ -1339,6 +1407,8 @@ async def openai_embed(
 
     This function supports both standard OpenAI and Azure OpenAI services. It automatically
     truncates texts that exceed the model's token limit to prevent API errors.
+    HTTP 413 splits a batch into smaller requests without changing individual
+    texts. A single text rejected with 413 raises the original provider error.
 
     Args:
         texts: List of texts to embed.
@@ -1466,10 +1536,7 @@ async def openai_embed(
         api_model = azure_deployment if use_azure and azure_deployment else model
 
         # Prepare API call parameters
-        api_params = {
-            "model": api_model,
-            "input": texts,
-        }
+        api_params: dict[str, Any] = {"model": api_model}
 
         # Add encoding_format parameter (some providers like Yandex don't support base64)
         # OpenAI client defaults to base64, so we must explicitly set it to "float" if disabled
@@ -1479,57 +1546,35 @@ async def openai_embed(
         if embedding_dim is not None:
             api_params["dimensions"] = embedding_dim
 
-        # Make API call
-        response = await openai_async_client.embeddings.create(**api_params)
-
-        usage = getattr(response, "usage", None)
-        if token_tracker and usage is not None:
-            token_counts = {
-                "prompt_tokens": getattr(usage, "prompt_tokens", 0),
-                "total_tokens": getattr(usage, "total_tokens", 0),
-            }
-            token_tracker.add_usage(token_counts)
-        # For the embedding token counter check; a no-op unless one is running.
-        report_embedding_usage(
-            getattr(getattr(response, "usage", None), "prompt_tokens", None)
-        )
-
-        rows = response.data
-        # Some compatible endpoints omit indices entirely. Preserve their
-        # response order, but never accept an ambiguous partially indexed batch.
-        indices = [getattr(row, "index", None) for row in rows]
-        if any(index is not None for index in indices):
-            if (
-                len(indices) != len(texts)
-                or any(type(index) is not int for index in indices)
-                or set(indices) != set(range(len(texts)))
-            ):
-                raise ValueError(
-                    f"OpenAI-compatible API returned invalid embedding indices "
-                    f"for {len(texts)} texts (first 10: {indices[:10]})"
+        # Process contiguous ranges left to right. Only the rejected range
+        # splits, and a transient failure never replays a successful sibling.
+        started = time.monotonic()
+        pending = [texts]
+        parts = []
+        while pending:
+            batch = pending.pop()
+            try:
+                part = await _embed_request(
+                    openai_async_client,
+                    batch,
+                    api_params,
+                    token_tracker,
+                    elapsed=0.0 if batch is texts else time.monotonic() - started,
                 )
-            rows = sorted(rows, key=lambda row: row.index)
-
-        return np.array(
-            [
-                np.array(dp.embedding, dtype=np.float32)
-                if isinstance(dp.embedding, list)
-                else np.frombuffer(base64.b64decode(dp.embedding), dtype=np.float32)
-                for dp in rows
-            ]
-        )
-    except BadRequestError as e:
-        # A "could not parse JSON body" 400 is transient (corrupted/truncated
-        # request body in transit) and succeeds on retry, exactly like the
-        # same gateway-level failure on the completion path -- the embeddings
-        # endpoint shares the client, the transport and the request-body
-        # parsing stage, so the same corruption can land here. Genuine 400s
-        # (bad params, an unsupported encoding_format/dimensions value) still
-        # fail fast.
-        if "could not parse" in str(e).lower():
-            logger.warning(f"Transient JSON-parse 400 from OpenAI, will retry: {e}")
-            raise TransientBadRequestError(str(e)) from e
-        raise
+            except APIStatusError as error:
+                if error.status_code != 413 or len(batch) <= 1:
+                    raise
+                if batch is texts:
+                    logger.info(
+                        "Embedding endpoint returned HTTP 413 for %d texts, "
+                        "splitting the batch into smaller requests",
+                        len(batch),
+                    )
+                middle = len(batch) // 2
+                pending.extend((batch[middle:], batch[:middle]))
+                continue
+            parts.append(part)
+        return parts[0] if len(parts) == 1 else np.concatenate(parts)
     finally:
         await _close_openai_client_if_unowned(
             openai_async_client, caller_supplied_http_client

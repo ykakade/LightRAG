@@ -67,7 +67,7 @@ def _mock_gateway(
     monkeypatch.setattr(
         openai_module.openai_complete_if_cache.retry, "wait", wait_none()
     )
-    monkeypatch.setattr(openai_module.openai_embed.func.retry, "wait", wait_none())
+    monkeypatch.setattr(openai_module._embed_request.retry, "wait", wait_none())
     return requests, clients
 
 
