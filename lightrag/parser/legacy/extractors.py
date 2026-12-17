@@ -307,7 +307,7 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
 
 
 def _extract_pptx(file_bytes: bytes) -> str:
-    """Extract slide text, including tables and stored chart titles, in shape order.
+    """Extract slide text, including tables, chart titles and SmartArt, in shape order.
 
     A table yields one line per row that has text, its cells joined by tabs
     and escaped by :func:`_escape_table_cell`. A merged cell keeps its text in
@@ -326,11 +326,17 @@ def _extract_pptx(file_bytes: bytes) -> str:
     """
     from pptx import Presentation  # type: ignore
     from pptx.exc import InvalidXmlError
+    from pptx.opc.package import Part
     from pptx.parts.chart import ChartPart
+    from pptx.shapes.graphfrm import GraphicFrame
     from pptx.shapes.group import GroupShape
     from pptx.shapes.shapetree import GroupShapes, SlideShapes
 
-    from lightrag.constants import PPTX_MAX_REPEATED_CHART_TITLE_CHARS
+    from lightrag.constants import (
+        PPTX_MAX_REPEATED_CHART_TITLE_CHARS,
+        PPTX_MAX_REPEATED_SMARTART_CHARS,
+    )
+    from .pptx_smartart import diagram_part, diagram_text
 
     pptx_file = BytesIO(file_bytes)
     prs = Presentation(pptx_file)
@@ -359,6 +365,24 @@ def _extract_pptx(file_bytes: bytes) -> str:
         title_lines[part] = line
         return line
 
+    diagrams: dict[Part, str] = {}
+    diagram_remaining = PPTX_MAX_REPEATED_SMARTART_CHARS
+
+    def smartart_lines(frame: GraphicFrame) -> str:
+        nonlocal diagram_remaining
+        part = diagram_part(frame)
+        if part is None:
+            return ""
+        if part not in diagrams:
+            diagrams[part] = diagram_text(part.blob)
+        else:
+            diagram_remaining -= len(diagrams[part])
+            if diagram_remaining < 0:
+                raise LegacyExtractionError(
+                    "PPTX repeated SmartArt diagrams exceed the text limit"
+                )
+        return diagrams[part]
+
     def iter_text(shapes: SlideShapes | GroupShapes) -> Iterator[str]:
         for shape in shapes:
             # Groups have no text of their own; their children can include groups.
@@ -382,6 +406,8 @@ def _extract_pptx(file_bytes: bytes) -> str:
                     continue
                 if isinstance(part, ChartPart):
                     yield chart_title_line(part)
+            elif isinstance(shape, GraphicFrame):
+                yield smartart_lines(shape)
             elif hasattr(shape, "text"):
                 # python-pptx reads a soft break (Shift+Enter) as "\v", which
                 # the pipeline's sanitizer deletes, gluing the words together.

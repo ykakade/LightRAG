@@ -18,7 +18,10 @@ from pptx import Presentation
 from pptx.chart.data import CategoryChartData
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_CONNECTOR
+from pptx.opc.constants import CONTENT_TYPE as CT
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+from pptx.opc.package import Part
+from pptx.opc.packuri import PackURI
 from pptx.util import Inches
 
 from lightrag.parser.legacy.extractors import LegacyExtractionError, extract_text
@@ -504,6 +507,30 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
     )
 
 
+_DGM = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+
+
+def _smartart_part(slide, model):
+    return Part(
+        PackURI("/ppt/diagrams/data1.xml"),
+        CT.DML_DIAGRAM_DATA,
+        slide.part.package,
+        model.encode(),
+    )
+
+
+def _add_smartart(shapes, rid):
+    # python-pptx cannot author SmartArt. Reuse a graphic frame's geometry.
+    frame = shapes.add_table(1, 1, 0, 0, Inches(2), Inches(1))
+    data = frame.element.graphicData
+    data.clear()
+    data.set("uri", _DGM)
+    refs = data.makeelement(f"{{{_DGM}}}relIds")
+    refs.set(qn("r:dm"), rid)
+    data.append(refs)
+    return frame
+
+
 @pytest.mark.offline
 def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
     presentation = Presentation()
@@ -567,6 +594,32 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
                 qn("r:id"),
                 slide.part.relate_to(slide.slide_layout.part, RT.SLIDE_LAYOUT),
             )
+    model = f"""
+    <d:dataModel xmlns:d="{_DGM}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <d:ptLst>
+        <d:pt modelId="3" type="asst"><d:t><a:p><a:r><a:t>Sam</a:t></a:r></a:p></d:t></d:pt>
+        <d:pt modelId="2"><d:t><a:p><a:r><a:t>Lee</a:t></a:r><a:br/>
+          <a:fld><a:t>QA</a:t></a:fld></a:p></d:t></d:pt>
+        <d:pt modelId="1" type="node"><d:t><a:p><a:r><a:t>Eng</a:t></a:r>
+          <a:r><a:t>ineering</a:t></a:r></a:p></d:t></d:pt>
+        <d:pt modelId="0" type="doc"/>
+        <d:pt modelId="5"><d:prSet phldr="1"/><d:t><a:p><a:r><a:t>[Text]</a:t></a:r></a:p></d:t></d:pt>
+        <d:pt modelId="4" type="pres"><d:t><a:p><a:r><a:t>Copy</a:t></a:r></a:p></d:t></d:pt>
+      </d:ptLst>
+      <d:cxnLst>
+        <d:cxn srcId="0" destId="1" srcOrd="0"/>
+        <d:cxn srcId="1" destId="3" srcOrd="1" type="parOf"/>
+        <d:cxn srcId="1" destId="2" srcOrd="0"/>
+        <d:cxn srcId="0" destId="3" srcOrd="0" type="presOf"/>
+      </d:cxnLst>
+    </d:dataModel>"""
+    rid = slide.part.relate_to(_smartart_part(slide, model), RT.DIAGRAM_DATA)
+    slide.shapes.add_group_shape([_add_smartart(slide.shapes, rid)])
+    _add_smartart(slide.shapes, "rId999")
+    _add_smartart(
+        slide.shapes,
+        slide.part.relate_to("https://example.org/data", RT.DIAGRAM_DATA, True),
+    )
     slide.shapes.add_textbox(0, Inches(4), Inches(2), Inches(1)).text = "Footer"
     file_bytes = BytesIO()
     presentation.save(file_bytes)
@@ -575,7 +628,8 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
         "Heading\n"
         "Metric\t\tNotes\n"
         "Latency\t12&emsp;&emsp;ms\tp95<br>p99<br>tail\\\\ref\n"
-        "Units sold\nQuarterly\nProjected units\nFooter\n"
+        "Units sold\nQuarterly\nProjected units\n"
+        "- Engineering\n  - Lee\n    QA\n  - Sam\nFooter\n"
     )
 
 
@@ -609,6 +663,59 @@ def test_extract_text_pptx_counts_repeated_chart_titles_across_slides(monkeypatc
     assert extract_text(deck_bytes(2), "pptx") == "Sales\nSales\n"
     with pytest.raises(LegacyExtractionError, match="repeated chart titles"):
         extract_text(deck_bytes(3), "pptx")
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "model",
+    [
+        "<broken",
+        f"""
+    <!DOCTYPE dataModel [<!ENTITY label "unsafe">]>
+    <dataModel xmlns="{_DGM}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <ptLst><pt modelId="1"><t><a:p><a:r><a:t>&label;</a:t></a:r></a:p></t></pt></ptLst>
+    </dataModel>""",
+    ],
+)
+def test_extract_text_pptx_unreadable_smartart_keeps_slide(model):
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    rid = slide.part.relate_to(_smartart_part(slide, model), RT.DIAGRAM_DATA)
+    _add_smartart(slide.shapes, rid)
+    slide.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "Still here"
+    stream = BytesIO()
+    deck.save(stream)
+    assert extract_text(stream.getvalue(), "pptx") == "Still here\n"
+
+
+@pytest.mark.offline
+def test_extract_text_pptx_shared_cyclic_smartart(monkeypatch):
+    model = f"""
+    <d:dataModel xmlns:d="{_DGM}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <d:ptLst>
+        <d:pt modelId="1"><d:t><a:p><a:r><a:t>Plan</a:t></a:r></a:p></d:t></d:pt>
+        <d:pt modelId="2"><d:t><a:p><a:r><a:t>Build</a:t></a:r></a:p></d:t></d:pt>
+      </d:ptLst>
+      <d:cxnLst>
+        <d:cxn srcId="1" destId="2"/>
+        <d:cxn srcId="2" destId="1"/>
+      </d:cxnLst>
+    </d:dataModel>"""
+    deck = Presentation()
+    first = deck.slides.add_slide(deck.slide_layouts[6])
+    second = deck.slides.add_slide(deck.slide_layouts[6])
+    part = _smartart_part(first, model)
+    _add_smartart(first.shapes, first.part.relate_to(part, RT.DIAGRAM_DATA))
+    _add_smartart(second.shapes, second.part.relate_to(part, RT.DIAGRAM_DATA))
+    stream = BytesIO()
+    deck.save(stream)
+    outline = "- Plan\n  - Build\n"
+    limit = "lightrag.constants.PPTX_MAX_REPEATED_SMARTART_CHARS"
+    monkeypatch.setattr(limit, len(outline))
+    assert extract_text(stream.getvalue(), "pptx") == outline * 2
+    monkeypatch.setattr(limit, len(outline) - 1)
+    with pytest.raises(LegacyExtractionError, match="repeated SmartArt"):
+        extract_text(stream.getvalue(), "pptx")
 
 
 def _docx_bytes(document) -> bytes:
