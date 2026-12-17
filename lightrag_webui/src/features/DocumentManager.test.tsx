@@ -300,6 +300,23 @@ describe('DocumentManager BFCache restore', () => {
 })
 
 describe('DocumentManager post-action refreshes', () => {
+  test('query selection requires every checked row to be processed and hands off only checked IDs and paths', async () => {
+    backend.docs.push(...backend.failedDocs)
+    const user = userEvent.setup()
+    const selections: unknown[] = []
+    renderWithProviders(<DocumentManager onQuerySelection={docs => selections.push(docs)} />)
+    await waitFor(() => expect(rowFor(FAILED_ID) !== null).toBe(true))
+    const toggle = (id: string) => user.click(within(rowFor(id)!).getByRole('checkbox'))
+    await toggle(DOC_ID)
+    await toggle(FAILED_ID)
+    const ask = () => screen.getByRole('button', { name: 'Ask selected' })
+    expect(ask().hasAttribute('disabled')).toBe(true)
+    await toggle(FAILED_ID)
+    await user.click(ask())
+    expect(selections).toEqual([[{ id: DOC_ID, file_path: DOC_ID + '.txt' }]])
+    expect(screen.queryAllByRole('button', { name: 'Delete' })).toHaveLength(0)
+  })
+
   test('partially deleted documents have a badge, filter and retry selection', async () => {
     backend.docs = [{ ...makeDoc(DOC_ID), status: 'deleting' }]
     backend.recordFilters = true

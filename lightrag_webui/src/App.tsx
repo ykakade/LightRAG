@@ -6,7 +6,7 @@ import { SiteInfo } from '@/lib/constants'
 import { entryHomeHref } from '@/lib/pathPrefix'
 import { useBackendState, useAuthStore } from '@/stores/state'
 import { useSettingsStore } from '@/stores/settings'
-import { getAuthStatus } from '@/api/lightrag'
+import { getAuthStatus, type DocStatusResponse } from '@/api/lightrag'
 import {
   activateLoginIdentityFromToken,
   useIdentityEpochStore
@@ -34,6 +34,11 @@ function App() {
   // Bumped by the cross-tab identity watch: remounting the retrieval view
   // drops the live session state that belonged to the previous identity.
   const identityEpoch = useIdentityEpochStore((s) => s.epoch)
+  // Keep the filter out of persisted query settings shared with /workspace.
+  const [selection, setSelection] = useState<{
+    epoch: number
+    documents: Pick<DocStatusResponse, 'id' | 'file_path'>[]
+  }>()
   const versionCheckRef = useRef(false); // Prevent duplicate calls in Vite dev mode
   const healthCheckInitializedRef = useRef(false); // Prevent duplicate health checks in Vite dev mode
   const pageRestoreGeneration = usePageRestoreGeneration()
@@ -199,7 +204,7 @@ function App() {
           // Main content after initialization
           <main className="flex h-screen w-screen overflow-hidden">
             <Tabs
-              defaultValue={currentTab}
+              value={currentTab}
               className="!m-0 flex grow flex-col !p-0 overflow-hidden"
               onValueChange={handleTabChange}
             >
@@ -207,7 +212,10 @@ function App() {
               <div className="relative grow">
                 <TabsContent value="documents" className="absolute top-0 right-0 bottom-0 left-0 overflow-auto">
                   <ErrorBoundary>
-                    <DocumentManager />
+                    <DocumentManager onQuerySelection={(documents) => {
+                      setSelection({ epoch: identityEpoch, documents })
+                      handleTabChange('retrieval')
+                    }} />
                   </ErrorBoundary>
                 </TabsContent>
                 <TabsContent value="knowledge-graph" className="absolute top-0 right-0 bottom-0 left-0 overflow-hidden">
@@ -217,7 +225,11 @@ function App() {
                 </TabsContent>
                 <TabsContent value="retrieval" className="absolute top-0 right-0 bottom-0 left-0 overflow-hidden">
                   <ErrorBoundary>
-                    <RetrievalView key={identityEpoch} />
+                    <RetrievalView
+                      key={identityEpoch}
+                      documents={selection?.epoch === identityEpoch ? selection.documents : undefined}
+                      onClearDocuments={() => setSelection(undefined)}
+                    />
                   </ErrorBoundary>
                 </TabsContent>
               </div>

@@ -1,6 +1,6 @@
 /// <reference types="bun" />
 import { afterEach, describe, expect, test } from 'bun:test'
-import { act, cleanup, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react'
 
 import {
   __resetPaginatedDocumentRequestsForTests,
@@ -8,6 +8,11 @@ import {
 } from '@/api/lightrag'
 import { renderWithProviders } from '@/test/render'
 import { useBackendState } from '@/stores/state'
+import { useState } from 'react'
+import type { InternalAxiosRequestConfig } from 'axios'
+import { useQuerySettingsStore } from '@/stores/querySettings'
+import { useWebuiRetrievalHistoryStore } from '@/stores/webuiRetrievalHistory'
+import { captureProcessState, restoreProcessState } from '@/test/processState'
 import DocumentManager from './DocumentManager'
 import RetrievalView from './RetrievalView'
 import StatusIndicator from '@/components/status/StatusIndicator'
@@ -168,4 +173,47 @@ describe('admin retrieval layout', () => {
       right: STATUS_INSET_PX
     })
   })
+})
+
+test('a document filter blocks bypass, preserves custom IDs and clears without changing saved settings', async () => {
+  const stores = [useQuerySettingsStore, useWebuiRetrievalHistoryStore]
+  const saved = captureProcessState(stores)
+  const requests: Record<string, unknown>[] = []
+  __setAxiosAdapterForTests(async (config: InternalAxiosRequestConfig) => {
+    if (config.url === '/query') requests.push(JSON.parse(config.data))
+    return { data: { response: 'Answer' }, status: 200, statusText: 'OK', headers: {}, config }
+  })
+  function FilteredView() {
+    const [documents, setDocuments] = useState([
+      { id: ' first, id ', file_path: 'one.pdf' },
+      { id: 'second', file_path: 'two.pdf' }
+    ])
+    return <RetrievalView documents={documents} onClearDocuments={() => setDocuments([])} />
+  }
+  try {
+    useQuerySettingsStore.getState().updateQuerySettings({ stream: false, mode: 'mix' })
+    renderWithProviders(<FilteredView />)
+    const input = document.getElementById('query-input') as HTMLInputElement
+    const send = (value: string) => {
+      fireEvent.change(input, { target: { value } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+    }
+    fireEvent.click(screen.getByText('Selected documents (2)'))
+    expect(screen.getAllByText('two.pdf')).toHaveLength(1)
+    send('/bypass What changed?')
+    expect(screen.getAllByText(/Bypass skips retrieval/)).toHaveLength(1)
+    expect(input.value).toBe('/bypass What changed?')
+    expect(requests).toHaveLength(0)
+    send('/local What changed?')
+    await waitFor(() => expect(input.disabled).toBe(false))
+    expect(requests[0]).toMatchObject({ mode: 'local', doc_ids: [' first, id ', 'second'] })
+    expect(useQuerySettingsStore.getState().querySettings).not.toHaveProperty('doc_ids')
+    fireEvent.click(screen.getByRole('button', { name: 'Search all documents' }))
+    send('What else changed?')
+    await waitFor(() => expect(requests).toHaveLength(2))
+    expect(requests[1]).not.toHaveProperty('doc_ids')
+  } finally {
+    cleanup()
+    restoreProcessState(stores, saved)
+  }
 })

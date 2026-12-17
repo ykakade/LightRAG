@@ -42,7 +42,7 @@ import { toast } from 'sonner'
 import { useBackendState } from '@/stores/state'
 import { copyToClipboard } from '@/utils/clipboard'
 
-import { RefreshCwIcon, ActivityIcon, ArrowUpIcon, ArrowDownIcon, RotateCcwIcon, CheckSquareIcon, XIcon, AlertTriangle, Info, CopyIcon } from 'lucide-react'
+import { MessageSquareTextIcon, RefreshCwIcon, ActivityIcon, ArrowUpIcon, ArrowDownIcon, RotateCcwIcon, CheckSquareIcon, XIcon, AlertTriangle, Info, CopyIcon } from 'lucide-react'
 import PipelineStatusDialog from '@/components/documents/PipelineStatusDialog'
 import {
   getStatusRequestFilters,
@@ -485,7 +485,9 @@ const writeDocumentUrlState = (state: {
 const SORT_HEADER_BUTTON_CLASS =
   '-mx-2 flex h-10 cursor-pointer items-center px-2 font-medium hover:bg-gray-200 focus-visible:ring-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:outline-none dark:hover:bg-gray-800'
 
-export default function DocumentManager() {
+export default function DocumentManager({ onQuerySelection }: {
+  onQuerySelection?: (documents: Pick<DocStatusResponse, 'id' | 'file_path'>[]) => void
+}) {
   // Track component mount status
   const isMountedRef = useRef(true);
 
@@ -713,6 +715,18 @@ export default function DocumentManager() {
   const currentPageDocIds = useMemo(() => {
     return filteredAndSortedDocs.map(doc => doc.id)
   }, [filteredAndSortedDocs])
+
+  // Polling can move a checked row off this page or change its status.
+  // Never silently narrow a mixed or stale selection to the surviving rows.
+  const queryDocuments = useMemo(() => {
+    if (!selectedDocIds.length) return []
+    const selected = new Set(selectedDocIds)
+    return filteredAndSortedDocs
+      .filter(doc => selected.has(doc.id) && doc.status === 'processed')
+      .map(({ id, file_path }) => ({ id, file_path }))
+  }, [filteredAndSortedDocs, selectedDocIds])
+
+  const canQuerySelection = queryDocuments.length === selectedDocIds.length && selectedDocIds.length <= 1000
 
   const selectedCurrentPageCount = useMemo(() => {
     return currentPageDocIds.filter(id => selectedDocIds.includes(id)).length
@@ -1645,7 +1659,7 @@ export default function DocumentManager() {
         <CardTitle className="text-lg">{t('documentPanel.documentManager.title')}</CardTitle>
       </CardHeader>
       <CardContent className="flex-1 flex flex-col min-h-0 overflow-auto">
-        <div className="flex justify-between items-center gap-2 mb-2">
+        <div className="flex flex-wrap justify-between items-center gap-2 mb-2">
           <div className="flex gap-2">
             <Button
               variant="outline"
@@ -1684,7 +1698,26 @@ export default function DocumentManager() {
             />
           )}
 
-          <div className="flex gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {isSelectionMode && onQuerySelection && !canQuerySelection && (
+              <span className="max-w-56 text-xs text-muted-foreground">
+                {t('documentPanel.documentManager.querySelectionHint')}
+              </span>
+            )}
+            {isSelectionMode && onQuerySelection && (
+              <Button
+                size="sm"
+                disabled={!canQuerySelection}
+                tooltip={t('documentPanel.documentManager.querySelectionHint')}
+                side="bottom"
+                onClick={() => {
+                  onQuerySelection(queryDocuments)
+                  handleDeselectAll()
+                }}
+              >
+                <MessageSquareTextIcon /> {t('documentPanel.documentManager.querySelection')}
+              </Button>
+            )}
             {isSelectionMode && (
               <DeleteDocumentsDialog
                 selectedDocIds={selectedDocIds}

@@ -191,6 +191,8 @@ export type Message = {
 }
 
 export type QueryRequest = {
+  /** Restrict retrieval to processed documents. Omit to search all. */
+  doc_ids?: string[]
   query: string
   /** Specifies the retrieval mode. */
   mode: QueryMode

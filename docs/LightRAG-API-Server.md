@@ -1391,6 +1391,8 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 
 ### Restricting a Query to Documents
 
+In the admin WebUI, check processed documents on one page of the document list and choose **Ask selected**. Expand **Selected documents** above the question box to review the paths and IDs. The filter applies to follow-up questions until you choose **Search all documents**, replace the selection, reload the page or change identity. It stays out of the shared workspace settings. Use a matching server version because older servers may ignore `doc_ids`.
+
 `/query`, `/query/stream` and `/query/data` accept an optional `doc_ids` list (at most 1000 ids), in every mode except `bypass`. Every chunk and reference in the answer comes from those documents.
 
 - With `"mode": "naive"`, the vector search reads only the chunks of those documents and returns the selection's own `chunk_top_k` nearest chunks.
