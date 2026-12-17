@@ -10,6 +10,9 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from lightrag.base import DeletionResult
 from lightrag.exceptions import (
     AdminWriteHoldExceededError,
+    GraphEditConflictError,
+    GraphEditNotFoundError,
+    GraphEditNotRevertibleError,
     PipelineReservationConflictError,
 )
 from lightrag.utils import logger
@@ -989,6 +992,83 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
         except Exception as e:
             error_msg = f"Error deleting relation from '{request.source_entity}' to '{request.target_entity}': {str(e)}"
             logger.error(error_msg)
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+
+    @router.get("/graph/edits", dependencies=[Depends(combined_auth)])
+    async def list_graph_edits(
+        limit: int = Query(50, ge=1, le=1000, description="Newest entries to return"),
+        operation: Optional[str] = Query(
+            None, description="Only entries of this operation, e.g. edit_entity"
+        ),
+    ):
+        """List journaled manual graph edits, newest first.
+
+        Needs ``GRAPH_EDIT_JOURNAL=true``; otherwise ``enabled`` is false and
+        the list is empty. Each entry holds the editable state of the touched
+        objects before and after the edit, whether it can be reverted, and
+        ``reverted_by`` once it has been. See docs/GraphEditJournal.md.
+        """
+        try:
+            edits = await rag.aget_graph_edits(limit=limit, operation=operation)
+            return {
+                "enabled": bool(getattr(rag, "graph_edit_journal", False)),
+                "edits": edits,
+            }
+        except Exception as e:
+            logger.error(f"Error listing graph edits: {str(e)}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+
+    @router.get("/graph/edits/{edit_id}", dependencies=[Depends(combined_auth)])
+    async def get_graph_edit(edit_id: str):
+        """Return one journaled graph edit (404 when unknown or disabled)."""
+        try:
+            return await rag.aget_graph_edit(edit_id)
+        except GraphEditNotFoundError as nf:
+            raise HTTPException(status_code=404, detail=str(nf))
+        except Exception as e:
+            logger.error(f"Error reading graph edit '{edit_id}': {str(e)}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+
+    @router.post("/graph/edits/{edit_id}/revert", dependencies=[Depends(combined_auth)])
+    async def revert_graph_edit(edit_id: str):
+        """Undo one journaled graph edit.
+
+        Returns the journal entry recording the revert. 404: unknown edit or
+        journal disabled. 400: the edit is a merge, a rename, a revert, or was
+        already reverted. 409: the graph changed after the edit (revert the
+        later edit first), or the admin write gate refused. Nothing is written
+        on any refusal.
+        """
+        try:
+            await check_pipeline_busy_or_raise(rag)
+            entry = await rag.arevert_graph_edit(edit_id)
+            return {
+                "status": "success",
+                "message": "Graph edit reverted",
+                "data": entry,
+            }
+        except HTTPException:
+            raise
+        except GraphEditNotFoundError as nf:
+            raise HTTPException(status_code=404, detail=str(nf))
+        except GraphEditNotRevertibleError as nr:
+            raise HTTPException(status_code=400, detail=str(nr))
+        except GraphEditConflictError as conflict:
+            raise HTTPException(status_code=409, detail=str(conflict))
+        except PipelineReservationConflictError as gate_refusal:
+            raise _gate_refusal_to_http(gate_refusal)
+        except AdminWriteHoldExceededError as hold_exceeded:
+            raise _hold_exceeded_to_http(
+                hold_exceeded, f"reverting graph edit '{edit_id}'"
+            )
+        except ValueError as ve:
+            logger.error(f"Validation error reverting graph edit '{edit_id}': {ve}")
+            raise HTTPException(status_code=400, detail=str(ve))
+        except Exception as e:
+            logger.error(f"Error reverting graph edit '{edit_id}': {str(e)}")
             logger.error(traceback.format_exc())
             raise internal_server_error(e)
 

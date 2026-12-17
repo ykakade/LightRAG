@@ -1676,6 +1676,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     Declared at the end because field order is public API.
     """
 
+    graph_edit_journal: bool = field(
+        default_factory=lambda: get_env_value("GRAPH_EDIT_JOURNAL", False, bool)
+    )
+    """Record every manual graph edit (create / edit / merge / delete of entities
+    and relations) with its before and after state, so it can be audited with
+    ``aget_graph_edits`` and undone with ``arevert_graph_edit``. Off by default
+    (``GRAPH_EDIT_JOURNAL``). See docs/GraphEditJournal.md. Declared at the end
+    because field order is public API."""
+
     def _mark_addon_params_dirty(self) -> None:
         self._addon_params_dirty = True
 
@@ -10339,10 +10348,18 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         from lightrag.utils_graph import adelete_by_entity
 
+        journal = self._graph_edit_journal_store()
         async with self._admin_write_gate(
             "adelete_by_entity", rewrites_neighbour_edges=True
         ):
-            return await adelete_by_entity(
+            before = None
+            if journal is not None:
+                from lightrag import graph_edit_journal as gej
+
+                before = await gej.snapshot_entity_with_relations(
+                    self.chunk_entity_relation_graph, entity_name
+                )
+            result = await adelete_by_entity(
                 self.chunk_entity_relation_graph,
                 self.entities_vdb,
                 self.relationships_vdb,
@@ -10350,6 +10367,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 entity_chunks_storage=self.entity_chunks,
                 relation_chunks_storage=self.relation_chunks,
             )
+            if journal is not None and result.status == "success":
+                await self._journal_entity_deletion(journal, entity_name, before)
+            return result
 
     def delete_by_entity(self, entity_name: str) -> DeletionResult:
         """Synchronously delete an entity and all its relationships.
@@ -10383,14 +10403,34 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         from lightrag.utils_graph import adelete_by_relation
 
+        journal = self._graph_edit_journal_store()
         async with self._admin_write_gate("adelete_by_relation"):
-            return await adelete_by_relation(
+            before = None
+            if journal is not None:
+                from lightrag import graph_edit_journal as gej
+
+                before = await gej.snapshot_relation(
+                    self.chunk_entity_relation_graph, source_entity, target_entity
+                )
+            result = await adelete_by_relation(
                 self.chunk_entity_relation_graph,
                 self.relationships_vdb,
                 source_entity,
                 target_entity,
                 relation_chunks_storage=self.relation_chunks,
             )
+            if journal is not None and result.status == "success":
+                await self._journal_relation_write(
+                    journal,
+                    gej.OP_DELETE_RELATION,
+                    before,
+                    request={
+                        "source_entity": source_entity,
+                        "target_entity": target_entity,
+                    },
+                    after_exists=False,
+                )
+            return result
 
     def delete_by_relation(
         self, source_entity: str, target_entity: str
@@ -10519,10 +10559,18 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         from lightrag.utils_graph import aedit_entity
 
+        journal = self._graph_edit_journal_store()
         async with self._admin_write_gate(
             "aedit_entity", rewrites_neighbour_edges="entity_name" in updated_data
         ):
-            return await aedit_entity(
+            before = None
+            if journal is not None:
+                from lightrag import graph_edit_journal as gej
+
+                before = await gej.snapshot_entity(
+                    self.chunk_entity_relation_graph, entity_name
+                )
+            result = await aedit_entity(
                 self.chunk_entity_relation_graph,
                 self.entities_vdb,
                 self.relationships_vdb,
@@ -10533,6 +10581,19 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 self.entity_chunks,
                 self.relation_chunks,
             )
+            if journal is not None:
+                await self._journal_entity_edit(
+                    journal,
+                    before,
+                    result,
+                    request={
+                        "entity_name": entity_name,
+                        "updated_data": dict(updated_data),
+                        "allow_rename": allow_rename,
+                        "allow_merge": allow_merge,
+                    },
+                )
+            return result
 
     def edit_entity(
         self,
@@ -10573,8 +10634,16 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         from lightrag.utils_graph import aedit_relation
 
+        journal = self._graph_edit_journal_store()
         async with self._admin_write_gate("aedit_relation"):
-            return await aedit_relation(
+            before = None
+            if journal is not None:
+                from lightrag import graph_edit_journal as gej
+
+                before = await gej.snapshot_relation(
+                    self.chunk_entity_relation_graph, source_entity, target_entity
+                )
+            result = await aedit_relation(
                 self.chunk_entity_relation_graph,
                 self.entities_vdb,
                 self.relationships_vdb,
@@ -10583,6 +10652,18 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 updated_data,
                 self.relation_chunks,
             )
+            if journal is not None:
+                await self._journal_relation_write(
+                    journal,
+                    gej.OP_EDIT_RELATION,
+                    before,
+                    request={
+                        "source_entity": source_entity,
+                        "target_entity": target_entity,
+                        "updated_data": dict(updated_data),
+                    },
+                )
+            return result
 
     def edit_relation(
         self, source_entity: str, target_entity: str, updated_data: dict[str, Any]
@@ -10612,8 +10693,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         from lightrag.utils_graph import acreate_entity
 
+        journal = self._graph_edit_journal_store()
         async with self._admin_write_gate("acreate_entity"):
-            return await acreate_entity(
+            result = await acreate_entity(
                 self.chunk_entity_relation_graph,
                 self.entities_vdb,
                 self.relationships_vdb,
@@ -10623,6 +10705,24 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 entity_chunks_storage=self.entity_chunks,
                 relation_chunks_storage=self.relation_chunks,
             )
+            if journal is not None:
+                from lightrag import graph_edit_journal as gej
+
+                stored_name = result.get("entity_name", entity_name)
+                await gej.record(
+                    journal,
+                    gej.new_entry(
+                        gej.OP_CREATE_ENTITY,
+                        target={"entity": stored_name},
+                        request={
+                            "entity_name": entity_name,
+                            "entity_data": dict(entity_data),
+                        },
+                        before=None,
+                        after=gej.entity_state(result.get("graph_data")),
+                    ),
+                )
+            return result
 
     def create_entity(
         self, entity_name: str, entity_data: dict[str, Any]
@@ -10656,8 +10756,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         from lightrag.utils_graph import acreate_relation
 
+        journal = self._graph_edit_journal_store()
         async with self._admin_write_gate("acreate_relation"):
-            return await acreate_relation(
+            result = await acreate_relation(
                 self.chunk_entity_relation_graph,
                 self.entities_vdb,
                 self.relationships_vdb,
@@ -10667,6 +10768,22 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 before_create=self._migrate_chunk_tracking_before_creation,
                 relation_chunks_storage=self.relation_chunks,
             )
+            if journal is not None:
+                from lightrag import graph_edit_journal as gej
+
+                src = result.get("src_entity", source_entity)
+                tgt = result.get("tgt_entity", target_entity)
+                await self._journal_relation_write(
+                    journal,
+                    gej.OP_CREATE_RELATION,
+                    (src, tgt, None),
+                    request={
+                        "source_entity": source_entity,
+                        "target_entity": target_entity,
+                        "relation_data": dict(relation_data),
+                    },
+                )
+            return result
 
     def create_relation(
         self, source_entity: str, target_entity: str, relation_data: dict[str, Any]
@@ -10713,10 +10830,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         from lightrag.utils_graph import amerge_entities
 
+        journal = self._graph_edit_journal_store()
         async with self._admin_write_gate(
             "amerge_entities", rewrites_neighbour_edges=True
         ):
-            return await amerge_entities(
+            before = None
+            if journal is not None:
+                from lightrag import graph_edit_journal as gej
+
+                before = {}
+                for name in [*(source_entities or []), target_entity]:
+                    stored, state = await gej.snapshot_entity(
+                        self.chunk_entity_relation_graph, name
+                    )
+                    before[str(stored)] = state
+            result = await amerge_entities(
                 self.chunk_entity_relation_graph,
                 self.entities_vdb,
                 self.relationships_vdb,
@@ -10727,6 +10855,31 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 self.entity_chunks,
                 self.relation_chunks,
             )
+            if journal is not None:
+                stored, after = await gej.snapshot_entity(
+                    self.chunk_entity_relation_graph,
+                    result.get("entity_name", target_entity),
+                )
+                await gej.record(
+                    journal,
+                    gej.new_entry(
+                        gej.OP_MERGE_ENTITIES,
+                        target={
+                            "source_entities": list(source_entities or []),
+                            "target_entity": stored,
+                        },
+                        request={
+                            "source_entities": list(source_entities or []),
+                            "target_entity": target_entity,
+                            "merge_strategy": merge_strategy,
+                            "target_entity_data": target_entity_data,
+                        },
+                        before=before,
+                        after=after,
+                        not_revertible_reason="a merge cannot be undone automatically",
+                    ),
+                )
+            return result
 
     def merge_entities(
         self,
@@ -10743,6 +10896,145 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             async_name="amerge_entities",
             owning_loop=self._owning_loop,
         )
+
+    # ------------------------------------------------------------------
+    # Graph edit journal (docs/GraphEditJournal.md)
+    # ------------------------------------------------------------------
+
+    def _graph_edit_journal_store(self):
+        """The workspace's journal, or None when ``graph_edit_journal`` is off."""
+        # getattr: test doubles build LightRAG without running __init__.
+        if not getattr(self, "graph_edit_journal", False):
+            return None
+        from lightrag.graph_edit_journal import GraphEditJournal
+
+        return GraphEditJournal.for_workspace(self.working_dir, self.workspace)
+
+    async def _journal_entity_edit(self, journal, before, result, *, request) -> None:
+        from lightrag import graph_edit_journal as gej
+
+        summary = result.get("operation_summary") or {}
+        stored_name, before_state = before
+        final_name = summary.get("final_entity") or result.get(
+            "entity_name", stored_name
+        )
+        _, after_state = await gej.snapshot_entity(
+            self.chunk_entity_relation_graph, final_name
+        )
+        reason = None
+        if summary.get("merged"):
+            reason = "the edit merged the entity into another one"
+        elif summary.get("renamed") or final_name != stored_name:
+            reason = "a rename cannot be undone automatically"
+        elif summary.get("operation_status", "success") != "success":
+            reason = "the edit did not complete"
+        elif before_state is None:
+            reason = "the entity's state before the edit was not captured"
+        await gej.record(
+            journal,
+            gej.new_entry(
+                gej.OP_EDIT_ENTITY,
+                target={"entity": stored_name}
+                if final_name == stored_name
+                else {"entity": stored_name, "final_entity": final_name},
+                request=request,
+                before=before_state,
+                after=after_state,
+                not_revertible_reason=reason,
+            ),
+        )
+
+    async def _journal_relation_write(
+        self, journal, operation, before, *, request, after_exists=True
+    ) -> None:
+        from lightrag import graph_edit_journal as gej
+
+        src, tgt, before_state = before
+        after_state = None
+        if after_exists:
+            _, _, after_state = await gej.snapshot_relation(
+                self.chunk_entity_relation_graph, src, tgt
+            )
+        reason = None
+        if operation != gej.OP_CREATE_RELATION and before_state is None:
+            reason = "the relation's state before the edit was not captured"
+        await gej.record(
+            journal,
+            gej.new_entry(
+                operation,
+                target={"source": src, "target": tgt},
+                request=request,
+                before=before_state,
+                after=after_state,
+                not_revertible_reason=reason,
+            ),
+        )
+
+    async def _journal_entity_deletion(self, journal, entity_name, before) -> None:
+        from lightrag import graph_edit_journal as gej
+
+        reason = None
+        if before is None:
+            reason = "the entity's state before the deletion was not captured"
+        elif any(r["source"] == r["target"] for r in before["relations"]):
+            reason = "the entity had a self-loop relation, which cannot be recreated"
+        elif any(r["state"] is None for r in before["relations"]):
+            reason = "a relation's state before the deletion was not captured"
+        await gej.record(
+            journal,
+            gej.new_entry(
+                gej.OP_DELETE_ENTITY,
+                target={"entity": before["entity_name"] if before else entity_name},
+                request={"entity_name": entity_name},
+                before=before,
+                after=None,
+                not_revertible_reason=reason,
+            ),
+        )
+
+    async def aget_graph_edits(
+        self, limit: int = 50, operation: str | None = None
+    ) -> list[dict[str, Any]]:
+        """The newest ``limit`` journaled graph edits, newest first.
+
+        Each entry carries ``reverted_by`` (the id of the revert that undid it,
+        or None). Returns an empty list when ``graph_edit_journal`` is off.
+        """
+        journal = self._graph_edit_journal_store()
+        if journal is None:
+            return []
+        return await journal.list(limit=limit, operation=operation)
+
+    async def aget_graph_edit(self, edit_id: str) -> dict[str, Any]:
+        """One journaled graph edit; ``GraphEditNotFoundError`` if unknown."""
+        from lightrag.exceptions import GraphEditNotFoundError
+
+        journal = self._graph_edit_journal_store()
+        if journal is None:
+            raise GraphEditNotFoundError("The graph edit journal is disabled")
+        return await journal.get(edit_id)
+
+    async def arevert_graph_edit(self, edit_id: str) -> dict[str, Any]:
+        """Undo one journaled graph edit and return the ``revert`` entry.
+
+        Revertible: entity / relation creation, edits that did not rename or
+        merge, and deletions. Merges, renames and reverts are journaled but not
+        revertible (``GraphEditNotRevertibleError``). The revert writes nothing
+        and raises ``GraphEditConflictError`` unless the graph still holds the
+        state the edit left behind, so a later change is never overwritten;
+        revert the later edit first. Runs under the admin write gate.
+        """
+        from lightrag import graph_edit_journal as gej
+        from lightrag.exceptions import GraphEditNotFoundError
+
+        await self._raise_if_recovery_required()
+        journal = self._graph_edit_journal_store()
+        if journal is None:
+            raise GraphEditNotFoundError("The graph edit journal is disabled")
+        async with self._admin_write_gate(
+            "arevert_graph_edit", rewrites_neighbour_edges=True
+        ):
+            return await gej.revert(self, journal, edit_id)
 
     async def aexport_data(
         self,

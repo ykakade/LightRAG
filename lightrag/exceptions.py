@@ -1295,3 +1295,23 @@ class QueryDocFilterError(ValueError):
     or unprocessed document, ``bypass`` mode, or a chunk vector storage that
     cannot filter by document. Raised before any retrieval; the API answers
     it with HTTP 400."""
+
+
+class GraphEditNotFoundError(KeyError):
+    """No graph edit journal entry has the requested id (or the journal is
+    disabled). The API answers it with HTTP 404."""
+
+    def __str__(self) -> str:  # KeyError would quote the message
+        return str(self.args[0]) if self.args else ""
+
+
+class GraphEditNotRevertibleError(ValueError):
+    """The journal entry records an edit that cannot be undone: a merge, a
+    rename, a revert, an edit that has already been reverted, or one whose
+    before-state was not captured. The API answers it with HTTP 400."""
+
+
+class GraphEditConflictError(RuntimeError):
+    """The graph no longer matches the state the journaled edit left behind,
+    so reverting it would overwrite a later change. Nothing was written. The
+    API answers it with HTTP 409."""

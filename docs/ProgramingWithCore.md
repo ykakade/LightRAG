@@ -1882,6 +1882,10 @@ it, attributed to the custom chunk.
 
 These operations maintain data consistency across both the graph database and vector database components.
 
+### Audit and undo graph edits
+
+Set `graph_edit_journal=True` (or `GRAPH_EDIT_JOURNAL=true`) to record every manual graph edit with its before and after state, then list it with `aget_graph_edits()` and undo one with `arevert_graph_edit(edit_id)`. A revert refuses with `GraphEditConflictError` when the graph changed after the edit. See [GraphEditJournal.md](GraphEditJournal.md).
+
 
 ## Delete Functions
 
