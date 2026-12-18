@@ -611,6 +611,46 @@ def test_extract_text_pptx_counts_repeated_chart_titles_across_slides(monkeypatc
         extract_text(deck_bytes(3), "pptx")
 
 
+@pytest.mark.offline
+@pytest.mark.parametrize("speaker_notes", [True, False])
+def test_extract_text_pptx_appends_speaker_notes_after_each_slide(speaker_notes):
+    presentation = Presentation()
+
+    def add_slide(text):
+        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+        slide.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = text
+        return slide
+
+    noted = add_slide("Revenue")
+    noted.notes_slide.notes_text_frame.text = "Q3 grew 12%\vdriven by EMEA"
+    # A text box on the notes slide (python-pptx cannot add one, so copy the
+    # slide's) is not the notes body.
+    stray = deepcopy(noted.shapes[0]._element)
+    noted.notes_slide.shapes._spTree.append(stray)
+    noted.notes_slide.shapes[-1].text_frame.text = "Stray"
+    add_slide("No notes slide")
+    add_slide("Blank notes").notes_slide.notes_text_frame.text = " \n "
+    bodyless = add_slide("Bodyless notes")
+    placeholder = bodyless.notes_slide.notes_placeholder
+    placeholder.element.getparent().remove(placeholder.element)
+    add_slide("Last").notes_slide.notes_text_frame.text = "Closing remark"
+    file_bytes = BytesIO()
+    presentation.save(file_bytes)
+    data = file_bytes.getvalue()
+
+    slides = "Revenue\nNo notes slide\nBlank notes\nBodyless notes\nLast\n"
+    if speaker_notes:
+        expected = (
+            "Revenue\nQ3 grew 12%\ndriven by EMEA\nNo notes slide\n"
+            "Blank notes\nBodyless notes\nLast\nClosing remark\n"
+        )
+    else:
+        expected = slides
+    assert extract_text(data, "pptx", pptx_speaker_notes=speaker_notes) == expected
+    if speaker_notes:  # On by default.
+        assert extract_text(data, "pptx") == expected
+
+
 def _docx_bytes(document) -> bytes:
     file_bytes = BytesIO()
     document.save(file_bytes)

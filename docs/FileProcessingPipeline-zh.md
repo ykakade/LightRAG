@@ -291,7 +291,7 @@ LightRAG 在本地会缓存 `mineru` 和 `docling` 引擎的解析结果。重�
 
 - **它永不产出 sidecar。** 输出是 `parse_format=raw`，不存在 `drawings.json` / `tables.json` / `equations.json` 供分析阶段读取。因此 `i` / `t` / `e` 选项对 legacy 解析的文档完全无效，`P` 也会因为没有标题结构可切而退化为 `R`（§2.7）。
 - **它没有原始缓存目录**，所以 `LIGHTRAG_FORCE_REPARSE_*` 对它不适用（§3.7）。
-- **它唯一的配置项是 `PDF_DECRYPT_PASSWORD`**，用于打开受密码保护的 PDF。
+- **它有两个配置项。** `PDF_DECRYPT_PASSWORD` 用于打开受密码保护的 PDF。`PPTX_SPEAKER_NOTES`（默认 `true`）决定是否在每张幻灯片自身文本之后抽取其演讲者备注；若演讲者备注不应被索引，请设为 `false`。只读取备注正文：备注页上的幻灯片缩略图、页码、页眉、页脚和日期不会被抽取。该值在解析时读取，因此修改它只影响演示文稿的下一次解析，不影响已入库的文档。
 - **无文本层的扫描版 PDF 会硬失败**，而不是产出一个空文档。这类文件应改路由到能做 OCR 的 `mineru` 或 `docling`。
 
 ### 3.3 使用 Native 文件解析引擎
@@ -1336,7 +1336,7 @@ per-file 个性化的典型场景：管理 UI 单独配置某个文件的 separa
 | 分块 | `CHUNK_SIZE`、`CHUNK_OVERLAP_SIZE`、`CHUNK_{F,R,V,P}_*` | §5.2 |
 | 多模态 | `VLM_PROCESS_ENABLE`、`VLM_MAX_IMAGE_BYTES`、`VLM_MIN_IMAGE_PIXEL`、`MAX_EXTRACT_INPUT_TOKENS`、`SURROUNDING_*_MAX_TOKENS`、`MM_EXTRACT_CONTENT_MIN_TOKENS` | §4 |
 | LLM / VLM 角色模型 | `MAX_ASYNC_LLM`、`EXTRACT_LLM_*`、`EXTRACT_MAX_ASYNC_LLM`、`VLM_LLM_*`、`VLM_MAX_ASYNC_LLM` | [RoleSpecificLLMConfiguration-zh.md](RoleSpecificLLMConfiguration-zh.md) |
-| legacy 引擎 | `PDF_DECRYPT_PASSWORD` | §3.2 |
+| legacy 引擎 | `PDF_DECRYPT_PASSWORD`、`PPTX_SPEAKER_NOTES` | §3.2 |
 | native 引擎 | `NATIVE_MD_IMAGE_*` | §3.3 |
 | native docx smart_heading | `DOCX_SMART_HEADING`、`DOCX_SMART_*` 调优项 | §3.3 与 `env.example` 的 smart_heading 注释块 |
 | MinerU | `MINERU_*` | §3.4 |

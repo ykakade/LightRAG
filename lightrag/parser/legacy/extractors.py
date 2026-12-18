@@ -306,8 +306,14 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
         yield row
 
 
-def _extract_pptx(file_bytes: bytes) -> str:
+def _extract_pptx(file_bytes: bytes, speaker_notes: bool = True) -> str:
     """Extract slide text, including tables and stored chart titles, in shape order.
+
+    With ``speaker_notes`` (the default), the text of a slide's speaker notes
+    (the body placeholder of its notes slide) follows the slide's own text.
+    A slide without a notes slide, or whose notes hold only whitespace, adds
+    nothing. The other shapes of a notes slide (the slide image, the slide
+    number, header, footer and date) are not notes and are left out.
 
     A table yields one line per row that has text, its cells joined by tabs
     and escaped by :func:`_escape_table_cell`. A merged cell keeps its text in
@@ -387,7 +393,22 @@ def _extract_pptx(file_bytes: bytes) -> str:
                 # the pipeline's sanitizer deletes, gluing the words together.
                 yield shape.text.replace("\v", "\n") + "\n"
 
-    return "".join(text for slide in prs.slides for text in iter_text(slide.shapes))
+    def notes_text(slide) -> str:
+        # ``slide.notes_slide`` creates an empty notes slide when there is
+        # none, so test for one first.
+        if not speaker_notes or not slide.has_notes_slide:
+            return ""
+        frame = slide.notes_slide.notes_text_frame
+        if frame is None:  # A notes slide without a body placeholder.
+            return ""
+        text = frame.text.replace("\v", "\n")
+        return text + "\n" if text.strip() else ""
+
+    return "".join(
+        text
+        for slide in prs.slides
+        for text in (*iter_text(slide.shapes), notes_text(slide))
+    )
 
 
 def _xlsx_empty_cached_formula_cells(sheet) -> set[tuple[int, int]]:
@@ -1080,6 +1101,7 @@ def extract_text(
     *,
     pdf_password: str | None = None,
     file_path: str | None = None,
+    pptx_speaker_notes: bool = True,
 ) -> str:
     """Extract plain text from ``file_bytes`` based on ``suffix`` (no dot).
 
@@ -1090,6 +1112,9 @@ def extract_text(
     ``file_path`` names the source in the decompression-budget error message;
     it falls back to the suffix so a direct caller that omits it still gets a
     usable message.
+
+    ``pptx_speaker_notes`` controls whether a ``.pptx`` slide's speaker notes
+    are extracted after its text; other formats ignore it.
     """
     suffix = suffix.lower().lstrip(".")
 
@@ -1107,6 +1132,8 @@ def extract_text(
     extractor = _BINARY_EXTRACTORS.get(suffix)
     if extractor is _extract_pdf_pypdf:
         return _extract_pdf_pypdf(file_bytes, pdf_password, file_path or suffix)
+    if extractor is _extract_pptx:
+        return _extract_pptx(file_bytes, speaker_notes=pptx_speaker_notes)
     if extractor is not None:
         return extractor(file_bytes)
     return _decode_text(file_bytes)

@@ -67,7 +67,17 @@ async def test_legacy_parse_txt_persists_and_archives(tmp_path, archived):
     assert "parse_stage_skipped" not in result.to_dict()
 
 
-async def test_legacy_parse_pptx_with_only_grouped_text(tmp_path, archived):
+@pytest.mark.parametrize(
+    ("env_value", "expected"),
+    [
+        (None, "Grouped evidence\nPresenter notes\n"),
+        ("false", "Grouped evidence\n"),
+        ("ture", "Grouped evidence\nPresenter notes\n"),  # A typo keeps the default.
+    ],
+)
+async def test_legacy_parse_pptx_with_only_grouped_text(
+    tmp_path, archived, monkeypatch, env_value, expected
+):
     from pptx import Presentation
     from pptx.util import Inches
 
@@ -75,13 +85,18 @@ async def test_legacy_parse_pptx_with_only_grouped_text(tmp_path, archived):
     slide = presentation.slides.add_slide(presentation.slide_layouts[6])
     group = slide.shapes.add_group_shape()
     group.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "Grouped evidence"
+    slide.notes_slide.notes_text_frame.text = "Presenter notes"
     source = tmp_path / "grouped.pptx"
     presentation.save(source)
     rag = _FakeRag()
+    if env_value is None:
+        monkeypatch.delenv("PPTX_SPEAKER_NOTES", raising=False)
+    else:
+        monkeypatch.setenv("PPTX_SPEAKER_NOTES", env_value)
 
     result = await LegacyParser().parse(_ctx(rag, source))
 
-    assert result.content == "Grouped evidence\n"
+    assert result.content == expected
     assert result.parse_format == FULL_DOCS_FORMAT_RAW
     assert result.parse_engine == "legacy"
     assert len(rag.persisted) == 1

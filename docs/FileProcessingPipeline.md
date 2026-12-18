@@ -291,7 +291,7 @@ LightRAG caches the parsing results of the `mineru` and `docling` engines locall
 
 - **It never writes sidecars.** Its output is `parse_format=raw`, so there is no `drawings.json` / `tables.json` / `equations.json` for the analyze stage to read. The `i` / `t` / `e` options therefore do nothing on a legacy-parsed document, and `P` degrades to `R` because there is no heading structure to split on (§2.7).
 - **It has no raw cache directory**, so `LIGHTRAG_FORCE_REPARSE_*` does not apply to it (§3.7).
-- **Its only configuration knob is `PDF_DECRYPT_PASSWORD`**, the password used to open protected PDFs.
+- **It has two configuration knobs.** `PDF_DECRYPT_PASSWORD` is the password used to open protected PDFs. `PPTX_SPEAKER_NOTES` (default `true`) decides whether each slide's speaker notes are extracted after the slide's own text; set it to `false` when presenter notes must not be indexed. Only the notes body is read: the slide image, slide number, header, footer and date on a notes page are left out. The value is read at parse time, so changing it affects the next parse of a deck, not documents already stored.
 - **A scanned PDF with no text layer fails hard** rather than producing an empty document. Route such files to `mineru` or `docling`, which can OCR them.
 
 ### 3.3 Using the Native File Parsing Engine
@@ -1336,7 +1336,7 @@ Where to find each family of file-processing variables. This is an index, not a 
 | Chunking | `CHUNK_SIZE`, `CHUNK_OVERLAP_SIZE`, `CHUNK_{F,R,V,P}_*` | §5.2 |
 | Multimodal | `VLM_PROCESS_ENABLE`, `VLM_MAX_IMAGE_BYTES`, `VLM_MIN_IMAGE_PIXEL`, `MAX_EXTRACT_INPUT_TOKENS`, `SURROUNDING_*_MAX_TOKENS`, `MM_EXTRACT_CONTENT_MIN_TOKENS` | §4 |
 | LLM / VLM role models | `MAX_ASYNC_LLM`, `EXTRACT_LLM_*`, `EXTRACT_MAX_ASYNC_LLM`, `VLM_LLM_*`, `VLM_MAX_ASYNC_LLM` | [RoleSpecificLLMConfiguration.md](RoleSpecificLLMConfiguration.md) |
-| legacy engine | `PDF_DECRYPT_PASSWORD` | §3.2 |
+| legacy engine | `PDF_DECRYPT_PASSWORD`, `PPTX_SPEAKER_NOTES` | §3.2 |
 | native engine | `NATIVE_MD_IMAGE_*` | §3.3 |
 | native docx smart_heading | `DOCX_SMART_HEADING`, `DOCX_SMART_*` tuning | §3.3 and the smart_heading block of `env.example` |
 | MinerU | `MINERU_*` | §3.4 |

@@ -6,8 +6,13 @@ import asyncio
 import os
 import time
 
-from lightrag.constants import FULL_DOCS_FORMAT_RAW, PARSER_ENGINE_LEGACY
+from lightrag.constants import (
+    DEFAULT_PPTX_SPEAKER_NOTES,
+    FULL_DOCS_FORMAT_RAW,
+    PARSER_ENGINE_LEGACY,
+)
 from lightrag.parser.base import BaseParser, ParseContext, ParseResult
+from lightrag.utils import get_env_value
 
 
 class LegacyParser(BaseParser):
@@ -45,12 +50,19 @@ class LegacyParser(BaseParser):
         # ``global_args`` (which would invert the parser -> API dependency
         # direction).
         pdf_password = os.getenv("PDF_DECRYPT_PASSWORD") or None
+        # Read only for decks, so the option never reaches another format.
+        options = {}
+        if suffix == "pptx":
+            options["pptx_speaker_notes"] = get_env_value(
+                "PPTX_SPEAKER_NOTES", DEFAULT_PPTX_SPEAKER_NOTES, bool
+            )
         text = await asyncio.to_thread(
             extract_text,
             file_bytes,
             suffix,
             pdf_password=pdf_password,
             file_path=ctx.file_path,
+            **options,
         )
         # The dedicated extractors (pdf/docx/pptx/xlsx/ipynb) return whatever the
         # library yields — a scanned PDF with no text layer extracts to pure

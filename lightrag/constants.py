@@ -257,6 +257,11 @@ DOCX_MAX_TABLE_EXPANSION_CHARS = 16 * 1024 * 1024
 # Not an env knob, for the same reason as the DOCX limit above.
 PPTX_MAX_REPEATED_CHART_TITLE_CHARS = 16 * 1024 * 1024
 
+# Default for env PPTX_SPEAKER_NOTES: whether the legacy engine extracts each
+# slide's speaker notes after the slide's own text. Read at parse time, so a
+# change applies to the next parse of a deck, not to documents already stored.
+DEFAULT_PPTX_SPEAKER_NOTES = True
+
 # Limits for the legacy PDF extractor (pypdf). pypdf caps every object it reads
 # but not the document, and repeats work for each page and each form XObject
 # invocation, so a PDF of a few kilobytes could cost hours of CPU. pypdf
