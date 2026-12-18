@@ -12,11 +12,13 @@ instead of silently yielding an empty document.
 from __future__ import annotations
 
 import codecs
+import datetime
 import json
 import re
 from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
+from decimal import Decimal
 from io import BytesIO
 from itertools import zip_longest
 
@@ -440,6 +442,91 @@ def _xlsx_empty_cached_formula_cells(sheet) -> set[tuple[int, int]]:
     return cells
 
 
+# Parts of an Excel number format that never decide what a value means: quoted
+# literals, backslash-escaped characters, the character after ``_`` (padding)
+# or ``*`` (fill), and bracketed colors, conditions and locales.
+_XLSX_FORMAT_LITERAL = re.compile(r'"[^"]*"|\\.|[_*].|\[[^\]]*\]', re.S)
+
+
+def _xlsx_format_section(number_format: str | None, value: float) -> str:
+    """The section of ``number_format`` Excel applies to ``value``, literals removed.
+
+    A format holds up to four ``;``-separated sections: positive, negative,
+    zero and text. A negative or zero number falls back to the first section
+    when the format does not define its own.
+    """
+    if not number_format:
+        return ""
+    sections = _XLSX_FORMAT_LITERAL.sub("", number_format).split(";")
+    if value < 0 and len(sections) > 1:
+        return sections[1]
+    if value == 0 and len(sections) > 2:
+        return sections[2]
+    return sections[0]
+
+
+def _xlsx_number_text(value: float) -> str:
+    """``value`` with Excel's 15 significant digits, in positional notation.
+
+    Excel keeps 15 significant digits, so a cached formula result such as
+    ``0.30000000000000004`` is ``0.3`` in the workbook; anything past that is
+    binary rounding noise, not data. An integer-valued float loses its
+    ``.0``. Magnitudes positional notation cannot show compactly keep
+    Python's own representation.
+    """
+    if value != value or value in (float("inf"), float("-inf")):
+        return repr(value)
+    if value != 0 and not 1e-9 <= abs(value) < 1e15:
+        return repr(value)
+    text = format(Decimal(format(value, ".15g")), "f")
+    return "0" if text in ("-0", "0") else text
+
+
+def _xlsx_cell_text(value: object, number_format: str | None) -> object:
+    """A cached cell value in the unit the sheet shows it, without losing data.
+
+    openpyxl returns the stored value, which differs from what a reader of the
+    sheet sees: a ``0%`` cell holding ``0.153`` reads ``15.3%``, a date is a
+    ``datetime`` at midnight, a duration a ``timedelta`` whose ``str()`` is
+    ``1 day, 2:00:00``, and a boolean ``True``. This renders them as the sheet
+    does, but never drops information the stored value carries: a percentage
+    keeps every significant digit rather than the format's decimals, and a
+    date keeps a time of day that is not midnight even when the format hides
+    it. Thousands separators, currency symbols and decimal places are not
+    applied: they change how a number looks, not what it means.
+
+    Values this does not recognise are returned unchanged.
+    """
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, datetime.datetime):
+        if value.microsecond >= 500_000:
+            value += datetime.timedelta(seconds=1)
+        value = value.replace(microsecond=0)
+        if value.time() == datetime.time(0):
+            return value.date().isoformat()
+        return value.isoformat(sep=" ")
+    if isinstance(value, datetime.time):
+        whole = datetime.datetime.combine(datetime.date(2000, 1, 1), value)
+        if whole.microsecond >= 500_000:
+            whole += datetime.timedelta(seconds=1)
+        return whole.time().replace(microsecond=0).isoformat()
+    if isinstance(value, datetime.timedelta):
+        seconds = round(value.total_seconds())
+        sign = "-" if seconds < 0 else ""
+        hours, rest = divmod(abs(seconds), 3600)
+        minutes, seconds = divmod(rest, 60)
+        return f"{sign}{hours}:{minutes:02d}:{seconds:02d}"
+    if isinstance(value, (int, float)):
+        percents = _xlsx_format_section(number_format, value).count("%")
+        if percents:
+            # Each % in a format multiplies the value by 100 once.
+            return _xlsx_number_text(value * 100**percents) + "%" * percents
+        if isinstance(value, float):
+            return _xlsx_number_text(value)
+    return value
+
+
 def _extract_xlsx(file_bytes: bytes) -> str:
     """Extract XLSX content in tab-delimited format with sheet separators.
 
@@ -449,6 +536,9 @@ def _extract_xlsx(file_bytes: bytes) -> str:
     (see :func:`_xlsx_empty_cached_formula_cells`). openpyxl
     fixes ``data_only`` at load time, so the workbook is deliberately loaded
     twice -- ``data_only=True`` for values, ``data_only=False`` for formulas.
+    A cached value is written as the sheet shows it -- percentages, dates,
+    durations, booleans and float noise -- by :func:`_xlsx_cell_text`; formula
+    text is written as it is.
 
     A workbook with no cell content, or with only whitespace cells, returns an
     empty string: sheet titles, separators and whitespace are formatting, and
@@ -542,7 +632,9 @@ def _extract_xlsx(file_bytes: bytes) -> str:
             empty_cached: set[tuple[int, int]] | None = None
             for row_number, (value_row, formula_row) in enumerate(
                 zip_longest(
-                    sheet.iter_rows(values_only=True),
+                    # Cells, not bare values: a value is rendered by its
+                    # number format (see _xlsx_cell_text).
+                    sheet.iter_rows(),
                     formula_sheet.iter_rows(values_only=True),
                     fillvalue=(),
                 ),
@@ -558,9 +650,14 @@ def _extract_xlsx(file_bytes: bytes) -> str:
                 sheet_width = max(sheet_width, width)
                 row_parts = []
                 row_has_content = False
-                for column, (cell_value, formula_value) in enumerate(
+                for column, (value_cell, formula_value) in enumerate(
                     zip_longest(value_row, formula_row), start=1
                 ):
+                    cell_value = None
+                    if value_cell is not None:
+                        cell_value = _xlsx_cell_text(
+                            value_cell.value, value_cell.number_format
+                        )
                     if cell_value is None:
                         fallback = formula_fallback(formula_value)
                         if fallback is not None:

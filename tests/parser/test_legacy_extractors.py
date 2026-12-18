@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 from copy import deepcopy
 from io import BytesIO
@@ -135,6 +136,9 @@ def _make_multi_sheet_xlsx_bytes() -> bytes:
     [
         # No cached value at all: index the formula text.
         pytest.param(None, "=SUM(A1:A2)", None, id="uncached"),
+        # Excel caches 17 digits but keeps 15: the rest is binary noise.
+        pytest.param(0.30000000000000004, "0.3", None, id="float-noise"),
+        pytest.param(4.0, "4", None, id="integer-valued-float"),
         # Excel caches a formula that evaluates to "" as an empty <v/>: the
         # cell is empty, not uncomputed, so its formula text is not content.
         pytest.param("", "", None, id="empty-result"),
@@ -159,6 +163,59 @@ def test_extract_text_xlsx_falls_back_to_formula_text_when_cache_missing(
     text = extract_text(file_bytes, "xlsx")
 
     assert text.splitlines()[1] == f"1\t{expected}"
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("value", "number_format", "expected"),
+    [
+        pytest.param(0.153, "0.0%", "15.3%", id="percent"),
+        # Display decimals are not applied: no digit of the value is lost.
+        pytest.param(0.15349, "0%", "15.349%", id="percent-keeps-digits"),
+        pytest.param(1, "0%", "100%", id="integer-percent"),
+        pytest.param(-0.05, '0%;[Red]"(-)"0%', "-5%", id="negative-section"),
+        pytest.param(0.25, '0"%"', "0.25", id="quoted-percent-is-literal"),
+        pytest.param(0.25, "0\\%", "0.25", id="escaped-percent-is-literal"),
+        pytest.param(0.5, "0%%", "5000%%", id="each-percent-scales"),
+        pytest.param(0, '0%;-0%;"none"', "0", id="zero-section-without-percent"),
+        pytest.param(1234567.0, "#,##0.00", "1234567", id="no-separators-or-decimals"),
+        pytest.param(
+            datetime.datetime(2024, 7, 1), "yyyy-mm-dd", "2024-07-01", id="date"
+        ),
+        # A time of day the format hides is still data.
+        pytest.param(
+            datetime.datetime(2024, 7, 1, 14, 23, 11),
+            "mmm d, yyyy",
+            "2024-07-01 14:23:11",
+            id="date-keeps-time",
+        ),
+        pytest.param(datetime.time(9, 30), "h:mm", "09:30:00", id="time"),
+        pytest.param(
+            datetime.timedelta(days=1, hours=2, minutes=5),
+            "[h]:mm:ss",
+            "26:05:00",
+            id="duration",
+        ),
+        pytest.param(True, "General", "TRUE", id="true"),
+        pytest.param(False, "General", "FALSE", id="false"),
+        pytest.param("12%", "0%", "12%", id="text-unchanged"),
+        pytest.param(42, "General", "42", id="integer-unchanged"),
+    ],
+)
+def test_extract_text_xlsx_writes_cached_values_as_the_sheet_shows_them(
+    value, number_format, expected
+):
+    bio = BytesIO()
+    wb = Workbook()
+    ws = wb.active
+    ws["A1"] = "label"
+    ws["B1"] = value
+    ws["B1"].number_format = number_format
+    wb.save(bio)
+
+    text = extract_text(bio.getvalue(), "xlsx")
+
+    assert text.splitlines()[1] == f"label\t{expected}"
 
 
 def _make_blank_xlsx_bytes(*, fill: object = None) -> bytes:
