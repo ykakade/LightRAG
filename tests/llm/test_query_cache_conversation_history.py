@@ -13,8 +13,12 @@ the bypass existed -- which may hold history-conditioned text and record no
 history to detect it by -- can no longer be read.
 """
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 
+from lightrag import LightRAG
 from lightrag.base import QueryContextResult, QueryParam
 from lightrag.operate import kg_query, naive_query
 from lightrag.utils import (
@@ -157,6 +161,32 @@ def _legacy_answer_cache_key(
 
 def _naive_param(**overrides) -> QueryParam:
     return QueryParam(mode="naive", enable_rerank=False, **overrides)
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_aquery_llm_trimmed_history_still_bypasses_answer_cache():
+    model = _RecordingModel()
+    cfg = _query_global_config(model)
+    cache = _FakeKVStorage()
+    rag = SimpleNamespace(
+        tokenizer=cfg["tokenizer"],
+        _build_global_config=lambda: cfg,
+        chunks_vdb=_FakeChunksVDB(),
+        text_chunks=None,
+        llm_response_cache=cache,
+        _query_done=AsyncMock(),
+    )
+    param = _naive_param(
+        conversation_history=HISTORY_A + HISTORY_B,
+        max_history_tokens=sum(len(turn["content"]) for turn in HISTORY_B),
+    )
+
+    result = await LightRAG.aquery_llm(rag, QUERY, param=param)
+
+    assert model.histories == [HISTORY_B]
+    assert result["metadata"]["history_messages_dropped"] == 2
+    assert not _answer_cache_keys(cache)
 
 
 @pytest.mark.offline

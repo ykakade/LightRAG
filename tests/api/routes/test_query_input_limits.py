@@ -203,12 +203,34 @@ def test_retrieval_width_is_bounded(field):
 
 
 @pytest.mark.parametrize(
-    "field", ["max_entity_tokens", "max_relation_tokens", "max_total_tokens"]
+    "field",
+    [
+        "max_entity_tokens",
+        "max_relation_tokens",
+        "max_total_tokens",
+        "max_history_tokens",
+    ],
 )
 def test_token_budgets_are_bounded(field):
     _build(**{field: MAX_QUERY_TOKEN_BUDGET})
     with pytest.raises(ValidationError):
         _build(**{field: MAX_QUERY_TOKEN_BUDGET + 1})
+
+
+def test_history_budget_accepts_zero_and_is_forwarded():
+    """0 is a valid budget (history sent whole), unlike the context budgets;
+    an omitted one leaves QueryParam's MAX_HISTORY_TOKENS default in place."""
+    assert (
+        _build().to_query_params(False).max_history_tokens
+        == _query_routes.QueryParam.max_history_tokens
+    )
+    assert _build(max_history_tokens=0).to_query_params(False).max_history_tokens == 0
+    assert (
+        _build(max_history_tokens=2500).to_query_params(False).max_history_tokens
+        == 2500
+    )
+    with pytest.raises(ValidationError):
+        _build(max_history_tokens=-1)
 
 
 # --------------------------------------------------------------------------- #

@@ -1,6 +1,8 @@
 """``LightRAG.aquery_llm(mode="bypass")``: how the direct LLM answer is queued
 and how its result is classified as streaming or not."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from lightrag import LightRAG
@@ -16,6 +18,8 @@ class _FakeRAG:
 
     def __init__(self, llm_func):
         self._llm = llm_func
+        # One token per word; read only when a history budget is set.
+        self.tokenizer = SimpleNamespace(encode=str.split)
 
     def _build_global_config(self):
         return {"role_llm_funcs": {"query": self._llm}}
@@ -76,3 +80,46 @@ async def test_bypass_iterator_stays_streaming():
     llm_response = result["llm_response"]
     assert llm_response["is_streaming"] is True
     assert llm_response["response_iterator"] is iterator
+
+
+_HISTORY = [
+    {"role": "user", "content": "first question asked"},
+    {"role": "assistant", "content": "first long answer given"},
+    {"role": "user", "content": "second question"},
+    {"role": "assistant", "content": "second answer"},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "budget, kept_from",
+    [
+        # 4 tokens fit the last two messages: nothing to realign.
+        pytest.param(4, 2, id="trimmed"),
+        # 8 tokens reach into the first answer, which is dropped with its
+        # question so the history starts at a user turn.
+        pytest.param(8, 2, id="trimmed-to-a-user-turn"),
+        pytest.param(11, 0, id="fits"),
+        pytest.param(0, 0, id="no-budget"),
+    ],
+)
+async def test_history_budget_trims_what_the_llm_receives(budget, kept_from):
+    seen: list[dict] = []
+
+    async def llm(prompt, **kwargs):
+        seen.append(kwargs)
+        return "answer"
+
+    param = QueryParam(
+        mode="bypass",
+        stream=False,
+        conversation_history=list(_HISTORY),
+        max_history_tokens=budget,
+    )
+    result = await LightRAG.aquery_llm(_FakeRAG(llm), "third question", param=param)
+
+    assert seen[0]["history_messages"] == _HISTORY[kept_from:]
+    # The key is reported only when something was dropped.
+    assert result["metadata"].get("history_messages_dropped") == (kept_from or None)
+    # The caller's QueryParam keeps its history as given.
+    assert param.conversation_history == _HISTORY

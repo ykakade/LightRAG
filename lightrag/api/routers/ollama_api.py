@@ -25,7 +25,11 @@ from lightrag.query_validation import (
     validate_query_not_empty,
     validate_rag_query,
 )
-from lightrag.utils import TiktokenTokenizer, acount_tokens
+from lightrag.utils import (
+    TiktokenTokenizer,
+    acount_tokens,
+    atrim_conversation_history,
+)
 from lightrag.api.utils_api import (
     ManagedStreamingResponse,
     UpstreamStreamCancelled,
@@ -107,6 +111,29 @@ def _is_direct_chat(cleaned_query: str, mode: SearchMode, stream: bool) -> bool:
     return mode == SearchMode.bypass or (
         not stream and is_openwebui_metadata_task(cleaned_query)
     )
+
+
+async def _fit_chat_history(
+    rag: LightRAG, history: list[dict[str, str]]
+) -> list[dict[str, str]]:
+    """Trim a chat client's history to the server's ``MAX_HISTORY_TOKENS``.
+
+    Chat clients (Open WebUI and the like) resend the whole conversation on
+    every turn. Trimming here, before the prompt-token estimate and before the
+    direct-LLM branches, keeps both the estimate and the bypass / metadata
+    calls (which do not go through ``aquery_llm``) inside the same budget as
+    the RAG branches. ``0`` (the default) returns the history unchanged.
+    """
+    budget = QueryParam.max_history_tokens
+    if budget <= 0:
+        return history
+    kept, dropped = await atrim_conversation_history(history, budget, rag.tokenizer)
+    if dropped:
+        logger.info(
+            f"Chat history trimmed to MAX_HISTORY_TOKENS={budget}: dropped "
+            f"{dropped} oldest message(s), kept {len(kept)}"
+        )
+    return kept
 
 
 def _bound_input_chars(total: int) -> None:
@@ -753,6 +780,9 @@ class OllamaAPI:
                     )
 
                 query, conversation_history = _split_chat_messages(messages)
+                conversation_history = await _fit_chat_history(
+                    self.rag, conversation_history
+                )
 
                 # Check for query prefix
                 cleaned_query, mode, only_need_context, user_prompt = parse_query_mode(
@@ -789,6 +819,8 @@ class OllamaAPI:
                     "stream": request.stream,
                     "only_need_context": only_need_context,
                     "conversation_history": conversation_history,
+                    # Already budgeted before estimating prompt tokens.
+                    "max_history_tokens": 0,
                     "top_k": self.top_k,
                 }
 

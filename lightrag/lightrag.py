@@ -234,6 +234,7 @@ from lightrag.exceptions import (
 )
 from lightrag.utils import (
     Tokenizer,
+    atrim_conversation_history,
     cancellation_was_deferred,
     mark_cancellation_deferred,
     TiktokenTokenizer,
@@ -7072,7 +7073,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             dict[str, Any]: Complete response with structured data and LLM response.
             A query that finds nothing returns ``status == "failure"`` with
             ``metadata["failure_reason"] == "no_results"`` and the canned
-            ``PROMPTS["fail_response"]`` as content.
+            ``PROMPTS["fail_response"]`` as content. When
+            ``param.max_history_tokens`` cut messages from
+            ``param.conversation_history``, ``metadata["history_messages_dropped"]``
+            says how many; the key is absent otherwise.
 
         Raises:
             Exception: whatever retrieval or the answering LLM call raised (a
@@ -7095,6 +7099,26 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         if doc_ids is not None:
             # A copy: the caller's QueryParam keeps the ids as given.
             param = replace(param, doc_ids=list(doc_ids))
+
+        history_dropped = 0
+        if param.max_history_tokens > 0 and param.conversation_history:
+            kept_history, history_dropped = await atrim_conversation_history(
+                param.conversation_history, param.max_history_tokens, self.tokenizer
+            )
+            if history_dropped:
+                logger.info(
+                    f"Conversation history trimmed to max_history_tokens="
+                    f"{param.max_history_tokens}: dropped {history_dropped} "
+                    f"oldest message(s), kept {len(kept_history)}"
+                )
+                # A copy: the caller's QueryParam keeps its history as given.
+                param = replace(param, conversation_history=kept_history)
+
+        # Reported only when something was dropped, so results are unchanged
+        # for every query whose history fits (or that sends none).
+        history_meta = (
+            {"history_messages_dropped": history_dropped} if history_dropped else {}
+        )
 
         logger.debug(f"[aquery_llm] Query param: {param}")
 
@@ -7155,7 +7179,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     "status": "success",
                     "message": "Bypass mode LLM non streaming response",
                     "data": {},
-                    "metadata": {},
+                    "metadata": dict(history_meta),
                     "llm_response": {
                         "content": response,
                         "response_iterator": None,
@@ -7168,7 +7192,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     "status": "success",
                     "message": "Bypass mode LLM streaming response",
                     "data": {},
-                    "metadata": {},
+                    "metadata": dict(history_meta),
                     "llm_response": {
                         "content": None,
                         "response_iterator": response,
@@ -7193,6 +7217,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 "metadata": {
                     "failure_reason": "no_results",
                     "mode": param.mode,
+                    **history_meta,
                 },
                 "llm_response": {
                     "content": PROMPTS["fail_response"],
@@ -7205,6 +7230,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         # Extract structured data from query result
         raw_data = query_result.raw_data
+        if history_meta:
+            raw_data.setdefault("metadata", {}).update(history_meta)
         raw_data["llm_response"] = {
             "content": query_result.content if not query_result.is_streaming else None,
             "response_iterator": query_result.response_iterator

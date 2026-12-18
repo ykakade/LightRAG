@@ -23,6 +23,7 @@ import uuid
 import threading
 import warnings
 from collections import deque
+from collections.abc import Mapping
 from concurrent.futures import Future as ConcurrentFuture, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -4966,6 +4967,77 @@ async def atruncate_list_by_token_size(
         separator,
         max_token_size,
         tokenizer,
+    )
+
+
+def _history_message_text(message: Any) -> str:
+    """The text of one history message that counts against the budget."""
+    if not isinstance(message, Mapping):
+        return ""
+    content = message.get("content")
+    if content is None:
+        return ""
+    return content if isinstance(content, str) else str(content)
+
+
+def trim_conversation_history(
+    history: list[dict[str, Any]] | None,
+    max_tokens: int,
+    tokenizer: Tokenizer,
+) -> tuple[list[dict[str, Any]], int]:
+    """Keep the newest whole messages of ``history`` whose content fits ``max_tokens``.
+
+    Returns ``(kept, dropped)``: ``kept`` is a suffix of ``history`` (the same
+    message objects, in order) and ``dropped`` how many leading messages were
+    cut. ``max_tokens <= 0`` disables the budget and returns ``history``
+    unchanged.
+
+    - Only message ``content`` is counted, with ``tokenizer``; roles and the
+      provider's message framing are not.
+    - A message is never split: the walk goes from the newest message back and
+      stops at the first one that does not fit, so ``kept`` has no gaps. When
+      the newest message alone is over the budget, nothing is kept.
+    - When anything was cut, messages at the head of ``kept`` are dropped until
+      one has role ``user``, so the trimmed history never opens with an answer
+      whose question is gone (several providers also reject a conversation
+      that starts with an ``assistant`` turn). A history that fits whole is
+      returned as given, whatever its first role.
+    """
+    if not history or max_tokens <= 0:
+        return list(history or []), 0
+
+    used = 0
+    start = len(history)
+    for index in range(len(history) - 1, -1, -1):
+        cost = len(tokenizer.encode(_history_message_text(history[index])))
+        if used + cost > max_tokens:
+            break
+        used += cost
+        start = index
+
+    if start > 0:
+        while start < len(history) and not (
+            isinstance(history[start], Mapping) and history[start].get("role") == "user"
+        ):
+            start += 1
+
+    return list(history[start:]), start
+
+
+async def atrim_conversation_history(
+    history: list[dict[str, Any]] | None,
+    max_tokens: int,
+    tokenizer: Tokenizer,
+) -> tuple[list[dict[str, Any]], int]:
+    """Async :func:`trim_conversation_history`, run off the event loop.
+
+    The whole walk is one tokenizer-executor submission, as in
+    :func:`atruncate_list_by_token_size`.
+    """
+    if not history or max_tokens <= 0:
+        return list(history or []), 0
+    return await run_in_tokenizer_executor(
+        trim_conversation_history, history, max_tokens, tokenizer
     )
 
 

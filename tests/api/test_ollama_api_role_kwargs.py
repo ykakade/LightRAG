@@ -121,6 +121,38 @@ def test_chat_bypass_stream_sends_system_prompt_to_query_role(monkeypatch):
     ]
 
 
+def test_chat_bypass_trims_history_to_max_history_tokens(monkeypatch):
+    """The direct-LLM branch does not go through aquery_llm, so the route
+    applies MAX_HISTORY_TOKENS itself before calling the query role."""
+    client, rag = _make_client(monkeypatch)
+    ollama_api_module = sys.modules["lightrag.api.routers.ollama_api"]
+    monkeypatch.setattr(ollama_api_module.QueryParam, "max_history_tokens", 3)
+    rag.tokenizer = SimpleNamespace(encode=str.split)  # one token per word
+
+    response = client.post(
+        "/api/chat",
+        json={
+            "model": "lightrag:latest",
+            "stream": False,
+            "messages": [
+                {"role": "user", "content": "an old question"},
+                {"role": "assistant", "content": "an old answer"},
+                {"role": "user", "content": "newer one"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "/bypass and now?"},
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    assert rag.query_calls[-1]["history_messages"] == [
+        {"role": "user", "content": "newer one"},
+        {"role": "assistant", "content": "ok"},
+    ]
+    # History (3 words) and query (2).
+    assert response.json()["prompt_eval_count"] == 5
+
+
 @pytest.mark.parametrize("endpoint", ["generate", "chat"])
 @pytest.mark.parametrize(
     "stream, chunked",

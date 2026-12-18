@@ -709,6 +709,10 @@ Open WebUI uses an LLM to do the session title and session keyword generation ta
 
 ![image-20250323194750379](./LightRAG-API-Server.assets/image-20250323194750379.png)
 
+### Keep long chats inside the model's context window
+
+Open WebUI sends the whole conversation with every message, and the server forwards it to the LLM as conversation history. That history is not part of `MAX_TOTAL_TOKENS`, so a long chat can grow past the model's context window and the provider starts rejecting the requests. Set `MAX_HISTORY_TOKENS` to give the history its own token budget: the oldest messages are dropped (whole, never cut in half) until the rest fits, and the kept history starts at a user message. It applies to both chat APIs (`/api/chat` and `/v1/chat/completions`), on every branch including `/bypass`, and the reported prompt token count is the trimmed one. `/query` and `/query/stream` accept `max_history_tokens` in the request body to override it. The default `0` sends the history whole.
+
 ### Choose Query mode in chat
 
 The default query mode is `mix` if you send a message (query) from the Ollama interface of LightRAG. You can select query mode by sending a message with a query prefix.

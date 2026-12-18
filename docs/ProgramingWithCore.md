@@ -300,6 +300,9 @@ class QueryParam:
 
     doc_ids: list[str] | None = None
     """Restrict retrieval to these documents. Every mode except bypass; see below."""
+
+    max_history_tokens: int = int(os.getenv("MAX_HISTORY_TOKENS", "0"))
+    """Token budget for `conversation_history`; 0 sends it whole. See below."""
 ```
 
 > The default value of `top_k` can be changed by the environment variable `TOP_K`.
@@ -314,6 +317,38 @@ are filled before chunks: when they use up the budget, no chunk is sent, the ans
 relies on the graph context alone, and a "Token budget left no room" warning is
 logged. Conversation history and provider-specific message framing are outside
 this context budget.
+
+#### Conversation history budget
+
+`conversation_history` is sent to the answering LLM as it is, and it is not part
+of `max_total_tokens`. A chat that keeps growing therefore ends up larger than
+the model's context window, and the provider rejects the request. Set
+`max_history_tokens` (or `MAX_HISTORY_TOKENS` for the default) to give the
+history its own budget:
+
+```python
+param = QueryParam(
+    mode="mix",
+    conversation_history=history,  # every earlier turn of the chat
+    max_history_tokens=4000,
+)
+result = await rag.aquery_llm("And what about the second plant?", param=param)
+result["metadata"].get("history_messages_dropped")  # e.g. 6, absent if none
+```
+
+- The newest messages are kept. The oldest messages are dropped until the
+  `content` of the rest fits, counted with the instance's `tokenizer`.
+- A message is never cut in half. If the newest message alone does not fit,
+  no history is sent.
+- After a cut, the kept history starts at a `user` message, so the model never
+  sees an answer without its question.
+- `0` (the default) and negative values disable the budget. Your `QueryParam`
+  is unchanged. The query works on a trimmed copy. The HTTP API accepts only
+  nonnegative budgets.
+- Every mode applies it, `bypass` included. The server's Ollama
+  (`/api/chat`) and OpenAI (`/v1/chat/completions`) chat endpoints apply
+  `MAX_HISTORY_TOKENS` to the history that chat clients resend on every turn,
+  and `/query` and `/query/stream` accept `max_history_tokens` per request.
 
 #### Relation candidate limit
 

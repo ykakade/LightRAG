@@ -20,6 +20,7 @@ from lightrag.api.routers.ollama_api import (
     _bound_input_chars,
     _done_reason,
     _model_input_text,
+    _fit_chat_history,
     _require_nonempty_ollama_query,
     _validate_ollama_rag_query,
     aestimate_tokens,
@@ -206,6 +207,9 @@ class OpenAIAPI:
                 query, conversation_history, system_prompt = _split_openai_messages(
                     messages
                 )
+                conversation_history = await _fit_chat_history(
+                    self.rag, conversation_history
+                )
                 cleaned_query, mode, only_need_context, parsed_user_prompt = (
                     parse_query_mode(query)
                 )
@@ -240,6 +244,8 @@ class OpenAIAPI:
                     "stream": request.stream,
                     "only_need_context": only_need_context,
                     "conversation_history": conversation_history,
+                    # Already budgeted before estimating prompt tokens.
+                    "max_history_tokens": 0,
                     "top_k": self.top_k,
                 }
                 if user_prompt is not None:

@@ -35,6 +35,7 @@ from .constants import (
     DEFAULT_MAX_ENTITY_TOKENS,
     DEFAULT_MAX_RELATION_TOKENS,
     DEFAULT_MAX_TOTAL_TOKENS,
+    DEFAULT_MAX_HISTORY_TOKENS,
     DEFAULT_OLLAMA_MODEL_NAME,
     DEFAULT_OLLAMA_MODEL_TAG,
     DEFAULT_OLLAMA_MODEL_SIZE,
@@ -235,6 +236,20 @@ class QueryParam:
 
     A relevance filter, not access control: it limits which chunks are
     retrieved, and workspaces remain the isolation mechanism.
+    """
+
+    # Declared last for the same reason as ``disable_user_prompt_prefix``.
+    max_history_tokens: int = get_env_value(
+        "MAX_HISTORY_TOKENS", DEFAULT_MAX_HISTORY_TOKENS, int
+    )
+    """Token budget for ``conversation_history``; ``0`` (default) sends it whole.
+
+    When positive, the oldest messages are dropped until the content of the
+    rest fits, counted with the LightRAG instance's tokenizer. Messages are
+    kept whole, and a trimmed history starts at a ``user`` message. The budget
+    is separate from ``max_total_tokens``, which covers the retrieved context
+    only. A negative value means no limit, like ``0``.
+    See :func:`lightrag.utils.trim_conversation_history`.
     """
 
 

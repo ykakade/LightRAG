@@ -328,6 +328,48 @@ def test_chat_completions_direct_llm_uses_system_prompt_and_query_role(
     assert response.json()["choices"][0]["message"]["content"] == "bypass answer"
 
 
+@pytest.mark.parametrize(
+    "prefix, sink",
+    [("", "aquery"), ("/bypass ", "llm")],
+    ids=["rag", "bypass"],
+)
+def test_chat_completions_trim_history_to_max_history_tokens(
+    client, rag, monkeypatch, prefix, sink
+):
+    """Chat clients resend the whole chat; MAX_HISTORY_TOKENS bounds it on both
+    branches, and the reported prompt tokens count the history actually sent."""
+    from lightrag import QueryParam
+
+    monkeypatch.setattr(QueryParam, "max_history_tokens", 5)
+    rag.tokenizer = SimpleNamespace(encode=str.split)  # one token per word
+
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "lightrag:latest",
+            "messages": [
+                {"role": "user", "content": "an old question about plants"},
+                {"role": "assistant", "content": "an old answer"},
+                {"role": "user", "content": "newer question"},
+                {"role": "assistant", "content": "newer answer"},
+                {"role": "user", "content": f"{prefix}latest question"},
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    kept = [
+        {"role": "user", "content": "newer question"},
+        {"role": "assistant", "content": "newer answer"},
+    ]
+    if sink == "aquery":
+        assert rag.aquery_calls[-1][1].conversation_history == kept
+    else:
+        assert rag.query_calls[-1]["history_messages"] == kept
+    # History (4 words) and query (2), instead of all 14 words.
+    assert response.json()["usage"]["prompt_tokens"] == 6
+
+
 def test_chat_completions_input_limits(openai_api, rag, monkeypatch):
     client = _client_for(openai_api, rag, monkeypatch)
 

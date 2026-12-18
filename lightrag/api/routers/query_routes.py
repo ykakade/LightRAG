@@ -126,6 +126,19 @@ class QueryRequest(BaseModel):
         description="History messages are only sent to LLM for context, not used for retrieval. Format: [{'role': 'user/assistant', 'content': 'message'}].",
     )
 
+    max_history_tokens: Optional[int] = Field(
+        default=None,
+        description=(
+            "Token budget for conversation_history. When positive, the oldest "
+            "messages are dropped until the content of the rest fits; messages "
+            "are kept whole and a trimmed history starts at a user message. 0 "
+            "sends the history whole. Defaults to the server's "
+            "MAX_HISTORY_TOKENS (0 unless set)."
+        ),
+        ge=0,
+        le=MAX_QUERY_TOKEN_BUDGET,
+    )
+
     user_prompt: Optional[str] = Field(
         default=None,
         max_length=MAX_QUERY_CHARS,
