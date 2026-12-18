@@ -165,6 +165,53 @@ async def test_paginated_docs_break_sort_ties_by_id(fake, monkeypatch, direction
     assert second_ids == expected[10:]
 
 
+@pytest.mark.parametrize(
+    ("filters", "expected", "reads"),
+    [
+        (None, ["doc:b", "doc:d", "doc:f"], 5),
+        (
+            [DocStatus.FAILED, DocStatus.PROCESSED],
+            ["doc:a", "doc:b", "doc:d", "doc:f"],
+            7,
+        ),
+    ],
+)
+async def test_filtered_pages_read_only_index_candidates(
+    fake, monkeypatch, filters, expected, reads
+):
+    storage = _make(fake, "doc_status", "team:a")
+    monkeypatch.setattr(storage, "_PAGE_READ_BATCH", 2)
+    await storage.upsert(
+        {
+            "doc:a": _doc_row(),
+            "doc:b": dict(_doc_row(), status="failed"),
+            "doc:d": dict(_doc_row(), status="failed"),
+            "doc:f": dict(_doc_row(), status="failed"),
+            "other": dict(_doc_row(), status="pending"),
+            "unrelated": dict(_doc_row(), status="pending"),
+        }
+    )
+    # Model a deletion and status changes between index lookup and GET.
+    failed = fake.zsets[storage._zset_key("failed")]
+    failed.add(storage._zset_member(_doc_row(), "gone"))
+    failed.add(storage._zset_member(_doc_row(), "other"))
+    processed = fake.zsets[storage._zset_key("processed")]
+    processed.add(storage._zset_member(_doc_row(), "doc:b"))
+    fake.command_counts.clear()
+    fake.fail_next["scan"] = AssertionError("filtered listing scanned Redis")
+
+    docs, total = await storage.get_docs_paginated(
+        status_filter=DocStatus.FAILED,
+        status_filters=filters,
+        sort_field="file_path",
+        sort_direction="asc",
+    )
+
+    assert [doc_id for doc_id, _ in docs] == expected
+    assert total == len(expected)
+    assert fake.command_counts["get"] == reads
+
+
 async def test_paginated_docs_skip_a_row_missing_a_required_field(
     fake, lightrag_caplog
 ):

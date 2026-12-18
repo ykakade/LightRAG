@@ -1326,8 +1326,8 @@ class RedisDocStatusStorage(DocStatusStorage):
         """Normalise a decoded doc_status row into a FULL DocProcessingStatus.
 
         Single source of the decoded-JSON -> status construction shared by
-        ``get_docs_by_statuses`` and the ``get_full_docs_by_ids`` hydration
-        path. Raises ``KeyError``/``TypeError`` on a malformed row
+        ``get_docs_by_statuses``, ``get_docs_paginated`` and ``get_full_docs_by_ids``.
+        Raises ``KeyError``/``TypeError`` on a malformed row
         (``TypeError`` is what construction raises on missing required
         fields); the caller decides strict (raise) vs relaxed (skip).
         Fields the dataclass does not declare are tolerated — see
@@ -1751,6 +1751,38 @@ class RedisDocStatusStorage(DocStatusStorage):
                 f"[{self.workspace}] Deleted {deleted_count} of {len(doc_ids)} doc status entries from {self.namespace}"
             )
 
+    _PAGE_READ_BATCH: ClassVar[int] = 1000
+
+    async def _iter_page_keys(
+        self, redis: Redis, statuses: set[str] | None
+    ) -> AsyncIterator[list[str]]:
+        """Yield candidate primary keys for document listing."""
+        prefix = f"{self.final_namespace}:"
+        if statuses is None:
+            # Unfiltered listings also cover rows outside the scheduling index.
+            cursor = 0
+            while True:
+                cursor, keys = await redis.scan(
+                    cursor, match=_scan_match(prefix), count=self._PAGE_READ_BATCH
+                )
+                if keys:
+                    yield keys
+                if cursor == 0:
+                    return
+
+        for status in statuses:
+            lower = "-"
+            while True:
+                members = await redis.zrangebylex(
+                    self._zset_key(status), lower, "+", 0, self._PAGE_READ_BATCH
+                )
+                if not members:
+                    break
+                yield [prefix + self._split_member(member)[1] for member in members]
+                if len(members) < self._PAGE_READ_BATCH:
+                    break
+                lower = f"({members[-1]}"
+
     async def get_docs_paginated(
         self,
         status_filter: DocStatus | None = None,
@@ -1791,95 +1823,56 @@ class RedisDocStatusStorage(DocStatusStorage):
         if sort_direction.lower() not in ["asc", "desc"]:
             sort_direction = "desc"
 
-        # For Redis, we need to load all data and sort/filter in memory
-        all_docs = []
-        total_count = 0
+        if status_filter_values is not None:
+            self._require_sidecar_ready()
 
+        # The index orders by creation time. Other sorts and the exact count
+        # of usable rows require reading every candidate before slicing.
+        docs: dict[str, DocProcessingStatus] = {}
         async with self._get_redis_connection() as redis:
             try:
-                # Use SCAN to iterate through all keys in the namespace
-                cursor = 0
-                while True:
-                    cursor, keys = await redis.scan(
-                        cursor,
-                        match=_scan_match(f"{self.final_namespace}:"),
-                        count=1000,
-                    )
-                    if keys:
-                        # Get all values in batch
-                        pipe = redis.pipeline()
-                        for key in keys:
-                            pipe.get(key)
-                        values = await pipe.execute()
-
-                        # Process documents
-                        for key, value in zip(keys, values):
-                            if value:
-                                try:
-                                    doc_data = json.loads(value)
-
-                                    # Apply status filter
-                                    if (
-                                        status_filter_values is not None
-                                        and doc_data.get("status")
-                                        not in status_filter_values
-                                    ):
-                                        continue
-
-                                    # Extract document ID from key
-                                    doc_id = key[len(self.final_namespace) + 1 :]
-
-                                    # Prepare document data
-                                    data = doc_data.copy()
-                                    data.pop("content", None)
-                                    if "file_path" not in data:
-                                        data["file_path"] = "no-file-path"
-                                    if "metadata" not in data:
-                                        data["metadata"] = {}
-                                    if "error_msg" not in data:
-                                        data["error_msg"] = None
-
-                                    # Calculate sort key for sorting (but don't add to data)
-                                    if sort_field == "id":
-                                        sort_key = doc_id
-                                    elif sort_field == "file_path":
-                                        # Use pinyin sorting for file_path field to support Chinese characters
-                                        file_path_value = data.get(sort_field, "")
-                                        sort_key = get_pinyin_sort_key(file_path_value)
-                                    else:
-                                        sort_key = data.get(sort_field, "")
-
-                                    doc_status = DocProcessingStatus.from_stored(data)
-                                    all_docs.append((doc_id, doc_status, sort_key))
-
-                                except (json.JSONDecodeError, KeyError, TypeError) as e:
-                                    logger.error(
-                                        f"[{self.workspace}] Error processing document {key}: {e}"
-                                    )
-                                    continue
-
-                    if cursor == 0:
-                        break
-
+                async for keys in self._iter_page_keys(redis, status_filter_values):
+                    pipe = redis.pipeline()
+                    for key in keys:
+                        pipe.get(key)
+                    values = await pipe.execute()
+                    for key, value in zip(keys, values):
+                        if not value:
+                            continue
+                        try:
+                            data = json.loads(value)
+                            # A document may move between status sets during a
+                            # read. Recheck its primary row and count its ID once.
+                            if (
+                                status_filter_values is not None
+                                and data.get("status") not in status_filter_values
+                            ):
+                                continue
+                            doc_id = key[len(self.final_namespace) + 1 :]
+                            docs[doc_id] = self._redis_doc_processing_status_from_data(
+                                data
+                            )
+                        except (json.JSONDecodeError, KeyError, TypeError) as e:
+                            logger.error(
+                                f"[{self.workspace}] Error processing document {key}: {e}"
+                            )
             except Exception as e:
                 logger.error(f"[{self.workspace}] Error getting paginated docs: {e}")
                 return [], 0
 
-        # Break ties by document ID so changes in SCAN order don't move page boundaries.
-        reverse_sort = sort_direction.lower() == "desc"
-        all_docs.sort(key=lambda x: (x[2], x[0]), reverse=reverse_sort)
+        def sort_key(doc_id: str) -> str | tuple[str, str]:
+            if sort_field == "id":
+                return doc_id
+            doc = docs[doc_id]
+            if sort_field == "file_path":
+                return get_pinyin_sort_key(doc.file_path), doc_id
+            return getattr(doc, sort_field), doc_id
 
-        # Remove sort key from tuples and keep only (doc_id, doc_status)
-        all_docs = [(doc_id, doc_status) for doc_id, doc_status, _ in all_docs]
-
-        total_count = len(all_docs)
-
-        # Apply pagination
-        start_idx = (page - 1) * page_size
-        end_idx = start_idx + page_size
-        paginated_docs = all_docs[start_idx:end_idx]
-
-        return paginated_docs, total_count
+        ordered = sorted(docs, key=sort_key, reverse=sort_direction.lower() == "desc")
+        start = (page - 1) * page_size
+        return [(key, docs[key]) for key in ordered[start : start + page_size]], len(
+            docs
+        )
 
     async def get_all_status_counts(self) -> dict[str, int]:
         """Get counts of documents in each status for all documents
