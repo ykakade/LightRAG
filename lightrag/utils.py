@@ -61,6 +61,8 @@ from lightrag.constants import (
     GRAPH_FIELD_SEP,
     DEFAULT_MAX_TOTAL_TOKENS,
     DEFAULT_PROCESSING_PRIORITY,
+    DEFAULT_TRIM_CHUNK_OVERLAP,
+    MIN_CHUNK_OVERLAP_CHARS,
     DEFAULT_SOURCE_IDS_LIMIT_METHOD,
     VALID_SOURCE_IDS_LIMIT_METHODS,
     SOURCE_IDS_LIMIT_METHOD_FIFO,
@@ -8585,6 +8587,92 @@ def record_chunk_stage(
     ]
 
 
+def _overlap_start(earlier: str, later: str, min_chars: int) -> int | None:
+    """Return where the longest suffix of ``earlier`` that starts ``later`` begins.
+
+    The suffix must be at least ``min_chars`` long. ``str.find`` on a probe of
+    ``later`` locates the candidates, so the cost stays near linear in the
+    chunk length. None means no such overlap.
+    """
+    if min_chars <= 0 or len(earlier) < min_chars or len(later) < min_chars:
+        return None
+    probe = later[:min_chars]
+    start = max(0, len(earlier) - len(later))
+    while True:
+        pos = earlier.find(probe, start)
+        if pos < 0:
+            return None
+        if later.startswith(earlier[pos:]):
+            return pos
+        start = pos + 1
+
+
+def _same_source_document(a: dict, b: dict) -> bool:
+    """Whether two query chunks come from the same document.
+
+    ``full_doc_id`` decides when both chunks carry one. Otherwise fall back to
+    a shared, known ``file_path``.
+    """
+    doc_a, doc_b = a.get("full_doc_id"), b.get("full_doc_id")
+    if doc_a and doc_b:
+        return doc_a == doc_b
+    path = a.get("file_path")
+    return bool(path) and path != "unknown_source" and path == b.get("file_path")
+
+
+def trim_chunk_overlaps(
+    chunks: list[dict], min_chars: int = MIN_CHUNK_OVERLAP_CHARS
+) -> tuple[list[dict], int]:
+    """Remove text that a chunk repeats from an earlier chunk of the same document.
+
+    Chunkers overlap consecutive chunks (``CHUNK_OVERLAP_SIZE``, 100 tokens by
+    default), so when a query selects two neighbours the overlap is sent to the
+    LLM twice. For each chunk, in ranked order, this drops:
+
+    - its head, when it starts with the tail of an earlier chunk, and
+    - its tail, when it ends with the head of an earlier chunk.
+
+    Only exact overlaps of at least ``min_chars`` characters count, and only
+    against chunks ranked earlier and from the same document. A chunk is
+    compared with the earlier chunks as already trimmed, so the removed text is
+    always still in the context. A chunk whose whole text is already shown is
+    dropped. Since a chunk depends only on the chunks before it, every prefix of
+    the result (what token truncation keeps) stays self-consistent.
+
+    Returns the new list (changed chunks are copies) and the number of
+    characters removed.
+    """
+    result: list[dict] = []
+    removed = 0
+    for chunk in chunks:
+        content = chunk.get("content")
+        if not isinstance(content, str) or not content:
+            result.append(chunk)
+            continue
+        head_cut = 0
+        tail_cut = len(content)
+        for earlier in result:
+            earlier_text = earlier.get("content")
+            if not isinstance(earlier_text, str) or not _same_source_document(
+                chunk, earlier
+            ):
+                continue
+            pos = _overlap_start(earlier_text, content, min_chars)
+            if pos is not None:
+                head_cut = max(head_cut, len(earlier_text) - pos)
+            pos = _overlap_start(content, earlier_text, min_chars)
+            if pos is not None:
+                tail_cut = min(tail_cut, pos)
+        if head_cut == 0 and tail_cut == len(content):
+            result.append(chunk)
+            continue
+        trimmed = content[head_cut:tail_cut].strip() if head_cut < tail_cut else ""
+        removed += len(content) - len(trimmed)
+        if trimmed:
+            result.append({**chunk, "content": trimmed})
+    return result, removed
+
+
 async def process_chunks_unified(
     query: str,
     unique_chunks: list[dict],
@@ -8595,9 +8683,10 @@ async def process_chunks_unified(
     progress_callback=None,
     rerank_outcome: dict | None = None,
     diagnostics: dict | None = None,
+    overlap_outcome: dict | None = None,
 ) -> list[dict]:
     """
-    Unified processing for text chunks: deduplication, chunk_top_k limiting, reranking, and token truncation.
+    Unified processing for text chunks: deduplication, chunk_top_k limiting, reranking, overlap trimming, and token truncation.
 
     The rerank score cutoff applies only when reranking produced a usable result.
 
@@ -8612,12 +8701,18 @@ async def process_chunks_unified(
             whether the reranker's order was used. It is False when no chunk
             reached the reranker or the reranker fell back to the input order,
             and the answer cache must key on it (see ``_rerank_cache_key``).
+        overlap_outcome: When given, ``overlap_outcome["trimmed_chars"]`` is
+            set to the number of characters ``trim_chunk_overlaps`` removed
+            (0 when trimming is off or found nothing). The answer cache keys on
+            the context when it is non-zero (see ``_overlap_cache_key``).
 
     Returns:
         Processed and filtered list of text chunks
     """
     if rerank_outcome is not None:
         rerank_outcome["applied"] = False
+    if overlap_outcome is not None:
+        overlap_outcome["trimmed_chars"] = 0
     if not unique_chunks:
         return []
 
@@ -8686,7 +8781,23 @@ async def process_chunks_unified(
 
     record_chunk_stage(diagnostics, "after_top_k", unique_chunks)
 
-    # 4. Token-based final truncation
+    # 4. Drop the chunker overlap repeated between selected neighbours. It runs
+    # after the final ranking and before token truncation, so the freed tokens
+    # can hold another chunk, and truncation (which keeps a prefix) never keeps
+    # a trimmed chunk without the earlier chunk that still shows the overlap.
+    if unique_chunks and global_config.get(
+        "trim_chunk_overlap", DEFAULT_TRIM_CHUNK_OVERLAP
+    ):
+        unique_chunks, trimmed_chars = trim_chunk_overlaps(unique_chunks)
+        if trimmed_chars:
+            logger.debug(
+                f"Chunk overlap trimming removed {trimmed_chars} characters "
+                f"({len(unique_chunks)} chunks remain)"
+            )
+        if overlap_outcome is not None:
+            overlap_outcome["trimmed_chars"] = trimmed_chars
+
+    # 5. Token-based final truncation
     tokenizer = global_config.get("tokenizer")
     if tokenizer and unique_chunks:
         # Set default chunk_token_limit if not provided
@@ -8728,7 +8839,7 @@ async def process_chunks_unified(
 
     record_chunk_stage(diagnostics, "after_token_truncation", unique_chunks)
 
-    # 5. add id field to each chunk
+    # 6. add id field to each chunk
     final_chunks = []
     for i, chunk in enumerate(unique_chunks):
         chunk_with_id = chunk.copy()

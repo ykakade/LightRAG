@@ -92,6 +92,7 @@ Notes:
 | **enable_llm_cache** | `bool` | If `TRUE`, stores LLM results in cache; repeated prompts return cached responses | `TRUE` |
 | **enable_llm_cache_for_entity_extract** | `bool` | If `TRUE`, stores LLM results in cache for entity extraction; Good for beginners to debug your application | `TRUE` |
 | **enable_relation_candidate_limit** | `bool` | Bound the relations local retrieval reads from the graph storage. See [Relation candidate limit](#relation-candidate-limit) | `True` (configured by env var ENABLE_RELATION_CANDIDATE_LIMIT) |
+| **trim_chunk_overlap** | `bool` | Send the overlap two selected neighbouring chunks share only once. See [Chunk overlap trimming](#chunk-overlap-trimming) | `True` (configured by env var TRIM_CHUNK_OVERLAP) |
 | **addon_params** | `dict` | Runtime knobs for extraction prompts and chunking. See [addon_params](#addon_params). | Env-backed defaults from `SUMMARY_LANGUAGE`, `ENTITY_TYPE_PROMPT_FILE`, and `CHUNK_*` |
 | **embedding_cache_config** | `dict` | Deprecated and has no effect: the similarity-based answer cache it configured was removed. Accepted only for compatibility; `"enabled": True` emits a `UserWarning`. LLM response caching is controlled by `enable_llm_cache`. | Default: `{"enabled": False, "similarity_threshold": 0.95, "use_llm_check": False}` |
 
@@ -314,6 +315,31 @@ are filled before chunks: when they use up the budget, no chunk is sent, the ans
 relies on the graph context alone, and a "Token budget left no room" warning is
 logged. Conversation history and provider-specific message framing are outside
 this context budget.
+
+#### Chunk overlap trimming
+
+Chunkers repeat `CHUNK_OVERLAP_SIZE` tokens (100 by default) at the start of
+each chunk. When a query selects two neighbouring chunks, that text reaches the
+LLM twice. After reranking and the `chunk_top_k` cut, and before the token
+budget is applied, each chunk is compared with the chunks ranked above it that
+come from the same document (same `full_doc_id`, or same `file_path` when a
+chunk has no document ID; `unknown_source` never matches):
+
+- a chunk that starts with the end of a higher-ranked chunk loses that head;
+- a chunk that ends with the start of a higher-ranked chunk loses that tail;
+- a chunk whose whole text is already shown is dropped.
+
+Only exact overlaps of at least 32 characters count, so the removed text is
+always still in the context, in the chunk ranked above. A trimmed chunk depends
+only on chunks ranked above it, so the token budget, which keeps a prefix of the
+list, never keeps a trimmed chunk without the one that still shows its overlap.
+The tokens this frees can hold another chunk.
+
+Stored chunks are never changed. The `content` of a chunk in `/query/data`
+results and in `only_need_context` output is the trimmed text, and
+`processing_info.chunk_overlap_trimmed_chars` reports how many characters were
+removed. When it is non-zero, the answer cache keys on the rendered context.
+`TRIM_CHUNK_OVERLAP=false` turns trimming off.
 
 #### Relation candidate limit
 

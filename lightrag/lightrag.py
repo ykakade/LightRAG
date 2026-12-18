@@ -61,6 +61,7 @@ from lightrag.constants import (
     DEFAULT_QUERY_PRIORITY,
     DEFAULT_COSINE_THRESHOLD,
     DEFAULT_RELATED_CHUNK_NUMBER,
+    DEFAULT_TRIM_CHUNK_OVERLAP,
     DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT,
     DEFAULT_KG_CHUNK_PICK_METHOD,
     DEFAULT_MIN_RERANK_SCORE,
@@ -1674,6 +1675,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     ``DocumentTextTooLargeError`` instead of being tokenized. A document is
     processed as one unit, so this bounds the memory one document can take.
     Declared at the end because field order is public API.
+    """
+
+    trim_chunk_overlap: bool = field(
+        default_factory=lambda: get_env_value(
+            "TRIM_CHUNK_OVERLAP", DEFAULT_TRIM_CHUNK_OVERLAP, bool
+        )
+    )
+    """Drop the text a query-context chunk repeats from an earlier selected chunk of the same document.
+
+    Chunkers overlap neighbouring chunks (``CHUNK_OVERLAP_SIZE``), so when a
+    query selects both, the overlap reaches the LLM twice. With this on, the
+    later-ranked chunk loses the repeated text before token truncation, which
+    leaves room for more evidence. Stored chunks are never changed. See
+    "Chunk overlap trimming" in docs/ProgramingWithCore.md. Declared at the
+    end because field order is public API.
     """
 
     def _mark_addon_params_dirty(self) -> None:

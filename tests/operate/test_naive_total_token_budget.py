@@ -161,3 +161,51 @@ async def test_naive_returns_no_result_when_no_rendered_chunk_fits(
     ]
     assert len(warnings) == 1
     assert "rendered into the prompt" in warnings[0]
+
+
+@pytest.mark.parametrize("trim", [True, False], ids=["trim-on", "trim-off"])
+async def test_naive_prompt_sends_neighbour_overlap_once(tokenizer, trim):
+    """Neighbouring chunks share the chunker overlap; with trimming on, the
+    prompt carries it once and processing_info reports what was removed."""
+    from lightrag.chunker.token_size import chunking_by_token_size
+
+    text = " ".join(
+        f"Region {index} reported revenue of {index * 37} million."
+        for index in range(300)
+    )
+    stored = chunking_by_token_size(
+        tokenizer, text, chunk_token_size=200, chunk_overlap_token_size=50
+    )
+    # The query ranks the document's third chunk first, then its neighbours.
+    rows = [
+        {
+            "id": f"chunk-{order}",
+            "content": stored[order]["content"],
+            "file_path": "q3.md",
+            "full_doc_id": "doc-q3",
+        }
+        for order in (2, 1, 3)
+    ]
+    answer_model = AsyncMock(return_value="answer")
+    config = {
+        "tokenizer": tokenizer,
+        "role_llm_funcs": {"query": answer_model},
+        "trim_chunk_overlap": trim,
+    }
+    chunks_vdb = SimpleNamespace(
+        cosine_better_than_threshold=0.2, query=AsyncMock(return_value=rows)
+    )
+    param = QueryParam(mode="naive", chunk_top_k=3, enable_rerank=False)
+
+    result = await operate.naive_query(QUERY, chunks_vdb, param, config)
+
+    sent = answer_model.await_args.kwargs["system_prompt"]
+    # The last sentence of chunk 2 is in the overlap it shares with chunk 3.
+    boundary = stored[2]["content"].rsplit(". ", 2)[-2]
+    assert len(boundary) > 20 and stored[3]["content"].count(boundary) == 1
+    assert sent.count(boundary) == (1 if trim else 2)
+    trimmed_chars = result.raw_data["metadata"]["processing_info"][
+        "chunk_overlap_trimmed_chars"
+    ]
+    assert (trimmed_chars > 0) is trim
+    assert len(result.raw_data["data"]["chunks"]) == 3

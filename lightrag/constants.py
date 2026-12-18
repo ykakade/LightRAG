@@ -73,6 +73,12 @@ DEFAULT_COSINE_THRESHOLD = 0.2
 DEFAULT_RELATED_CHUNK_NUMBER = 5
 DEFAULT_KG_CHUNK_PICK_METHOD = "VECTOR"
 
+# Query context: drop the text a selected chunk repeats from an earlier selected
+# chunk of the same document (the chunker's overlap). Only an exact overlap of at
+# least MIN_CHUNK_OVERLAP_CHARS characters is trimmed.
+DEFAULT_TRIM_CHUNK_OVERLAP = True
+MIN_CHUNK_OVERLAP_CHARS = 32
+
 # Local retrieval reads at most max(FLOOR, MULTIPLIER * max_relation_tokens //
 # MIN_RECORD_TOKENS) relations; no relation record is shorter than 16 tokens.
 DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT = True

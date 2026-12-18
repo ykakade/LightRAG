@@ -5405,6 +5405,20 @@ def _rerank_cache_key(
     return ("\n<rerank>\n", config.get("min_rerank_score", 0.5), context)
 
 
+def _overlap_cache_key(trimmed_chars: int, context: str) -> tuple:
+    """Answer-cache key components for chunk overlap trimming; empty when none.
+
+    Trimming changes the chunk text and can let another chunk fit the token
+    budget, so the rendered context (and its reference list) differs from the
+    untrimmed one built under the same parameters. Keying on the rendered
+    context only when something was trimmed keeps every other entry's key
+    unchanged, which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
+    """
+    if not trimmed_chars:
+        return ()
+    return ("\n<chunk_overlap_trim>\n", context)
+
+
 def _drop_reasoning_only_cache_hit(
     cached_result: tuple[str, int] | None,
 ) -> tuple[str, int] | None:
@@ -5748,6 +5762,12 @@ async def kg_query(
         # Present only with doc_ids, so every other key is unchanged.
         *(("\n<doc_ids>\n", *doc_ids) if doc_ids else ()),
         *evidence_key,
+        *_overlap_cache_key(
+            context_result.raw_data.get("metadata", {})
+            .get("processing_info", {})
+            .get("chunk_overlap_trimmed_chars", 0),
+            context_result.context,
+        ),
         # The corpus version, so an answer computed against an older corpus is
         # never looked up again. Keywords stay unversioned: they depend on the
         # query text alone.
@@ -6358,6 +6378,12 @@ def _vector_chunks(results: list[dict]) -> list[dict]:
             "file_path": result.get("file_path", "unknown_source"),
             "source_type": "vector",  # Mark the source type
             "chunk_id": result.get("id"),  # Add chunk_id for deduplication
+            # Lets overlap trimming tell which chunks share a document.
+            **(
+                {"full_doc_id": result["full_doc_id"]}
+                if result.get("full_doc_id")
+                else {}
+            ),
         }
         for result in results
         if "content" in result
@@ -7121,6 +7147,22 @@ async def _attach_content_headings(
     await run_in_tokenizer_executor(_backfill)
 
 
+def _merged_chunk_row(chunk: dict, chunk_id: str) -> dict:
+    """The fields the merged chunk list keeps from a retrieved chunk.
+
+    ``full_doc_id`` is kept when the source row has it, so overlap trimming
+    can tell which chunks come from the same document.
+    """
+    row = {
+        "content": chunk["content"],
+        "file_path": chunk.get("file_path", "unknown_source"),
+        "chunk_id": chunk_id,
+    }
+    if full_doc_id := chunk.get("full_doc_id"):
+        row["full_doc_id"] = full_doc_id
+    return row
+
+
 async def _merge_all_chunks(
     filtered_entities: list[dict],
     filtered_relations: list[dict],
@@ -7182,13 +7224,7 @@ async def _merge_all_chunks(
             chunk_id = chunk.get("chunk_id") or chunk.get("id")
             if chunk_id and chunk_id not in seen_chunk_ids:
                 seen_chunk_ids.add(chunk_id)
-                merged_chunks.append(
-                    {
-                        "content": chunk["content"],
-                        "file_path": chunk.get("file_path", "unknown_source"),
-                        "chunk_id": chunk_id,
-                    }
-                )
+                merged_chunks.append(_merged_chunk_row(chunk, chunk_id))
 
         # Add from entity chunks (Local mode)
         if i < len(entity_chunks):
@@ -7196,13 +7232,7 @@ async def _merge_all_chunks(
             chunk_id = chunk.get("chunk_id") or chunk.get("id")
             if chunk_id and chunk_id not in seen_chunk_ids:
                 seen_chunk_ids.add(chunk_id)
-                merged_chunks.append(
-                    {
-                        "content": chunk["content"],
-                        "file_path": chunk.get("file_path", "unknown_source"),
-                        "chunk_id": chunk_id,
-                    }
-                )
+                merged_chunks.append(_merged_chunk_row(chunk, chunk_id))
 
         # Add from relation chunks (Global mode)
         if i < len(relation_chunks):
@@ -7210,13 +7240,7 @@ async def _merge_all_chunks(
             chunk_id = chunk.get("chunk_id") or chunk.get("id")
             if chunk_id and chunk_id not in seen_chunk_ids:
                 seen_chunk_ids.add(chunk_id)
-                merged_chunks.append(
-                    {
-                        "content": chunk["content"],
-                        "file_path": chunk.get("file_path", "unknown_source"),
-                        "chunk_id": chunk_id,
-                    }
-                )
+                merged_chunks.append(_merged_chunk_row(chunk, chunk_id))
 
     logger.info(
         f"Round-robin merged chunks: {origin_len} -> {len(merged_chunks)} (deduplicated {origin_len - len(merged_chunks)})"
@@ -7391,6 +7415,7 @@ async def _build_context_str(
 
     # Apply token truncation to chunks using the dynamic limit
     rerank_outcome: dict[str, bool] = {}
+    overlap_outcome: dict[str, int] = {}
     truncated_chunks = await process_chunks_unified(
         query=query,
         unique_chunks=merged_chunks,
@@ -7401,6 +7426,7 @@ async def _build_context_str(
         progress_callback=progress_callback,
         rerank_outcome=rerank_outcome,
         diagnostics=diagnostics,
+        overlap_outcome=overlap_outcome,
     )
 
     # The reference paths and repeated template slots are part of the total
@@ -7492,10 +7518,15 @@ async def _build_context_str(
         entity_id_to_original,
         relation_id_to_original,
     )
-    # kg_query keys the answer cache on this (see _rerank_cache_key).
-    final_data.setdefault("metadata", {}).setdefault("processing_info", {})[
-        "rerank_applied"
-    ] = rerank_outcome.get("applied", False)
+    # kg_query keys the answer cache on these (see _rerank_cache_key and
+    # _overlap_cache_key).
+    processing_info = final_data.setdefault("metadata", {}).setdefault(
+        "processing_info", {}
+    )
+    processing_info["rerank_applied"] = rerank_outcome.get("applied", False)
+    processing_info["chunk_overlap_trimmed_chars"] = overlap_outcome.get(
+        "trimmed_chars", 0
+    )
     final_data_payload = final_data.get("data", {})
     logger.debug(
         f"[_build_context_str] Final data after conversion: {len(final_data_payload.get('entities', []))} entities, {len(final_data_payload.get('relationships', []))} relationships, {len(final_data_payload.get('chunks', []))} chunks"
@@ -8560,6 +8591,7 @@ async def naive_query(
 
     # Process chunks using unified processing with dynamic token limit
     rerank_outcome: dict[str, bool] = {}
+    overlap_outcome: dict[str, int] = {}
     processed_chunks = await process_chunks_unified(
         query=query,
         unique_chunks=chunks,
@@ -8570,8 +8602,10 @@ async def naive_query(
         progress_callback=progress_callback,
         rerank_outcome=rerank_outcome,
         diagnostics=diagnostics,
+        overlap_outcome=overlap_outcome,
     )
     rerank_applied = rerank_outcome.get("applied", False)
+    overlap_trimmed_chars = overlap_outcome.get("trimmed_chars", 0)
 
     if not processed_chunks:
         logger.info(
@@ -8634,6 +8668,7 @@ async def naive_query(
         "total_chunks_found": len(chunks),
         "final_chunks_count": len(processed_chunks_with_ref_ids),
         "rerank_applied": rerank_applied,
+        "chunk_overlap_trimmed_chars": overlap_trimmed_chars,
     }
     if diagnostics is not None:
         raw_data["metadata"]["retrieval_diagnostics"] = diagnostics
@@ -8692,6 +8727,7 @@ async def naive_query(
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         *_rerank_cache_key(rerank_applied, global_config, context_content),
+        *_overlap_cache_key(overlap_trimmed_chars, context_content),
         # Present only with doc_ids, so every other key is unchanged.
         *(("\n<doc_ids>\n", *doc_ids) if doc_ids else ()),
         # The corpus version -- see kg_query. Only the answer cache carries it.
