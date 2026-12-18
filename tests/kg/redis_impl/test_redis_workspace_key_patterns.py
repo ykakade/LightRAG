@@ -221,6 +221,38 @@ async def test_drop_leaves_a_glob_matched_workspace_alone(fake, kind, workspace)
     assert result["status"] == "success"
     # is_empty() uses the same pattern: unescaped, it would see abc's keys.
     assert await dropped.is_empty()
+    assert not await victim.is_empty()
     remaining = set(fake.store) | set(fake.zsets) | set(fake.sets)
     assert victim_keys <= remaining
     assert not any(k.startswith(dropped.final_namespace) for k in remaining)
+
+
+@pytest.mark.parametrize("kind", ["kv", "doc_status"])
+@pytest.mark.parametrize("hit", [None, 5000], ids=["absent", "sparse"])
+async def test_is_empty_batches_unrelated_keys(fake, kind, hit, monkeypatch):
+    storage = _make(fake, kind, "team")
+    counts = []
+    visited = 0
+
+    async def scan(cursor, *, match, count):
+        # Redis applies MATCH after walking COUNT keys. The shared fake
+        # filters first, so it cannot produce empty intermediate pages.
+        nonlocal visited
+        assert cursor == visited
+        assert match == f"{storage.final_namespace}:*"
+        counts.append(count)
+        visited = min(cursor + count, 10_000)
+        keys = []
+        if hit is not None and cursor <= hit < visited:
+            keys.append(f"{storage.final_namespace}:doc-1")
+        return (0 if visited == 10_000 else visited), keys
+
+    monkeypatch.setattr(fake, "scan", scan)
+    assert await storage.is_empty() is (hit is None)
+    assert 0 < len(counts) <= 15
+    assert counts[0] <= 32
+    assert max(counts) <= 1000
+    if hit is None:
+        assert visited == 10_000
+    else:
+        assert visited - counts[-1] <= hit < visited

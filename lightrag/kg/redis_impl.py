@@ -91,6 +91,22 @@ def _scan_match(prefix: str) -> str:
     return _REDIS_GLOB_SPECIAL_RE.sub(r"\\\1", prefix) + "*"
 
 
+async def _any_key(redis, pattern: str) -> bool:
+    """Stop at the first match, increasing SCAN work after empty pages."""
+    # MATCH filters after Redis walks the keyspace. Keep the first reply
+    # small for dense namespaces, but avoid a round trip per key when the
+    # namespace is sparse or absent. COUNT is a hint, not a row limit.
+    cursor = 0
+    count = 16
+    while True:
+        cursor, keys = await redis.scan(cursor, match=pattern, count=count)
+        if keys:
+            return True
+        if cursor == 0:
+            return False
+        count = min(count * 4, 1000)
+
+
 # Storage-managed ``create_time`` is serialized as the FIRST key of every KV
 # value so it can be recovered with a bounded prefix read instead of pulling
 # the whole row back over the wire -- a ``full_docs`` row is an entire
@@ -800,10 +816,7 @@ class RedisKVStorage(BaseKVStorage):
         pattern = _scan_match(f"{self.final_namespace}:")
         try:
             async with self._get_redis_connection() as redis:
-                # Use scan to check if any keys exist
-                async for key in redis.scan_iter(match=pattern, count=1):
-                    return False  # Found at least one key
-                return True  # No keys found
+                return not await _any_key(redis, pattern)
         except Exception as e:
             logger.error(f"[{self.workspace}] Error checking if storage is empty: {e}")
             return True
@@ -1487,10 +1500,7 @@ class RedisDocStatusStorage(DocStatusStorage):
         pattern = _scan_match(f"{self.final_namespace}:")
         try:
             async with self._get_redis_connection() as redis:
-                # Use scan to check if any keys exist
-                async for key in redis.scan_iter(match=pattern, count=1):
-                    return False  # Found at least one key
-                return True  # No keys found
+                return not await _any_key(redis, pattern)
         except Exception as e:
             logger.error(f"[{self.workspace}] Error checking if storage is empty: {e}")
             return True
@@ -2607,16 +2617,6 @@ class RedisDocStatusStorage(DocStatusStorage):
                 if cursor == 0:
                     break
 
-    async def _any_key(self, redis, pattern: str) -> bool:
-        """True if any key matches ``pattern`` (bounded SCAN)."""
-        cursor = 0
-        while True:
-            cursor, keys = await redis.scan(cursor, match=pattern, count=100)
-            if keys:
-                return True
-            if cursor == 0:
-                return False
-
     async def _rebuild_scheduling_sidecar(self) -> None:
         """Rebuild the derived scheduling index from the actual doc_status rows
         when it is absent — no persistent semantic marker gates this.
@@ -2668,9 +2668,9 @@ class RedisDocStatusStorage(DocStatusStorage):
                     f"{self.namespace} left its temp keyspace behind; the index "
                     f"may be half-published, so it is rebuilt instead of trusted"
                 )
-            if not interrupted and await self._any_key(redis, status_pattern):
+            if not interrupted and await _any_key(redis, status_pattern):
                 return  # already built + maintained live
-            if not await self._any_key(redis, primary_pattern):
+            if not await _any_key(redis, primary_pattern):
                 return  # nothing to build (empty / freshly dropped workspace)
             await self._do_rebuild(redis, recover_stale_official=interrupted)
 
@@ -2681,7 +2681,7 @@ class RedisDocStatusStorage(DocStatusStorage):
             _scan_match(f"{temp_prefix}:status:"),
             _scan_match(f"{temp_prefix}:basename:"),
         ):
-            if await self._any_key(redis, pattern):
+            if await _any_key(redis, pattern):
                 return True
         return False
 
@@ -2832,7 +2832,7 @@ class RedisDocStatusStorage(DocStatusStorage):
         batch — see ``_is_missing_source_rename_error``.
         """
         status_pattern = _scan_match(f"{self._sched_prefix}:status:")
-        if await self._any_key(redis, status_pattern):
+        if await _any_key(redis, status_pattern):
             raise StorageControlPlaneError(
                 f"[{self.workspace}] another writer maintained the scheduling "
                 f"sidecar for {self.namespace} while it was being rebuilt; "
