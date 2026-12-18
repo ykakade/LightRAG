@@ -4547,10 +4547,27 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     body={"query": {"match_all": {}}, "sort": ["_doc"]},
                     scroll="5m",
                     size=1000,
+                    allow_partial_search_results=False,
                 )
                 while True:
-                    scroll_id = response.get("_scroll_id")
-                    hits = response.get("hits", {}).get("hits", [])
+                    # An empty partial page must never certify the whole index.
+                    # Keep the last known cursor for cleanup if a page omits it.
+                    cursor = response.get("_scroll_id")
+                    scroll_id = cursor or scroll_id
+                    failed = response.get("_shards", {}).get("failed", 0)
+                    if response.get("timed_out") or failed:
+                        raise RuntimeError(
+                            f"Canonical edge-id migration: incomplete scan of "
+                            f"{self._edges_index} (timed_out={response.get('timed_out')}, "
+                            f"failed_shards={failed})"
+                        )
+                    hits = response.get("hits", {}).get("hits")
+                    if not isinstance(hits, list) or (hits and not cursor):
+                        raise RuntimeError(
+                            f"Canonical edge-id migration: invalid scroll page "
+                            f"for {self._edges_index}, expected a hits list and "
+                            f"a cursor for non-empty pages"
+                        )
                     if not hits:
                         break
                     for hit in hits:

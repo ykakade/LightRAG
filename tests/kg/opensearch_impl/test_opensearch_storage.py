@@ -2939,8 +2939,12 @@ class TestGraphStorage:
             assert node_ids == ["A", "B"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        [None, "timeout", "failed-shard", "missing-hits", "missing-cursor"],
+    )
     async def test_migrate_edges_to_canonical_id_reindexes_legacy_docs(
-        self, global_config, embed_func, mock_client
+        self, global_config, embed_func, mock_client, failure
     ):
         """A legacy non-canonical doc is reindexed onto its canonical _id and
         the stale id is deleted; the index is flagged so it runs once."""
@@ -2983,6 +2987,31 @@ class TestGraphStorage:
             "lightrag.kg.opensearch_impl.helpers.async_bulk",
             new=AsyncMock(side_effect=capture_bulk),
         ):
+            if failure:
+                # Fault the first attempt only. A fresh scan must still be able
+                # to migrate the legacy edge and publish the completion marker.
+                first = mock_client.search.return_value
+                last = mock_client.scroll.return_value
+                cursor = "s1"
+                if failure == "timeout":
+                    mock_client.search.side_effect = [
+                        {**first, "timed_out": True},
+                        first,
+                    ]
+                elif failure == "missing-cursor":
+                    mock_client.scroll.side_effect = [{"hits": first["hits"]}, last]
+                else:
+                    cursor = "s2"
+                    page = {"_scroll_id": cursor}
+                    if failure == "failed-shard":
+                        page.update(_shards={"failed": 1}, hits={"hits": []})
+                    mock_client.scroll.side_effect = [page, last]
+                with pytest.raises(RuntimeError, match="Canonical edge-id migration"):
+                    await s._migrate_edges_to_canonical_id_if_needed()
+                mock_client.indices.put_mapping.assert_not_awaited()
+                assert not bulk_calls
+                mock_client.clear_scroll.assert_awaited_once_with(scroll_id=cursor)
+
             await s._migrate_edges_to_canonical_id_if_needed()
 
         canonical = _canonical_edge_id("A", "B")
