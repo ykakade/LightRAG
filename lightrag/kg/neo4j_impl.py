@@ -47,6 +47,10 @@ config.read("config.ini", "utf-8")
 logging.getLogger("neo4j").setLevel(logging.ERROR)
 
 
+# Bound input rows per transaction. DETACH DELETE can touch more relationships
+# than this when deleting high-degree nodes.
+_DELETE_BATCH_SIZE = 500
+
 READ_RETRY_EXCEPTIONS = (
     neo4jExceptions.ServiceUnavailable,
     neo4jExceptions.TransientError,
@@ -1970,83 +1974,56 @@ class Neo4JStorage(BaseGraphStorage):
         ),
         reraise=True,
     )
-    async def delete_node(self, node_id: str) -> None:
-        """Delete a node with the specified label
+    async def _delete_batch(
+        self, query: str, rows: list[str] | list[tuple[str, str]]
+    ) -> None:
+        """Retry only this transaction. Earlier batches may already be committed."""
 
-        Args:
-            node_id: The label of the node to delete
-        """
-
-        async def _do_delete(tx: AsyncManagedTransaction):
-            workspace_label = self._get_workspace_label()
-            query = f"""
-            MATCH (n:`{workspace_label}` {{entity_id: $entity_id}})
-            DETACH DELETE n
-            """
-            result = await tx.run(query, entity_id=node_id)
-            logger.debug(f"[{self.workspace}] Deleted node with label '{node_id}'")
-            await result.consume()  # Ensure result is fully consumed
+        async def execute_batch(tx: AsyncManagedTransaction):
+            result = await tx.run(query, rows=rows)
+            await result.consume()
 
         try:
             async with self._driver.session(database=self._DATABASE) as session:
-                await session.execute_write(_do_delete)
+                await session.execute_write(execute_batch)
         except Exception as e:
-            logger.error(f"[{self.workspace}] Error during node deletion: {str(e)}")
+            logger.error(
+                f"[{self.workspace}] Error deleting {len(rows)} graph records: {e}"
+            )
             raise
 
-    async def remove_nodes(self, nodes: list[str]):
-        """Delete multiple nodes
+    async def delete_node(self, node_id: str) -> None:
+        """Delete one node and its incident relationships."""
+        await self.remove_nodes([node_id])
 
-        Args:
-            nodes: List of node labels to be deleted
+    async def remove_nodes(self, nodes: list[str]) -> None:
+        """Delete nodes in bounded transactions, including their incident edges."""
+        label = self._get_workspace_label()
+        query = f"""
+        UNWIND $rows AS id
+        MATCH (n:`{label}` {{entity_id: id}})
+        WITH DISTINCT n
+        DETACH DELETE n
         """
-        for node in nodes:
-            await self.delete_node(node)
+        for start in range(0, len(nodes), _DELETE_BATCH_SIZE):
+            await self._delete_batch(query, nodes[start : start + _DELETE_BATCH_SIZE])
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=4, max=10),
-        retry=retry_if_exception_type(
-            (
-                neo4jExceptions.ServiceUnavailable,
-                neo4jExceptions.TransientError,
-                neo4jExceptions.WriteServiceUnavailable,
-                neo4jExceptions.ClientError,
-                neo4jExceptions.SessionExpired,
-                ConnectionResetError,
-                OSError,
-            )
-        ),
-        reraise=True,
-    )
-    async def remove_edges(self, edges: list[tuple[str, str]]):
-        """Delete multiple edges
-
-        Args:
-            edges: List of edges to be deleted, each edge is a (source, target) tuple
+    async def remove_edges(self, edges: list[tuple[str, str]]) -> None:
+        """Delete all relationships between each pair, in either direction."""
+        label = self._get_workspace_label()
+        # Resolve both indexed endpoints before expanding, so a hub need not
+        # fan out to every neighbor for each pair. Deduplicate relationships
+        # separately because reversed pairs can still match the same edge.
+        query = f"""
+        UNWIND $rows AS pair
+        MATCH (a:`{label}` {{entity_id: pair[0]}}), (b:`{label}` {{entity_id: pair[1]}})
+        WITH DISTINCT a, b
+        MATCH (a)-[r]-(b)
+        WITH DISTINCT r
+        DELETE r
         """
-        for source, target in edges:
-
-            async def _do_delete_edge(tx: AsyncManagedTransaction):
-                workspace_label = self._get_workspace_label()
-                query = f"""
-                MATCH (source:`{workspace_label}` {{entity_id: $source_entity_id}})-[r]-(target:`{workspace_label}` {{entity_id: $target_entity_id}})
-                DELETE r
-                """
-                result = await tx.run(
-                    query, source_entity_id=source, target_entity_id=target
-                )
-                logger.debug(
-                    f"[{self.workspace}] Deleted edge from '{source}' to '{target}'"
-                )
-                await result.consume()  # Ensure result is fully consumed
-
-            try:
-                async with self._driver.session(database=self._DATABASE) as session:
-                    await session.execute_write(_do_delete_edge)
-            except Exception as e:
-                logger.error(f"[{self.workspace}] Error during edge deletion: {str(e)}")
-                raise
+        for start in range(0, len(edges), _DELETE_BATCH_SIZE):
+            await self._delete_batch(query, edges[start : start + _DELETE_BATCH_SIZE])
 
     async def get_all_nodes(self) -> list[dict]:
         """Get all nodes in the graph.

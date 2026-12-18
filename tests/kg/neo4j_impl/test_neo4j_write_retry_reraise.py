@@ -1,5 +1,7 @@
 """Regression tests for Neo4j write retry exhaustion behavior."""
 
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 from neo4j import exceptions as neo4jExceptions
 from tenacity import wait_none
@@ -54,6 +56,7 @@ WRITE_CASES = [
     ),
     pytest.param("upsert_edge", ("source", "target", {}), id="upsert_edge"),
     pytest.param("delete_node", ("node",), id="delete_node"),
+    pytest.param("remove_nodes", (["node"],), id="remove_nodes"),
     pytest.param("remove_edges", ([("source", "target")],), id="remove_edges"),
 ]
 
@@ -64,7 +67,10 @@ async def test_write_retry_exhaustion_reraises_original_exception(
     monkeypatch, method_name, args
 ):
     storage, driver = _make_storage()
-    method = getattr(Neo4JStorage, method_name)
+    if method_name in {"delete_node", "remove_nodes", "remove_edges"}:
+        method = Neo4JStorage._delete_batch
+    else:
+        method = getattr(Neo4JStorage, method_name)
     monkeypatch.setattr(method.retry, "wait", wait_none())
 
     with pytest.raises(neo4jExceptions.ServiceUnavailable):
@@ -74,11 +80,38 @@ async def test_write_retry_exhaustion_reraises_original_exception(
 
 
 @pytest.mark.asyncio
-async def test_remove_nodes_does_not_multiply_delete_node_retries(monkeypatch):
-    storage, driver = _make_storage()
-    monkeypatch.setattr(Neo4JStorage.delete_node.retry, "wait", wait_none())
+@pytest.mark.parametrize(
+    "method_name,rows,operation",
+    [
+        ("remove_nodes", ["a", "b", "c"], "DETACH DELETE n"),
+        ("remove_edges", [("a", "b"), ("c", "d"), ("b", "a")], "DELETE r"),
+    ],
+)
+async def test_delete_retries_only_the_failed_batch(
+    monkeypatch, method_name, rows, operation
+):
+    storage, _ = _make_storage()
+    monkeypatch.setattr("lightrag.kg.neo4j_impl._DELETE_BATCH_SIZE", 2)
+    monkeypatch.setattr(Neo4JStorage._delete_batch.retry, "wait", wait_none())
+    storage._driver = MagicMock()
+    session = storage._driver.session.return_value.__aenter__.return_value
+    tx = AsyncMock()
+    result = AsyncMock()
+    tx.run.side_effect = [result, neo4jExceptions.ServiceUnavailable("offline"), result]
 
-    with pytest.raises(neo4jExceptions.ServiceUnavailable):
-        await storage.remove_nodes(["node"])
+    async def execute_write(callback):
+        await callback(tx)
 
-    assert driver.attempts == 3
+    session.execute_write.side_effect = execute_write
+    delete = getattr(storage, method_name)
+    await delete([])
+    storage._driver.session.assert_not_called()
+    await delete(rows)
+
+    calls = tx.run.await_args_list
+    assert [call.kwargs["rows"] for call in calls] == [rows[:2], rows[2:], rows[2:]]
+    assert result.consume.await_count == 2
+    query = calls[0].args[0]
+    assert "UNWIND $rows" in query
+    assert operation in query
+    assert query.count(":`test`") == (2 if method_name == "remove_edges" else 1)
