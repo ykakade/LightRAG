@@ -969,3 +969,144 @@ def test_export_csv_writes_coverage_columns_only_for_judged_results(
         if with_coverage
         else [[]]
     )
+
+
+# --- Resumable runs (--checkpoint) ------------------------------------------
+
+
+class _Crash(BaseException):
+    """Escapes evaluate_single_case's ``except Exception``, like Ctrl-C does."""
+
+
+def _checkpoint_evaluator(monkeypatch, tmp_path, generate):
+    class _Results:
+        def to_pandas(self):
+            # One unscored metric, so the resumed copy must keep a real NaN.
+            return pd.DataFrame(
+                [{**dict.fromkeys(_METRIC_COLUMNS, 0.8), "faithfulness": NAN}]
+            )
+
+    _patch_ragas_stack(monkeypatch, _Results())
+    monkeypatch.setenv("EVAL_MAX_CONCURRENT", "1")
+    evaluator = object.__new__(RAGEvaluator)
+    evaluator.eval_llm = None
+    evaluator.eval_embeddings = None
+    evaluator.rag_api_url = "http://lightrag.test"
+    evaluator.eval_model = "judge-a"
+    evaluator.checkpoint_path = tmp_path / "run.jsonl"
+    evaluator.test_cases = [
+        {"question": f"q{n}", "ground_truth": f"gt{n}"} for n in (1, 2, 3)
+    ]
+    evaluator.generate_rag_response = generate
+    return evaluator
+
+
+def _checkpoint_lines(evaluator):
+    return evaluator.checkpoint_path.read_text(encoding="utf-8").splitlines()
+
+
+async def test_checkpoint_resumes_after_a_crash_rerunning_only_unscored_cases(
+    tmp_path, monkeypatch
+):
+    """An interrupted run keeps its finished cases; the rerun skips scored ones.
+
+    Run 1: q1 is scored, q2 fails at generation, and q3 crashes the process
+    once both are on disk. Run 2 must call LightRAG for q2 and q3 only and
+    report all three cases in dataset order, the reused q1 with its NaN.
+    """
+
+    async def first_run(question, client):
+        if question == "q2":
+            raise RuntimeError("LightRAG returned 503")
+        if question == "q3":
+            while len(_checkpoint_lines(evaluator)) < 3:  # header + q1 + q2
+                await asyncio.sleep(0)
+            raise _Crash()
+        return await fake_generate_rag_response(question, client)
+
+    evaluator = _checkpoint_evaluator(monkeypatch, tmp_path, first_run)
+    with pytest.raises(_Crash):
+        await evaluator.evaluate_responses()
+
+    records = [json.loads(line) for line in _checkpoint_lines(evaluator)]
+    # Cases are written as they finish, not in dataset order.
+    by_key = {r["key"]: r["result"] for r in records[1:]}
+    assert records[0]["type"] == "header"
+    assert sorted(by_key) == ["test:1", "test:2"]
+    assert by_key["test:2"]["error"] == "LightRAG returned 503"
+
+    asked = []
+
+    async def second_run(question, client):
+        asked.append(question)
+        return await fake_generate_rag_response(question, client)
+
+    evaluator.generate_rag_response = second_run
+    results = await evaluator.evaluate_responses()
+
+    assert sorted(asked) == ["q2", "q3"]
+    assert evaluator.resumed_tests == 1
+    assert [r["question"] for r in results] == ["q1", "q2", "q3"]
+    assert all("error" not in r for r in results)
+    assert module._is_nan(results[0]["metrics"]["faithfulness"])
+    assert results[0]["metrics"]["context_recall"] == 0.8
+    # Run 2 appended to the same file, so a third run reruns nothing.
+    assert len(_checkpoint_lines(evaluator)) == 5
+    asked.clear()
+    assert len(await evaluator.evaluate_responses()) == 3
+    assert asked == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(
+            lambda ev, mp: ev.test_cases[1].update(question="new"), id="dataset"
+        ),
+        pytest.param(lambda ev, mp: setattr(ev, "eval_model", "judge-b"), id="judge"),
+        pytest.param(lambda ev, mp: mp.setenv("EVAL_QUERY_TOP_K", "40"), id="top_k"),
+    ],
+)
+async def test_checkpoint_from_other_settings_is_refused_before_any_request(
+    tmp_path, monkeypatch, change
+):
+    evaluator = _checkpoint_evaluator(monkeypatch, tmp_path, fake_generate_rag_response)
+    await evaluator.evaluate_responses()
+    before = evaluator.checkpoint_path.read_bytes()
+
+    asked = []
+
+    async def record(question, client):
+        asked.append(question)
+        return await fake_generate_rag_response(question, client)
+
+    evaluator.generate_rag_response = record
+    change(evaluator, monkeypatch)
+    with pytest.raises(ValueError, match="different dataset or different"):
+        await evaluator.evaluate_responses()
+    assert asked == []
+    assert evaluator.checkpoint_path.read_bytes() == before
+
+
+def test_checkpoint_cuts_a_torn_last_record_but_refuses_a_damaged_middle(tmp_path):
+    path = tmp_path / "run.jsonl"
+    checkpoint = module.EvalCheckpoint(path, "fp")
+    checkpoint.open()
+    checkpoint.append("test:1", {"question": "q1", "metrics": {"a": 1.0}})
+    checkpoint.close()
+    intact = path.read_bytes()
+    path.write_bytes(intact + b'{"type": "result", "key": "test:2", "res')
+
+    assert list(module.EvalCheckpoint(path, "fp").load()) == ["test:1"]
+    # The fragment is gone, so the next append starts on its own line.
+    assert path.read_bytes() == intact
+    checkpoint.open()
+    checkpoint.append("test:2", {"question": "q2", "metrics": {"a": 0.5}})
+    checkpoint.close()
+    assert list(module.EvalCheckpoint(path, "fp").load()) == ["test:1", "test:2"]
+
+    lines = path.read_bytes().split(b"\n")
+    lines[1] = lines[1][:-5]
+    path.write_bytes(b"\n".join(lines))
+    with pytest.raises(ValueError, match="damaged at line 2"):
+        module.EvalCheckpoint(path, "fp").load()

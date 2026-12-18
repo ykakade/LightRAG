@@ -23,6 +23,9 @@ Usage:
     # Specify both
     python lightrag/evaluation/eval_rag_quality.py -d my_test.json -r http://localhost:9621
 
+    # Record each finished case; rerun the same command to resume after a crash
+    python lightrag/evaluation/eval_rag_quality.py -d my_test.json --checkpoint run.jsonl
+
     # Get help
     python lightrag/evaluation/eval_rag_quality.py --help
 
@@ -41,6 +44,7 @@ Technical Notes:
 import argparse
 import asyncio
 import csv
+import hashlib
 import json
 import math
 import os
@@ -156,6 +160,161 @@ def _normalize_source_key(value: Any) -> str:
     return value.replace("\\", "/") if isinstance(value, str) else ""
 
 
+#: Version of the checkpoint file layout; a file written with another
+#: version is refused instead of guessed at.
+CHECKPOINT_FORMAT_VERSION = 1
+
+
+class EvalCheckpoint:
+    """Append-only JSONL record of finished test cases, for resuming a run.
+
+    The first line is a header holding a fingerprint of everything that
+    decides a case's score (the dataset, the LightRAG endpoint and query
+    settings, the judge and embedding models). Every later line is one
+    finished case, written and flushed as soon as the case completes, so an
+    interrupted run loses at most the cases still in flight.
+
+    Rules for callers:
+
+    - Call ``load()`` before any evaluation request. It raises ``ValueError``
+      when the file belongs to another fingerprint or is damaged anywhere but
+      its last line; nothing in it is reused then.
+    - Only scored cases are reused. A case recorded with an ``error`` runs
+      again, and its new record supersedes the old one.
+    - A torn final line (the process died mid-write) is dropped and cut off
+      the file, so the next append starts on a clean line.
+
+    Format and reasoning: docs/EvaluationCheckpoint.md.
+    """
+
+    def __init__(self, path: str | Path, fingerprint: str):
+        self.path = Path(path)
+        self.fingerprint = fingerprint
+        self._handle = None
+
+    @staticmethod
+    def case_key(idx: int, test_case: Dict[str, Any]) -> str:
+        """Stable key of a case: its ``case_id`` when the dataset has them."""
+        case_id = test_case.get("case_id")
+        return f"case:{case_id}" if case_id is not None else f"test:{idx}"
+
+    def load(self) -> Dict[str, Dict[str, Any]]:
+        """Return the scored results recorded so far, keyed by ``case_key``."""
+        if not self.path.exists() or self.path.stat().st_size == 0:
+            return {}
+
+        raw = self.path.read_bytes()
+        lines = raw.split(b"\n")
+        # A file that does not end in a newline was cut off mid-write; only
+        # that last fragment may be unreadable.
+        torn_tail = lines.pop()
+
+        def parse(line: bytes, number: int) -> Dict[str, Any]:
+            try:
+                record = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ValueError(
+                    f"Checkpoint {self.path} is damaged at line {number}: {exc}"
+                ) from exc
+            if not isinstance(record, dict):
+                raise ValueError(
+                    f"Checkpoint {self.path} is damaged at line {number}: "
+                    "expected a JSON object"
+                )
+            return record
+
+        if not lines:
+            # Only a torn header was written: nothing finished yet.
+            self._truncate_to(0)
+            return {}
+
+        header = parse(lines[0], 1)
+        if (
+            header.get("type") != "header"
+            or header.get("version") != CHECKPOINT_FORMAT_VERSION
+        ):
+            raise ValueError(
+                f"{self.path} is not a version {CHECKPOINT_FORMAT_VERSION} "
+                "evaluation checkpoint"
+            )
+        if header.get("fingerprint") != self.fingerprint:
+            raise ValueError(
+                f"Checkpoint {self.path} was written for a different dataset "
+                "or different evaluation settings (LightRAG endpoint, query "
+                "top_k, judge or embedding model). Delete it, or pass another "
+                "--checkpoint path, to start a fresh run."
+            )
+
+        results: Dict[str, Dict[str, Any]] = {}
+        for number, line in enumerate(lines[1:], 2):
+            if not line.strip():
+                continue
+            record = parse(line, number)
+            key = record.get("key")
+            result = record.get("result")
+            if (
+                record.get("type") != "result"
+                or not isinstance(key, str)
+                or not isinstance(result, dict)
+            ):
+                raise ValueError(
+                    f"Checkpoint {self.path} is damaged at line {number}: "
+                    "not a result record"
+                )
+            if result.get("error") or not result.get("metrics"):
+                # The last record of a case wins: a failed one runs again.
+                results.pop(key, None)
+            else:
+                results[key] = result
+
+        if torn_tail:
+            logger.warning(
+                "Checkpoint %s ends with an incomplete record (the previous "
+                "run stopped mid-write); that case will run again",
+                self.path,
+            )
+            self._truncate_to(len(raw) - len(torn_tail))
+        return results
+
+    def _truncate_to(self, size: int) -> None:
+        with open(self.path, "r+b") as f:
+            f.truncate(size)
+
+    def open(self) -> None:
+        """Open for appending, writing the header if the file is new."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        is_new = not self.path.exists() or self.path.stat().st_size == 0
+        self._handle = open(self.path, "a", encoding="utf-8")
+        if is_new:
+            self._write(
+                {
+                    "type": "header",
+                    "version": CHECKPOINT_FORMAT_VERSION,
+                    "fingerprint": self.fingerprint,
+                    "created_at": datetime.now().isoformat(),
+                }
+            )
+
+    def append(self, key: str, result: Dict[str, Any]) -> None:
+        """Record one finished case durably before returning."""
+        self._write({"type": "result", "key": key, "result": result})
+
+    def _write(self, record: Dict[str, Any]) -> None:
+        if self._handle is None:
+            raise RuntimeError("EvalCheckpoint.open() must be called first")
+        # NaN stays the bare token here: the checkpoint is read back only by
+        # json.loads, which restores it, so an unscored metric is not turned
+        # into a null that the statistics would not recognise.
+        self._handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        self._handle.flush()
+        os.fsync(self._handle.fileno())
+
+    def close(self) -> None:
+        if self._handle is not None:
+            self._handle.close()
+            self._handle = None
+
+
 #: Metric names averaged in benchmark stats, shared so the all-failed and
 #: has-successes branches of _calculate_benchmark_stats agree on the keys.
 _METRIC_NAMES = (
@@ -173,7 +332,15 @@ class RAGEvaluator:
     # Class default so the warning fires once per evaluator instance.
     _warned_missing_chunk_indices = False
 
-    def __init__(self, test_dataset_path: str = None, rag_api_url: str = None):
+    # Class default so evaluators built without __init__ run unchanged.
+    checkpoint_path: Path | None = None
+
+    def __init__(
+        self,
+        test_dataset_path: str = None,
+        rag_api_url: str = None,
+        checkpoint_path: str | None = None,
+    ):
         """
         Initialize evaluator with test dataset
 
@@ -181,6 +348,10 @@ class RAGEvaluator:
             test_dataset_path: Path to test dataset JSON file
             rag_api_url: Base URL of LightRAG API (e.g., http://localhost:9621)
                         If None, will try to read from environment or use default
+            checkpoint_path: Optional JSONL file recording each finished case.
+                        If it already holds cases of the same run settings,
+                        those scored cases are reused instead of re-evaluated
+                        (see ``EvalCheckpoint``).
 
         Environment Variables:
             EVAL_LLM_MODEL: LLM model for evaluation (default: gpt-6-luna)
@@ -291,6 +462,7 @@ class RAGEvaluator:
             rag_api_url = os.getenv("LIGHTRAG_API_URL", "http://localhost:9621")
 
         self.rag_api_url = rag_api_url.rstrip("/")
+        self.checkpoint_path = Path(checkpoint_path) if checkpoint_path else None
         self.results_dir = Path(__file__).parent / "results"
         self.results_dir.mkdir(exist_ok=True)
 
@@ -863,9 +1035,34 @@ class RAGEvaluator:
                 f"got {max_async}"
             )
 
+        # Load the checkpoint before any request, so a mismatched or damaged
+        # file fails the run instead of mixing scores of different settings.
+        checkpoint = None
+        reused: Dict[str, Dict[str, Any]] = {}
+        if self.checkpoint_path is not None:
+            checkpoint = EvalCheckpoint(self.checkpoint_path, self._run_fingerprint())
+            reused = checkpoint.load()
+        pending = []
+        results_by_idx: Dict[int, Dict[str, Any]] = {}
+        for idx, test_case in enumerate(self.test_cases, 1):
+            previous = reused.get(EvalCheckpoint.case_key(idx, test_case))
+            if previous is not None:
+                results_by_idx[idx] = {**previous, "test_number": idx}
+            else:
+                pending.append((idx, test_case))
+        self.resumed_tests = len(results_by_idx)
+
         logger.info("%s", "=" * 70)
         logger.info("🚀 Starting RAGAS Evaluation of LightRAG System")
         logger.info("🔧 RAGAS Evaluation (Stage 2): %s concurrent", max_async)
+        if checkpoint is not None:
+            logger.info(
+                "💾 Checkpoint: %s (%s of %s cases already scored, %s to run)",
+                self.checkpoint_path,
+                self.resumed_tests,
+                len(self.test_cases),
+                len(pending),
+            )
         logger.info("%s", "=" * 70)
 
         # Create two-stage pipeline semaphores
@@ -875,7 +1072,7 @@ class RAGEvaluator:
         eval_semaphore = asyncio.Semaphore(max_async)
 
         # Create progress counter (shared across all tasks)
-        progress_counter = {"completed": 0}
+        progress_counter = {"completed": self.resumed_tests}
 
         # Create position pool for tqdm progress bars
         # Positions range from 0 to max_async-1, ensuring no overlapping displays
@@ -899,26 +1096,55 @@ class RAGEvaluator:
             max_keepalive_connections=max_async + 1,
         )
 
-        async with httpx.AsyncClient(timeout=timeout, limits=limits) as client:
-            # Create tasks for all test cases
-            tasks = [
-                self.evaluate_single_case(
-                    idx,
-                    test_case,
-                    rag_semaphore,
-                    eval_semaphore,
-                    client,
-                    progress_counter,
-                    position_pool,
-                    pbar_creation_lock,
+        async def run_case(idx: int, test_case: Dict[str, Any]) -> None:
+            result = await self.evaluate_single_case(
+                idx,
+                test_case,
+                rag_semaphore,
+                eval_semaphore,
+                client,
+                progress_counter,
+                position_pool,
+                pbar_creation_lock,
+            )
+            if checkpoint is not None:
+                checkpoint.append(EvalCheckpoint.case_key(idx, test_case), result)
+            results_by_idx[idx] = result
+
+        if checkpoint is not None:
+            checkpoint.open()
+        try:
+            async with httpx.AsyncClient(timeout=timeout, limits=limits) as client:
+                # Run all evaluations in parallel (limited by two-stage semaphores)
+                await asyncio.gather(
+                    *(run_case(idx, test_case) for idx, test_case in pending)
                 )
-                for idx, test_case in enumerate(self.test_cases, 1)
-            ]
+        finally:
+            if checkpoint is not None:
+                checkpoint.close()
 
-            # Run all evaluations in parallel (limited by two-stage semaphores)
-            results = await asyncio.gather(*tasks)
+        return [results_by_idx[idx] for idx in sorted(results_by_idx)]
 
-        return list(results)
+    def _run_fingerprint(self) -> str:
+        """Hash of every input that decides a case's score.
+
+        A checkpoint is reused only under the same fingerprint. API keys are
+        left out: they change who pays, not what is scored.
+        """
+        material = {
+            "test_cases": self.test_cases,
+            "rag_api_url": getattr(self, "rag_api_url", None),
+            "query_top_k": get_env_value("EVAL_QUERY_TOP_K", 10, int),
+            "eval_model": getattr(self, "eval_model", None),
+            "eval_reasoning_effort": getattr(self, "eval_reasoning_effort", None),
+            "eval_embedding_model": getattr(self, "eval_embedding_model", None),
+            "eval_llm_base_url": getattr(self, "eval_llm_base_url", None),
+            "eval_embedding_base_url": getattr(self, "eval_embedding_base_url", None),
+        }
+        canonical = json.dumps(
+            material, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     @staticmethod
     def _new_run_id() -> str:
@@ -1246,6 +1472,7 @@ class RAGEvaluator:
             "timestamp": datetime.now().isoformat(),
             "total_tests": len(results),
             "elapsed_time_seconds": round(elapsed_time, 2),
+            "resumed_tests": getattr(self, "resumed_tests", 0),
             "benchmark_stats": benchmark_stats,
             "results": results,
         }
@@ -1276,8 +1503,17 @@ class RAGEvaluator:
         logger.info("Successful:     %s", benchmark_stats["successful_tests"])
         logger.info("Failed:         %s", benchmark_stats["failed_tests"])
         logger.info("Success Rate:   %.2f%%", benchmark_stats["success_rate"])
+        if summary["resumed_tests"]:
+            logger.info(
+                "Resumed:        %s (scored by an earlier run, from %s)",
+                summary["resumed_tests"],
+                self.checkpoint_path,
+            )
         logger.info("Elapsed Time:   %.2f seconds", elapsed_time)
-        logger.info("Avg Time/Test:  %.2f seconds", elapsed_time / len(results))
+        # Resumed cases took no time in this run, so they are not averaged in.
+        evaluated = len(results) - summary["resumed_tests"]
+        if evaluated:
+            logger.info("Avg Time/Test:  %.2f seconds", elapsed_time / evaluated)
 
         # Print benchmark metrics
         logger.info("")
@@ -1359,6 +1595,9 @@ Examples:
 
   # Specify both
   python lightrag/evaluation/eval_rag_quality.py -d my_test.json -r http://localhost:9621
+
+  # Resumable run: rerun the same command after an interruption
+  python lightrag/evaluation/eval_rag_quality.py -d my_test.json --checkpoint run.jsonl
             """,
         )
 
@@ -1378,6 +1617,19 @@ Examples:
             help="LightRAG API endpoint URL (default: http://localhost:9621 or $LIGHTRAG_API_URL environment variable)",
         )
 
+        parser.add_argument(
+            "--checkpoint",
+            "-c",
+            type=str,
+            default=None,
+            help=(
+                "JSONL file that records each finished case as it completes. "
+                "Rerun with the same path to resume: scored cases are reused, "
+                "failed and missing cases run again. Refused if the dataset or "
+                "evaluation settings changed since the file was written."
+            ),
+        )
+
         args = parser.parse_args()
 
         logger.info("%s", "=" * 70)
@@ -1385,7 +1637,9 @@ Examples:
         logger.info("%s", "=" * 70)
 
         evaluator = RAGEvaluator(
-            test_dataset_path=args.dataset, rag_api_url=args.ragendpoint
+            test_dataset_path=args.dataset,
+            rag_api_url=args.ragendpoint,
+            checkpoint_path=args.checkpoint,
         )
         await evaluator.run()
     except Exception as e:
