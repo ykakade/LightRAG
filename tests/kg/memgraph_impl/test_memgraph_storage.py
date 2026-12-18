@@ -37,6 +37,9 @@ class _FakeSession:
     async def __aexit__(self, exc_type, exc, tb):
         return False
 
+    async def execute_write(self, work, *args):
+        return await work(self, *args)
+
     async def run(self, query, parameters=None, **kwargs):
         if parameters is None:
             parameters = kwargs
@@ -194,3 +197,43 @@ async def test_initialize_creates_index_on_quoted_label(workspace, monkeypatch):
     assert [q for q, _ in calls if q.startswith("CREATE CONSTRAINT")] == [
         f"CREATE CONSTRAINT ON (n:`{escaped}`) ASSERT n.entity_id IS UNIQUE"
     ]
+
+
+@pytest.mark.asyncio
+async def test_remove_nodes_bounds_detach_deletes(monkeypatch):
+    storage, calls = _make_storage(None)
+    monkeypatch.setattr(memgraph_impl, "_DELETE_BATCH_SIZE", 2)
+    await storage.remove_nodes(["A", "B", "C"])
+    assert [params for _, params in calls] == [{"rows": ["A", "B"]}, {"rows": ["C"]}]
+    query = " ".join(calls[0][0].split())
+    assert "UNWIND $rows AS id MATCH (n:`test` {entity_id: id})" in query
+    assert "WITH DISTINCT n DETACH DELETE n" in query
+
+
+@pytest.mark.asyncio
+async def test_remove_edges_keeps_pairs_and_deletes_each_relationship_once():
+    storage, calls = _make_storage(None)
+    edges = [("A", "B"), ("B", "A"), ("C", "C")]
+    await storage.remove_edges(edges)
+    assert len(calls) == 1
+    query, params = calls[0]
+    assert params == {"rows": edges}
+    assert (
+        "UNWIND $rows AS pair MATCH (source:`test` {entity_id: pair[0]})"
+        "-[r]-(target:`test` {entity_id: pair[1]}) WITH DISTINCT r DELETE r"
+        in " ".join(query.split())
+    )
+
+
+@pytest.mark.asyncio
+async def test_delete_stops_on_result_failure(monkeypatch):
+    storage, calls = _make_storage(None)
+    monkeypatch.setattr(memgraph_impl, "_DELETE_BATCH_SIZE", 1)
+
+    async def fail_consume(self):
+        raise RuntimeError("delete failed")
+
+    monkeypatch.setattr(_FakeResult, "consume", fail_consume)
+    with pytest.raises(RuntimeError, match="delete failed"):
+        await storage.remove_edges([("A", "B"), ("C", "D")])
+    assert len(calls) == 1

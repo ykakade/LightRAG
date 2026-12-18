@@ -31,6 +31,9 @@ load_dotenv(dotenv_path=".env", override=False)
 # ValueError out of the storage module import here.
 MAX_GRAPH_NODES = get_env_value("MAX_GRAPH_NODES", DEFAULT_MAX_GRAPH_NODES, int)
 
+# Limit input rows per write transaction. DETACH may also remove incident edges.
+_DELETE_BATCH_SIZE = 500
+
 config = configparser.ConfigParser()
 config.read("config.ini", "utf-8")
 
@@ -1325,54 +1328,49 @@ class MemgraphStorage(BaseGraphStorage):
             logger.error(f"[{self.workspace}] Error during node deletion: {str(e)}")
             raise
 
-    async def remove_nodes(self, nodes: list[str]):
-        """Delete multiple nodes
-
-        Args:
-            nodes: List of node labels to be deleted
-        """
+    async def _delete_batches(
+        self, query: str, rows: list[str] | list[tuple[str, str]]
+    ) -> None:
+        """Commit each batch separately. A retry can safely repeat earlier deletes."""
         if self._driver is None:
             raise RuntimeError(
                 "Memgraph driver is not initialized. Call 'await initialize()' first."
             )
-        for node in nodes:
-            await self.delete_node(node)
+        if not rows:
+            return
 
-    async def remove_edges(self, edges: list[tuple[str, str]]):
-        """Delete multiple edges
+        async def delete_batch(tx: AsyncManagedTransaction, batch):
+            result = await tx.run(query, rows=batch)
+            await result.consume()
 
-        Args:
-            edges: List of edges to be deleted, each edge is a (source, target) tuple
+        async with self._driver.session(database=self._DATABASE) as session:
+            for start in range(0, len(rows), _DELETE_BATCH_SIZE):
+                await session.execute_write(
+                    delete_batch, rows[start : start + _DELETE_BATCH_SIZE]
+                )
 
-        Raises:
-            Exception: If there is an error executing the query
+    async def remove_nodes(self, nodes: list[str]) -> None:
+        """Delete workspace nodes and their incident relationships."""
+        label = self._get_workspace_label()
+        query = f"""
+        UNWIND $rows AS id
+        MATCH (n:`{label}` {{entity_id: id}})
+        WITH DISTINCT n
+        DETACH DELETE n
         """
-        if self._driver is None:
-            raise RuntimeError(
-                "Memgraph driver is not initialized. Call 'await initialize()' first."
-            )
-        for source, target in edges:
+        await self._delete_batches(query, nodes)
 
-            async def _do_delete_edge(tx: AsyncManagedTransaction):
-                workspace_label = self._get_workspace_label()
-                query = f"""
-                MATCH (source:`{workspace_label}` {{entity_id: $source_entity_id}})-[r]-(target:`{workspace_label}` {{entity_id: $target_entity_id}})
-                DELETE r
-                """
-                result = await tx.run(
-                    query, source_entity_id=source, target_entity_id=target
-                )
-                logger.debug(
-                    f"[{self.workspace}] Deleted edge from '{source}' to '{target}'"
-                )
-                await result.consume()  # Ensure result is fully consumed
-
-            try:
-                async with self._driver.session(database=self._DATABASE) as session:
-                    await session.execute_write(_do_delete_edge)
-            except Exception as e:
-                logger.error(f"[{self.workspace}] Error during edge deletion: {str(e)}")
-                raise
+    async def remove_edges(self, edges: list[tuple[str, str]]) -> None:
+        """Delete all relationships between each pair, in either direction."""
+        label = self._get_workspace_label()
+        # Reversed pairs and self-loops can match the same relationship twice.
+        query = f"""
+        UNWIND $rows AS pair
+        MATCH (source:`{label}` {{entity_id: pair[0]}})-[r]-(target:`{label}` {{entity_id: pair[1]}})
+        WITH DISTINCT r
+        DELETE r
+        """
+        await self._delete_batches(query, edges)
 
     async def drop(self) -> dict[str, str]:
         """Drop all data from the current workspace and clean up resources
