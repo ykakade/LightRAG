@@ -848,6 +848,44 @@ Inject one of these functions into the `rerank_model_func` attribute of the Ligh
 
 `default_rerank_timeout` (env var `RERANK_TIMEOUT`, default `30`) sizes the rerank queue the same way `default_embedding_timeout` sizes the embedding queue, and these three functions use it as their HTTP session's total timeout per attempt; a timed-out attempt is retried. A `timeout` argument passed to the function takes precedence, a custom `rerank_model_func` can read the value with `lightrag.utils.rerank_timeout()`, and `0` (or a negative value) keeps aiohttp's session default (300 s).
 
+#### Amazon Bedrock reranking
+
+To use AWS credentials for reranking, pass the regional foundation model ARN to
+the Bedrock binding. The LLM and embedding providers can be different.
+
+```python
+from functools import partial
+from lightrag import LightRAG
+from lightrag.llm.bedrock import bedrock_rerank
+
+rank = partial(
+    bedrock_rerank,
+    model="arn:aws:bedrock:us-west-2::foundation-model/amazon.rerank-v1:0",
+)
+# Include this argument alongside your existing LLM and embedding settings.
+rag = LightRAG(rerank_model_func=rank, **existing_settings)
+```
+
+For LightRAG Server, set the following in `.env` and restart.
+
+```dotenv
+RERANK_BINDING=bedrock
+RERANK_MODEL=arn:aws:bedrock:us-west-2::foundation-model/amazon.rerank-v1:0
+```
+
+Choose a model available to your AWS identity in the region in the ARN.
+The binding uses the AWS SDK credential chain or explicit AWS credentials.
+Leave `RERANK_BINDING_API_KEY` unset. Only set `RERANK_BINDING_HOST` to
+override the **Bedrock Agent Runtime** endpoint. This service differs from
+the Bedrock Runtime endpoint used for generation and embeddings.
+
+Use an aioboto3 installation with the Agent Runtime `rerank` operation.
+The SDK handles retries. `RERANK_TIMEOUT` applies to connection and read
+timeouts on each request, with nonpositive values keeping SDK defaults.
+A single ranking accepts up to 1,000 text sources. Keep the candidate count
+within that limit. If a request fails or a page is missing scores, LightRAG
+keeps the original candidates in retrieval order. Direct calls raise the error.
+
 ### Injecting a Custom Tokenizer
 
 Any object with `encode(str) -> list[int]` and `decode(list[int]) -> str` can be

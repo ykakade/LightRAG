@@ -2553,9 +2553,31 @@ def create_app(args):
 
     embedding_func = create_embedding_function_from_args(args, config_cache)
 
-    # Configure rerank function based on args.rerank_bindingparameter
     rerank_model_func = None
-    if args.rerank_binding != "null":
+    if args.rerank_binding == "bedrock":
+        from lightrag.llm.bedrock import bedrock_rerank, bedrock_rerank_region
+
+        # Validate before startup so a missing ARN cannot disable reranking
+        # silently on every query. The SDK signs for the model's own region.
+        region = bedrock_rerank_region(args.rerank_model)
+
+        async def server_bedrock_rerank(
+            query: str, documents: list[str], top_n: int | None = None
+        ):
+            return await bedrock_rerank(
+                query=query,
+                documents=documents,
+                top_n=top_n,
+                model=args.rerank_model,
+                endpoint_url=args.rerank_binding_host,
+                aws_access_key_id=args.aws_access_key_id,
+                aws_secret_access_key=args.aws_secret_access_key,
+                aws_session_token=args.aws_session_token,
+            )
+
+        rerank_model_func = server_bedrock_rerank
+        logger.info(f"Reranking is enabled using Bedrock in {region}")
+    elif args.rerank_binding != "null":
         from lightrag.rerank import (
             cohere_rerank,
             jina_rerank,

@@ -35,6 +35,8 @@ from lightrag.llm._rate_limit_retry import (
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     embedding_timeout,
+    normalize_rerank_result,
+    rerank_timeout,
     provider_timeout,
     TruncatedResponse,
     empty_length_truncated_hint,
@@ -1147,3 +1149,101 @@ async def bedrock_embed(
         except Exception as e:
             # Convert to appropriate exception type
             _handle_bedrock_exception(e, "Bedrock embedding")
+
+
+def bedrock_rerank_region(model: str | None) -> str:
+    """Resolve the regional Agent Runtime endpoint from the reranker ARN."""
+    match = re.fullmatch(
+        r"arn:aws(?:-[a-z0-9-]+)?:bedrock:([a-z0-9-]+)::foundation-model/[a-z0-9.:-]+",
+        model or "",
+    )
+    if not match:
+        raise ValueError("Bedrock RERANK_MODEL must be a regional foundation model ARN")
+    return match.group(1)
+
+
+async def bedrock_rerank(
+    query: str,
+    documents: list[str],
+    top_n: int | None = None,
+    *,
+    model: str,
+    endpoint_url: str | None = None,
+    aws_access_key_id: str | None = None,
+    aws_secret_access_key: str | None = None,
+    aws_session_token: str | None = None,
+    timeout: int | None = None,
+) -> list[dict[str, int | float]]:
+    """Rank inline text with Bedrock Agent Runtime using a regional model ARN.
+
+    Keep all candidates in one ranking. A failed or inconsistent page raises
+    so the query layer can retain the original retrieval order in full.
+    """
+    if top_n is not None and (type(top_n) is not int or top_n < 0):
+        raise ValueError("top_n must be a non-negative integer")
+    if not documents or top_n == 0:
+        return []
+    if len(documents) > 1000:
+        raise ValueError("Bedrock Rerank accepts at most 1000 sources per request")
+    limit = min(top_n, len(documents)) if top_n is not None else len(documents)
+    client_kwargs = _bedrock_client_kwargs(
+        bedrock_rerank_region(model),
+        _normalize_bedrock_endpoint_url(endpoint_url),
+        aws_access_key_id,
+        aws_secret_access_key,
+        aws_session_token,
+        timeout=rerank_timeout(timeout),
+    )
+    request: dict[str, Any] = {
+        "queries": [{"type": "TEXT", "textQuery": {"text": query}}],
+        "sources": [
+            {
+                "type": "INLINE",
+                "inlineDocumentSource": {
+                    "type": "TEXT",
+                    "textDocument": {"text": text},
+                },
+            }
+            for text in documents
+        ],
+        "rerankingConfiguration": {
+            "type": "BEDROCK_RERANKING_MODEL",
+            "bedrockRerankingConfiguration": {
+                "modelConfiguration": {"modelArn": model},
+                "numberOfResults": limit,
+            },
+        },
+    }
+    scores = {}
+    seen_tokens = set()
+    async with aioboto3.Session().client(
+        "bedrock-agent-runtime", **client_kwargs
+    ) as client:
+        while True:
+            page = await client.rerank(**request)
+            for row in page["results"]:
+                result, reason = normalize_rerank_result(
+                    {
+                        "index": row.get("index"),
+                        "relevance_score": row.get("relevanceScore"),
+                    },
+                    len(documents),
+                )
+                if result is None:
+                    raise BedrockError(f"Invalid Bedrock rerank result: {reason}")
+                index = result["index"]
+                if index in scores:
+                    raise BedrockError("Duplicate Bedrock rerank index")
+                scores[index] = result
+            token = page.get("nextToken")
+            if not token or len(scores) >= limit:
+                break
+            if token in seen_tokens or not page["results"]:
+                raise BedrockError("Bedrock rerank pagination made no progress")
+            seen_tokens.add(token)
+            request["nextToken"] = token
+    if len(scores) != limit:
+        raise BedrockError(
+            f"Expected {limit} Bedrock rerank results, got {len(scores)}"
+        )
+    return sorted(scores.values(), key=lambda row: row["relevance_score"], reverse=True)
