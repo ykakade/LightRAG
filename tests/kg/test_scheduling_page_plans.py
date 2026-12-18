@@ -218,7 +218,7 @@ async def test_opensearch_pages_with_search_after_not_deep_from_size(tmp_path):
 
 
 class _CaptureFind:
-    """Collection proxy that records the filter its ``find`` is called with.
+    """Collection proxy that records the filter and projection its ``find`` is called with.
 
     Wrapping the storage's ``_data`` attribute rather than patching a method on
     the driver's collection object keeps this independent of whatever motor lets
@@ -228,16 +228,16 @@ class _CaptureFind:
         self._collection = collection
         self._captured = captured
 
-    def find(self, query, *args, **kwargs):
-        self._captured.setdefault("query", query)
-        return self._collection.find(query, *args, **kwargs)
+    def find(self, query, projection=None, **kwargs):
+        self._captured.update(query=query, projection=projection)
+        return self._collection.find(query, projection, **kwargs)
 
     def __getattr__(self, name):
         return getattr(self._collection, name)
 
 
 async def _mongo_page_explain(storage, statuses, position):
-    """Explain the filter the page really issues from ``position``.
+    """Explain the projected query the page issues from ``position``.
 
     Captured, not restated, for the same reason ``_capture_page_sql`` captures
     the SQL: the previous version hand-rolled a flat ``$or`` and started from
@@ -261,5 +261,9 @@ async def _mongo_page_explain(storage, statuses, position):
         storage._data = collection
 
     assert "query" in captured, "the page issued no find"
-    cursor = collection.find(captured["query"]).sort(_PAGE_SORT).limit(_PAGE)
+    cursor = (
+        collection.find(captured["query"], captured["projection"])
+        .sort(_PAGE_SORT)
+        .limit(_PAGE)
+    )
     return await cursor.explain()

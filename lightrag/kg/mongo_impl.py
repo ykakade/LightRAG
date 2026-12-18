@@ -727,6 +727,20 @@ class MongoDocStatusStorage(DocStatusStorage):
 
     supports_strict_point_reads: ClassVar[bool] = True
 
+    # All DocSchedulingRecord reads need only the journal's presence. Compute
+    # it on the server so even a large pending patch stays out of the response.
+    _SCHEDULING_PROJECTION: ClassVar[dict[str, Any]] = {
+        "_id": 1,
+        "status": 1,
+        "created_at": 1,
+        "updated_at": 1,
+        "file_path": 1,
+        "track_id": 1,
+        "has_custom_chunk_journal": {
+            "$eq": [{"$type": f"$metadata.{CUSTOM_CHUNK_PATCH_METADATA_KEY}"}, "object"]
+        },
+    }
+
     # Bounded upper limit on the sample of conflicting doc IDs surfaced by the
     # source-conflict listing/repair APIs — never materialize the whole set.
     _CONFLICT_SAMPLE_CAP: ClassVar[int] = 32
@@ -1363,7 +1377,7 @@ class MongoDocStatusStorage(DocStatusStorage):
             "file_path": canonical_source_key,
             "metadata.is_duplicate": {"$ne": True},
         }
-        cursor = self._data.find(query).limit(2)
+        cursor = self._data.find(query, self._SCHEDULING_PROJECTION).limit(2)
         rows = await cursor.to_list(length=2)
         if not rows:
             return SourceAbsent()
@@ -1484,7 +1498,6 @@ class MongoDocStatusStorage(DocStatusStorage):
             updated_at = doc.get("updated_at", created_at)
             if not isinstance(created_at, str) or not isinstance(updated_at, str):
                 raise TypeError("created_at/updated_at must be strings")
-            metadata = doc.get("metadata")
             return DocSchedulingRecord(
                 id=doc_id,
                 status=status,
@@ -1492,8 +1505,7 @@ class MongoDocStatusStorage(DocStatusStorage):
                 updated_at=updated_at,
                 file_path=doc.get("file_path") or "no-file-path",
                 track_id=doc.get("track_id"),
-                has_custom_chunk_journal=isinstance(metadata, dict)
-                and isinstance(metadata.get(CUSTOM_CHUNK_PATCH_METADATA_KEY), dict),
+                has_custom_chunk_journal=doc.get("has_custom_chunk_journal", False),
             )
         except (KeyError, TypeError, ValueError) as e:
             logger.error(f"[{self.workspace}] Unusable scheduling row {doc_id}: {e}")
@@ -1565,7 +1577,9 @@ class MongoDocStatusStorage(DocStatusStorage):
             query["$and"] = and_clauses
 
         cursor = (
-            self._data.find(query).sort([("created_at", 1), ("_id", 1)]).limit(limit)
+            self._data.find(query, self._SCHEDULING_PROJECTION)
+            .sort([("created_at", 1), ("_id", 1)])
+            .limit(limit)
         )
         raw_docs = await cursor.to_list(length=limit)
 
@@ -1645,7 +1659,7 @@ class MongoDocStatusStorage(DocStatusStorage):
         ids = list(doc_ids)
         if not ids:
             return {}
-        cursor = self._data.find({"_id": {"$in": ids}})
+        cursor = self._data.find({"_id": {"$in": ids}}, self._SCHEDULING_PROJECTION)
         raw_docs = await cursor.to_list(length=None)
         result: dict[str, DocSchedulingRecord] = {}
         for doc in raw_docs:

@@ -42,6 +42,7 @@ from lightrag.base import (
     SourceConflict,
     SourceUnique,
 )
+from lightrag.constants import CUSTOM_CHUNK_PATCH_METADATA_KEY
 from lightrag.exceptions import SourceConflictRepairCASError
 
 from .conftest_scheduling_backends import BACKEND_PARAMS
@@ -325,7 +326,11 @@ async def test_batch_read_returns_only_confirmed_ids(doc_status):
     await _seed(
         doc_status,
         {
-            "doc-1": _row(status=DocStatus.PENDING, created_at=_stamp(1)),
+            "doc-1": _row(
+                status=DocStatus.PENDING,
+                created_at=_stamp(1),
+                metadata={CUSTOM_CHUNK_PATCH_METADATA_KEY: {}},
+            ),
             "doc-2": _row(status=DocStatus.PENDING, created_at=_stamp(2)),
         },
     )
@@ -336,6 +341,9 @@ async def test_batch_read_returns_only_confirmed_ids(doc_status):
 
     assert set(found) == {"doc-1", "doc-2"}
     assert found["doc-1"].status is DocStatus.PENDING
+    # Even an empty journal is present. Ordinary rows have no journal.
+    assert found["doc-1"].has_custom_chunk_journal is True
+    assert found["doc-2"].has_custom_chunk_journal is False
 
 
 async def test_batch_read_of_nothing_is_not_an_error(doc_status):

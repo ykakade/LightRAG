@@ -122,6 +122,7 @@ class _FakeCollection:
         self._agg_error = agg_error
 
         self.find_queries = []
+        self.find_projections = []
         self.find_cursors = []
         self.find_one_calls = []
         self.update_one_calls = []
@@ -132,6 +133,7 @@ class _FakeCollection:
 
     def find(self, query, projection=None, session=None):
         self.find_queries.append(query)
+        self.find_projections.append(projection)
         # find_docs may be a callable so a test can route per query (the
         # conflict listing fetches a bounded sample per surfaced source key).
         docs = self._find_docs(query) if callable(self._find_docs) else self._find_docs
@@ -215,6 +217,22 @@ def _storage(data=None, db=None) -> MongoDocStatusStorage:
 # ---------------------------------------------------------------------------
 
 
+def _assert_scheduling_projection(data):
+    # Check the wire request, since the DTO alone hides over-fetching.
+    (projection,) = data.find_projections
+    assert projection == {
+        "_id": 1,
+        "status": 1,
+        "created_at": 1,
+        "updated_at": 1,
+        "file_path": 1,
+        "track_id": 1,
+        "has_custom_chunk_journal": {
+            "$eq": [{"$type": "$metadata.custom_chunk_patch"}, "object"]
+        },
+    }
+
+
 async def test_page_start_query_shape_and_cursor_end():
     data = _FakeCollection(find_docs=[_ROW_1, _ROW_2])
     storage = _storage(data=data)
@@ -225,6 +243,7 @@ async def test_page_start_query_shape_and_cursor_end():
 
     # Query: status $in only — no keyset resume clause on a fresh sweep.
     assert data.find_queries == [{"status": {"$in": ["failed", "pending"]}}]
+    _assert_scheduling_projection(data)
     cursor = data.find_cursors[0]
     assert cursor.sort_spec == [("created_at", 1), ("_id", 1)]
     assert cursor.limit_value == 5
@@ -466,14 +485,22 @@ async def test_update_fields_missing_row_raises_unless_missing_ok():
 
 
 async def test_get_docs_by_ids_returns_present_omits_missing():
-    data = _FakeCollection(find_docs=[_ROW_1, _ROW_2])
+    data = _FakeCollection(
+        find_docs=[
+            dict(_ROW_1, has_custom_chunk_journal=True),
+            dict(_ROW_2, has_custom_chunk_journal=False),
+        ]
+    )
     storage = _storage(data=data)
 
     result = await storage.get_docs_by_ids(["doc-1", "doc-2", "doc-missing"])
 
     # One indexed $in query; missing id positively absent from the result set.
     assert data.find_queries == [{"_id": {"$in": ["doc-1", "doc-2", "doc-missing"]}}]
+    _assert_scheduling_projection(data)
     assert set(result) == {"doc-1", "doc-2"}
+    assert result["doc-1"].has_custom_chunk_journal is True
+    assert result["doc-2"].has_custom_chunk_journal is False
     assert result["doc-1"].status is DocStatus.PENDING
 
 
@@ -533,6 +560,7 @@ async def test_get_full_docs_by_ids_present_omits_missing_full_projection():
     result = await storage.get_full_docs_by_ids(["d1", "d2", "ghost"], strict=True)
 
     # One indexed $in query; the missing id is positively absent (omitted).
+    assert data.find_projections == [None]
     assert data.find_queries == [{"_id": {"$in": ["d1", "d2", "ghost"]}}]
     assert set(result) == {"d1", "d2"}
     # FULL projection: fields excluded from DocSchedulingRecord are populated.
@@ -605,6 +633,7 @@ async def test_resolve_source_unique():
     resolution = await storage.resolve_doc_source_strict("a.txt")
 
     assert isinstance(resolution, SourceUnique)
+    _assert_scheduling_projection(data)
     assert resolution.doc_id == "doc-1"
     assert resolution.doc.id == "doc-1"
     assert resolution.doc.status is DocStatus.PENDING
