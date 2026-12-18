@@ -146,6 +146,35 @@ async def test_get_vectors_caches_and_flush_reuses(tmp_path):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
+async def test_bulk_reads_avoid_pairwise_id_comparisons(tmp_path):
+    """Count comparisons instead of timing a small lookup on CI."""
+
+    class CountedId(str):
+        comparisons = 0
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            CountedId.comparisons += 1
+            return super().__eq__(other)
+
+    storage = _make_storage(tmp_path, _CountingEmbed())
+    await storage.initialize()
+    await storage.upsert({str(i): {"content": str(i)} for i in range(64)})
+    await storage.index_done_callback()
+
+    ids = [CountedId(str(i)) for i in range(64, 0, -2)]
+    ids.append(ids[-1])
+    records = await storage.get_by_ids(ids)
+    assert [row["id"] if row else None for row in records] == [None, *map(str, ids[1:])]
+    assert CountedId.comparisons < 8 * len(ids)
+    CountedId.comparisons = 0
+    vectors = await storage.get_vectors_by_ids(ids)
+    assert set(vectors) == set(map(str, ids[1:]))
+    assert CountedId.comparisons < 8 * len(ids)
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
 async def test_get_vectors_reads_matrix_for_rows_without_compressed_copy(tmp_path):
     """A snapshot written before rows carried the compressed ``vector`` field
     keeps those vectors only in the NanoVectorDB matrix; they must still be
@@ -169,7 +198,17 @@ async def test_get_vectors_reads_matrix_for_rows_without_compressed_copy(tmp_pat
     await storage.upsert({"fresh": {"content": "new"}})
     await storage.index_done_callback()
 
-    vectors = await storage.get_vectors_by_ids(["legacy", "fresh"])
+    class CountedRows(list):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+    snapshot = await storage.client_storage
+    rows = snapshot["data"] = CountedRows(snapshot["data"])
+    vectors = await storage.get_vectors_by_ids(["fresh", "missing", "legacy", "fresh"])
+    assert rows.scans == 1
 
     assert sorted(vectors) == ["fresh", "legacy"]
     np.testing.assert_allclose(

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import zlib
+from collections.abc import Iterator
 from functools import partial
 from hashlib import md5
 from typing import Any, Awaitable, Callable, Collection, final
@@ -1555,6 +1556,17 @@ class NanoVectorDBStorage(BaseVectorStorage):
             return None
         return self._format_record(resident)
 
+    @staticmethod
+    def _matching_rows(
+        storage: dict[str, Any], wanted: set[str]
+    ) -> Iterator[tuple[int, dict[str, Any]]]:
+        # NanoVectorDB.get tests list membership for every row. Scan the
+        # current snapshot once with a set and retain the matrix position
+        # for legacy vectors without building a namespace-wide index.
+        for index, row in enumerate(storage["data"]):
+            if row["__id__"] in wanted:
+                yield index, row
+
     async def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
         """Get multiple vector data by their IDs (read-your-writes), preserving order.
 
@@ -1570,7 +1582,7 @@ class NanoVectorDBStorage(BaseVectorStorage):
         # Read-your-writes: serve buffered upserts from the pending area and
         # only query the materialized client for the remaining ids.
         result_map: dict[str, dict[str, Any]] = {}
-        remaining: list[str] = []
+        remaining: set[str] = set()
         logged: dict[str, str] = {}
         redo_docs: dict[str, _PendingNanoDoc] = {}
         async with self._storage_lock:
@@ -1588,31 +1600,25 @@ class NanoVectorDBStorage(BaseVectorStorage):
                         # was committed under the id meanwhile, so the client
                         # is needed to apply the same ordering rule below.
                         redo_docs[requested_id] = redo
-                        remaining.append(requested_id)
+                        remaining.add(requested_id)
                         continue
                     # A logged id still goes to the client: only the removed
                     # row version is hidden, not one written in its place.
                     if requested_id in self._unsaved_deletes:
                         logged[requested_id] = self._unsaved_deletes[requested_id]
-                    remaining.append(requested_id)
+                    remaining.add(requested_id)
 
         if remaining:
-            client = await self._get_client()
+            storage = await self.client_storage
             resident_map: dict[str, dict[str, Any]] = {}
-            for dp in client.get(remaining):
-                if not dp:
-                    continue
-                doc_id = dp.get("__id__")
-                if doc_id is not None:
-                    resident_map[str(doc_id)] = dp
+            for _, dp in self._matching_rows(storage, remaining):
+                doc_id = dp["__id__"]
                 if doc_id in redo_docs:
+                    resident_map[str(doc_id)] = dp
                     continue  # resolved against the redo entry below
                 if self._matches_redo_entry(dp, logged.get(doc_id)):
                     continue
-                record = self._format_record(dp)
-                key = record.get("id")
-                if key is not None:
-                    result_map[str(key)] = record
+                result_map[str(doc_id)] = self._format_record(dp)
             for requested_id, redo in redo_docs.items():
                 resident = resident_map.get(str(requested_id))
                 if self._resident_supersedes_redo(resident, redo.record):
@@ -1684,7 +1690,7 @@ class NanoVectorDBStorage(BaseVectorStorage):
             return {}
 
         vectors_dict: dict[str, list[float]] = {}
-        remaining: list[str] = []
+        remaining: set[str] = set()
         logged: dict[str, str] = {}
         redo_docs: dict[str, _PendingNanoDoc] = {}
         async with self._storage_lock:
@@ -1703,13 +1709,13 @@ class NanoVectorDBStorage(BaseVectorStorage):
                         # The cached vector is always set once a doc reaches
                         # the log, so the redo branch can always answer.
                         redo_docs[requested_id] = redo
-                        remaining.append(requested_id)
+                        remaining.add(requested_id)
                         continue
                     # A logged id still goes to the client: only the removed
                     # row version is hidden, not one written in its place.
                     if requested_id in self._unsaved_deletes:
                         logged[requested_id] = self._unsaved_deletes[requested_id]
-                    remaining.append(requested_id)
+                    remaining.add(requested_id)
                 elif pending.vector is not None:
                     vectors_dict[requested_id] = pending.vector.astype(
                         np.float32
@@ -1741,37 +1747,26 @@ class NanoVectorDBStorage(BaseVectorStorage):
                     vectors_dict[requested_id] = embedding.astype(np.float32).tolist()
 
         if remaining:
-            client = await self._get_client()
+            storage = await self.client_storage
             resident_map: dict[str, dict[str, Any]] = {}
-            matrix_only_ids: list[str] = []
-            for result in client.get(remaining):
-                if not result:
-                    continue
-                doc_id = result.get("__id__")
-                if doc_id is not None:
-                    resident_map[str(doc_id)] = result
+            for index, result in self._matching_rows(storage, remaining):
+                doc_id = result["__id__"]
                 if doc_id in redo_docs:
+                    resident_map[str(doc_id)] = result
                     continue  # resolved against the redo entry below
                 if self._matches_redo_entry(result, logged.get(doc_id)):
                     continue
-                if "vector" in result and "__id__" in result:
+                if "vector" in result:
                     # Decompress vector data (Base64 + zlib + Float16 compressed)
                     decoded = base64.b64decode(result["vector"])
                     decompressed = zlib.decompress(decoded)
                     vector_f16 = np.frombuffer(decompressed, dtype=np.float16)
                     vector_f32 = vector_f16.astype(np.float32).tolist()
-                    vectors_dict[result["__id__"]] = vector_f32
-                elif doc_id is not None:
-                    matrix_only_ids.append(doc_id)
-            if matrix_only_ids:
-                # A row written before the compressed "vector" field existed
-                # keeps its vector only in the client matrix. That copy is
-                # L2-normalized, which every caller (cosine scoring) accepts.
-                storage = getattr(client, "_NanoVectorDB__storage")
-                row_index = {dp["__id__"]: i for i, dp in enumerate(storage["data"])}
-                for doc_id in matrix_only_ids:
+                    vectors_dict[doc_id] = vector_f32
+                else:
+                    # Legacy rows only have the L2-normalized matrix copy.
                     vectors_dict[doc_id] = (
-                        storage["matrix"][row_index[doc_id]].astype(np.float32).tolist()
+                        storage["matrix"][index].astype(np.float32).tolist()
                     )
             for requested_id, redo in redo_docs.items():
                 resident = resident_map.get(str(requested_id))
