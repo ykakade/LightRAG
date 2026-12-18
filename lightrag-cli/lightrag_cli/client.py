@@ -469,6 +469,7 @@ class LightRAGClient:
         response_type: str | None = None,
         hl_keywords: Sequence[str] | None = None,
         ll_keywords: Sequence[str] | None = None,
+        entity_types: Sequence[str] | None = None,
         user_prompt: str | None = None,
         enable_rerank: bool | None = None,
         include_references: bool | None = None,
@@ -498,6 +499,8 @@ class LightRAGClient:
         for key, raw in (("hl_keywords", hl_keywords), ("ll_keywords", ll_keywords)):
             if (val := _optional_str_list(raw, key, strip=False)) is not None:
                 payload[key] = val
+        if (types := _optional_str_list(entity_types, "entity_types")) is not None:
+            payload["entity_types"] = types
         for key, raw in (
             ("enable_rerank", enable_rerank),
             ("include_references", include_references),
@@ -516,6 +519,7 @@ class LightRAGClient:
         chunk_top_k: int | None = None,
         hl_keywords: Sequence[str] | None = None,
         ll_keywords: Sequence[str] | None = None,
+        entity_types: Sequence[str] | None = None,
         enable_rerank: bool | None = None,
         max_entity_tokens: int | None = None,
         max_relation_tokens: int | None = None,
@@ -537,6 +541,8 @@ class LightRAGClient:
         for key, raw in (("hl_keywords", hl_keywords), ("ll_keywords", ll_keywords)):
             if (val := _optional_str_list(raw, key, strip=False)) is not None:
                 payload[key] = val
+        if (types := _optional_str_list(entity_types, "entity_types")) is not None:
+            payload["entity_types"] = types
         if (rerank := _optional_bool(enable_rerank, "enable_rerank")) is not None:
             payload["enable_rerank"] = rerank
         return await self._request("POST", "/query/data", json_body=payload)

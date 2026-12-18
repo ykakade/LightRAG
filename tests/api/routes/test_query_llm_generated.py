@@ -117,7 +117,7 @@ async def test_canned_no_context_result_is_not_llm_generated():
         None,
         None,
         None,
-        MagicMock(doc_ids=None),
+        MagicMock(doc_ids=None, entity_types=None),
         {},
     )
 

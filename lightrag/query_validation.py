@@ -156,3 +156,86 @@ def validate_rag_query(query: str) -> str:
     if not meets_min_rag_query_weight(normalized):
         raise RAGQueryTooShortError(_TOO_SHORT_MESSAGE)
     return normalized
+
+
+# Limits on ``QueryParam.entity_types``. Entity types are short labels such as
+# "person" or "organization"; the caps only stop a request from shipping an
+# unbounded list into every retrieval branch.
+MAX_QUERY_ENTITY_TYPES = 64
+MAX_QUERY_ENTITY_TYPE_CHARS = 128
+
+# Modes whose retrieval reads the knowledge graph, so an entity type means
+# something there. ``naive`` searches chunks only and ``bypass`` searches
+# nothing.
+ENTITY_TYPE_FILTER_MODES = frozenset({"local", "global", "hybrid", "mix"})
+
+
+def fold_entity_type(value: object) -> str:
+    """The form entity types are compared in: whitespace removed, case-folded.
+
+    Extraction stores types the same way (``"Natural Object"`` becomes
+    ``"naturalobject"``), while types written through the graph-editing API or
+    a custom KG keep what the caller sent. Folding both sides lets a filter of
+    ``"Natural Object"`` match either. A missing or non-string stored type
+    folds to ``""``, which no filter value can equal.
+    """
+
+    if not isinstance(value, str):
+        return ""
+    return "".join(value.split()).casefold()
+
+
+class QueryEntityTypeError(QueryValidationError):
+    """Raised when ``entity_types`` is malformed or used with a mode that does
+    not read the knowledge graph."""
+
+
+def normalize_query_entity_types(
+    entity_types: object, mode: str | None = None
+) -> tuple[str, ...] | None:
+    """Return ``entity_types`` folded (:func:`fold_entity_type`), deduplicated
+    and sorted.
+
+    ``None`` means no filter. Matching against stored ``entity_type`` values
+    ignores case and whitespace, so ``["Person", "PERSON"]`` collapses to
+    ``("person",)``.
+    A sorted tuple gives a stable answer-cache key whatever order the caller
+    listed the types in.
+
+    With ``mode`` given, a mode outside :data:`ENTITY_TYPE_FILTER_MODES` is
+    refused: silently ignoring the filter there would return evidence of every
+    type to a caller who asked for some.
+    """
+
+    if entity_types is None:
+        return None
+    if isinstance(entity_types, str) or not isinstance(
+        entity_types, (list, tuple, set, frozenset)
+    ):
+        raise QueryEntityTypeError("entity_types must be a list of entity types")
+    if mode is not None and mode not in ENTITY_TYPE_FILTER_MODES:
+        raise QueryEntityTypeError(
+            f"entity_types needs a mode that reads the knowledge graph "
+            f"(local, global, hybrid or mix), not {mode!r}"
+        )
+    normalized: set[str] = set()
+    for value in entity_types:
+        if not isinstance(value, str):
+            raise QueryEntityTypeError("each entity type must be a string")
+        if len(value) > MAX_QUERY_ENTITY_TYPE_CHARS:
+            raise QueryEntityTypeError(
+                f"each entity type must be at most "
+                f"{MAX_QUERY_ENTITY_TYPE_CHARS} characters"
+            )
+        folded = fold_entity_type(value)
+        if folded:
+            normalized.add(folded)
+    if not normalized:
+        raise QueryEntityTypeError(
+            "entity_types is empty; omit it to retrieve entities of every type"
+        )
+    if len(normalized) > MAX_QUERY_ENTITY_TYPES:
+        raise QueryEntityTypeError(
+            f"entity_types may list at most {MAX_QUERY_ENTITY_TYPES} types"
+        )
+    return tuple(sorted(normalized))

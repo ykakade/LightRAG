@@ -202,7 +202,9 @@ def create_mcp_server(
             "Modes: 'mix' (default, graph + vector chunks), 'local' (specific "
             "entities), 'global' (high-level themes), 'hybrid' (local + global "
             "graph), 'naive' (vector chunks only), 'bypass' (direct LLM). "
-            "Prefer 'lightrag_retrieve' when you want raw evidence."
+            "Prefer 'lightrag_retrieve' when you want raw evidence. "
+            "'entity_types' (graph modes only) keeps only entities of those "
+            "types, e.g. ['person']."
         ),
         annotations=query_annotations,
     )
@@ -214,6 +216,7 @@ def create_mcp_server(
         response_type: str | None = None,
         hl_keywords: list[str] | None = None,
         ll_keywords: list[str] | None = None,
+        entity_types: list[str] | None = None,
         user_prompt: str | None = None,
         enable_rerank: bool | None = None,
         include_references: bool | None = None,
@@ -227,6 +230,7 @@ def create_mcp_server(
             response_type=response_type,
             hl_keywords=hl_keywords,
             ll_keywords=ll_keywords,
+            entity_types=entity_types,
             user_prompt=user_prompt,
             enable_rerank=enable_rerank,
             include_references=include_references,
@@ -241,7 +245,8 @@ def create_mcp_server(
         description=(
             "Retrieve raw entities, relationships, text chunks, and source "
             "references via /query/data without invoking LightRAG's answering "
-            "LLM."
+            "LLM. 'entity_types' (graph modes only) keeps only entities of "
+            "those types, e.g. ['person']."
         ),
         annotations=read_only,
     )
@@ -252,6 +257,7 @@ def create_mcp_server(
         chunk_top_k: int | None = None,
         hl_keywords: list[str] | None = None,
         ll_keywords: list[str] | None = None,
+        entity_types: list[str] | None = None,
         enable_rerank: bool | None = None,
         max_entity_tokens: int | None = None,
         max_relation_tokens: int | None = None,
@@ -263,6 +269,7 @@ def create_mcp_server(
             chunk_top_k=chunk_top_k,
             hl_keywords=hl_keywords,
             ll_keywords=ll_keywords,
+            entity_types=entity_types,
             enable_rerank=enable_rerank,
             max_entity_tokens=max_entity_tokens,
             max_relation_tokens=max_relation_tokens,

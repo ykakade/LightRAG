@@ -1,7 +1,12 @@
 import pytest
 
 from lightrag.query_validation import (
+    MAX_QUERY_ENTITY_TYPE_CHARS,
+    MAX_QUERY_ENTITY_TYPES,
+    QueryEntityTypeError,
     QueryTopKError,
+    fold_entity_type,
+    normalize_query_entity_types,
     validate_query_top_k,
     _WIDE_CODEPOINT_RANGES,
     EmptyQueryError,
@@ -306,3 +311,77 @@ def test_validate_query_top_k_rejects_sizes_below_one(top_k, chunk_top_k, named)
 @pytest.mark.parametrize("chunk_top_k", [None, 1])
 def test_validate_query_top_k_accepts_one_and_an_unset_chunk_size(chunk_top_k):
     validate_query_top_k(1, chunk_top_k)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        pytest.param("person", "person", id="extracted"),
+        pytest.param("Person", "person", id="case"),
+        # Extraction drops spaces from types, so a typed "Natural Object"
+        # must reach the stored "naturalobject".
+        pytest.param(" Natural  Object\t", "naturalobject", id="whitespace"),
+        pytest.param(None, "", id="missing"),
+        pytest.param(42, "", id="not-a-string"),
+    ],
+)
+def test_fold_entity_type(value, expected):
+    assert fold_entity_type(value) == expected
+
+
+@pytest.mark.parametrize(
+    "entity_types, expected",
+    [
+        pytest.param(None, None, id="unset"),
+        pytest.param(
+            ["Person", "organization", "PERSON", "  "],
+            ("organization", "person"),
+            id="folded-deduplicated-sorted",
+        ),
+        pytest.param(("Natural Object",), ("naturalobject",), id="tuple"),
+    ],
+)
+def test_entity_types_are_normalized(entity_types, expected):
+    assert normalize_query_entity_types(entity_types) == expected
+
+
+@pytest.mark.parametrize("mode", ["local", "global", "hybrid", "mix"])
+def test_graph_modes_take_entity_types(mode):
+    assert normalize_query_entity_types(["person"], mode) == ("person",)
+
+
+@pytest.mark.parametrize(
+    "entity_types, mode, message",
+    [
+        pytest.param("person", None, "must be a list", id="string"),
+        pytest.param({"person": 1}, None, "must be a list", id="dict"),
+        pytest.param([], None, "entity_types is empty", id="empty"),
+        pytest.param([" ", ""], None, "entity_types is empty", id="blank"),
+        pytest.param(["person", 3], None, "must be a string", id="non-string"),
+        pytest.param(
+            ["x" * (MAX_QUERY_ENTITY_TYPE_CHARS + 1)],
+            None,
+            "at most",
+            id="too-long",
+        ),
+        pytest.param(
+            [f"type{i}" for i in range(MAX_QUERY_ENTITY_TYPES + 1)],
+            None,
+            "at most",
+            id="too-many",
+        ),
+        # naive searches chunks only and bypass searches nothing: ignoring
+        # the filter there would return every type to a caller who asked for
+        # some.
+        pytest.param(["person"], "naive", "'naive'", id="naive"),
+        pytest.param(["person"], "bypass", "'bypass'", id="bypass"),
+    ],
+)
+def test_unusable_entity_types_are_refused(entity_types, mode, message):
+    with pytest.raises(QueryEntityTypeError, match=message):
+        normalize_query_entity_types(entity_types, mode)
+
+
+def test_unset_entity_types_pass_in_every_mode():
+    assert normalize_query_entity_types(None, "naive") is None
+    assert normalize_query_entity_types(None, "bypass") is None

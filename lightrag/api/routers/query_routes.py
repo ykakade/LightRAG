@@ -33,7 +33,11 @@ from lightrag.constants import (
     MAX_RESPONSE_TYPE_CHARS,
     MAX_ROLE_CHARS,
 )
-from lightrag.query_validation import validate_query_not_empty, validate_rag_query
+from lightrag.query_validation import (
+    normalize_query_entity_types,
+    validate_query_not_empty,
+    validate_rag_query,
+)
 from lightrag.utils import logger
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -195,6 +199,19 @@ class QueryRequest(BaseModel):
         ),
     )
 
+    entity_types: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            'Retrieve only entities of these types (e.g. ["person", '
+            '"organization"]); case and whitespace are ignored. Local '
+            "retrieval ranks only entities of a listed type, global retrieval "
+            "keeps only relations with at least one endpoint of a listed "
+            "type, and the graph's chunks come from those records. The vector "
+            "chunks mode='mix' adds are not filtered. Refused with 422 for "
+            "mode='naive' or 'bypass'. Omit to retrieve every type."
+        ),
+    )
+
     stream: Optional[bool] = Field(
         default=None,
         description="If True, enables streaming output. Defaults to False for /query, True for /query/stream.",
@@ -274,6 +291,14 @@ class QueryRequest(BaseModel):
         """
         if self.mode != "bypass":
             validate_rag_query(self.query)
+        return self
+
+    @model_validator(mode="after")
+    def entity_types_check(self) -> "QueryRequest":
+        """Refuse a malformed filter, or one the mode cannot apply, as a 422
+        before any retrieval. The values are passed on as given; the core
+        folds them the same way."""
+        normalize_query_entity_types(self.entity_types, self.mode)
         return self
 
     @model_validator(mode="after")

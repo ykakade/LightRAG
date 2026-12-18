@@ -237,6 +237,22 @@ class QueryParam:
     retrieved, and workspaces remain the isolation mechanism.
     """
 
+    entity_types: list[str] | None = None
+    """Retrieve only entities of these types. ``None`` (default) keeps all.
+
+    Matching ignores case and whitespace, so ``["Person"]`` matches entities
+    stored as ``person``. Applies to ``local``, ``global``, ``hybrid`` and
+    ``mix``; ``naive`` and ``bypass`` refuse it with ``QueryEntityTypeError``.
+
+    Local retrieval ranks only entities of the listed types; global retrieval
+    keeps only relations with at least one endpoint of a listed type. Every
+    entity in the context has a listed type, every relation touches one, and
+    the chunks the graph contributes come from those entities and relations.
+    The vector chunks ``mix`` adds are not typed and are not filtered. The
+    vector searches over-fetch so that ``top_k`` is still met when most
+    nearby entities have other types. See docs/EntityTypeFilter.md.
+    """
+
 
 @dataclass
 class StorageNameSpace(ABC):

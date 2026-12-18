@@ -300,6 +300,9 @@ class QueryParam:
 
     doc_ids: list[str] | None = None
     """Restrict retrieval to these documents. Every mode except bypass; see below."""
+
+    entity_types: list[str] | None = None
+    """Retrieve only entities of these types. Graph modes only; see EntityTypeFilter.md."""
 ```
 
 > The default value of `top_k` can be changed by the environment variable `TOP_K`.

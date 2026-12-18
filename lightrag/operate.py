@@ -13,6 +13,10 @@ from typing import Any, AsyncIterator, overload, Literal, Callable, Awaitable
 from collections import Counter, defaultdict
 
 from lightrag import query_doc_scope
+from lightrag.query_validation import (
+    fold_entity_type,
+    normalize_query_entity_types,
+)
 from lightrag.config_store import CORPUS_VERSION_EMPTY, read_corpus_version
 from lightrag.exceptions import (
     EmptySummaryResponseError,
@@ -5501,6 +5505,7 @@ async def kg_query(
         Returns None when no relevant context could be constructed for the query.
 
     Raises:
+        QueryEntityTypeError: ``query_param.entity_types`` is malformed.
         QueryDocFilterError: ``query_param.doc_ids`` is set and ``chunks_vdb``
             or ``chunk_kg_refs`` (the chunk -> objects forward index) is not
             given: the answer must never fall back to every document.
@@ -5508,6 +5513,9 @@ async def kg_query(
             ``naive_query``.
     """
     doc_ids = normalize_query_doc_ids(query_param.doc_ids)
+    entity_types = normalize_query_entity_types(
+        query_param.entity_types, query_param.mode
+    )
     if doc_ids is not None and (chunks_vdb is None or chunk_kg_refs is None):
         raise QueryDocFilterError(
             "doc_ids needs the chunk vector storage and the chunk_kg_refs forward index"
@@ -5747,6 +5755,8 @@ async def kg_query(
         *(("\n<kg_keyword_fallback>\n", keyword_fallback) if keyword_fallback else ()),
         # Present only with doc_ids, so every other key is unchanged.
         *(("\n<doc_ids>\n", *doc_ids) if doc_ids else ()),
+        # Present only with entity_types, so every other key is unchanged.
+        *(("\n<entity_types>\n", *entity_types) if entity_types else ()),
         *evidence_key,
         # The corpus version, so an answer computed against an older corpus is
         # never looked up again. Keywords stay unversioned: they depend on the
@@ -7675,6 +7685,31 @@ async def _build_query_context(
     return QueryContextResult(context=context, raw_data=raw_data)
 
 
+# How many times ``top_k`` the entity and relation vector searches fetch when
+# ``QueryParam.entity_types`` is set. The type is a graph property the vector
+# stores do not hold, so the filter runs after the search; over-fetching keeps
+# ``top_k`` reachable when most nearby entities have other types. The cosine
+# threshold still applies, so no weaker match is admitted than without a
+# filter.
+ENTITY_TYPE_FILTER_OVERSAMPLE = 4
+
+
+def _query_entity_types(query_param: QueryParam) -> frozenset[str] | None:
+    """The folded ``entity_types`` filter, or ``None`` when unset."""
+    entity_types = normalize_query_entity_types(query_param.entity_types)
+    return frozenset(entity_types) if entity_types is not None else None
+
+
+def _has_wanted_entity_type(node: dict | None, wanted: frozenset[str]) -> bool:
+    return node is not None and fold_entity_type(node.get("entity_type")) in wanted
+
+
+def _vector_search_top_k(query_param: QueryParam, wanted: frozenset | None) -> int:
+    if wanted is None:
+        return query_param.top_k
+    return query_param.top_k * ENTITY_TYPE_FILTER_OVERSAMPLE
+
+
 async def _get_node_data(
     query: str,
     knowledge_graph_inst: BaseGraphStorage,
@@ -7686,14 +7721,20 @@ async def _get_node_data(
 ):
     """Local retrieval. With ``doc_scope`` the entities are ranked among the
     sub-graph's only, and their relations keep only edges a chunk of the
-    selected documents names (``text_chunks_db`` is then required)."""
+    selected documents names (``text_chunks_db`` is then required).
+
+    With ``query_param.entity_types`` the search fetches
+    ``ENTITY_TYPE_FILTER_OVERSAMPLE`` times ``top_k`` candidates and keeps the
+    first ``top_k`` whose type is listed, in similarity order."""
+    wanted = _query_entity_types(query_param)
+    search_top_k = _vector_search_top_k(query_param, wanted)
     logger.info(
         f"Query nodes: {query} (top_k:{query_param.top_k}, cosine:{entities_vdb.cosine_better_than_threshold})"
     )
 
     if doc_scope is None:
         results = await entities_vdb.query(
-            query, top_k=query_param.top_k, query_embedding=query_embedding
+            query, top_k=search_top_k, query_embedding=query_embedding
         )
     else:
         results = await query_doc_scope.rank_sub_graph_entities(
@@ -7701,7 +7742,7 @@ async def _get_node_data(
             doc_scope.sub_graph,
             query,
             query_embedding,
-            query_param.top_k,
+            search_top_k,
         )
 
     if not len(results):
@@ -7728,6 +7769,18 @@ async def _get_node_data(
         for k, n in zip(results, node_datas)
         if n is not None
     ]
+
+    if wanted is not None:
+        candidates = len(node_datas)
+        node_datas = [n for n in node_datas if _has_wanted_entity_type(n, wanted)][
+            : query_param.top_k
+        ]
+        logger.info(
+            f"Entity type filter: kept {len(node_datas)} of {candidates} "
+            f"candidate entities ({', '.join(sorted(wanted))})"
+        )
+        if not node_datas:
+            return [], []
 
     use_relations = await _find_most_related_edges_from_entities(
         node_datas,
@@ -8047,14 +8100,21 @@ async def _get_edge_data(
 ):
     """Global retrieval. With ``doc_scope`` the relations are ranked among
     the sub-graph's only, and their entities are the endpoints the sub-graph
-    holds."""
+    holds.
+
+    With ``query_param.entity_types`` the search fetches
+    ``ENTITY_TYPE_FILTER_OVERSAMPLE`` times ``top_k`` candidates, keeps the
+    first ``top_k`` relations with at least one endpoint of a listed type, and
+    returns only the endpoints of a listed type."""
+    wanted = _query_entity_types(query_param)
+    search_top_k = _vector_search_top_k(query_param, wanted)
     logger.info(
         f"Query edges: {keywords} (top_k:{query_param.top_k}, cosine:{relationships_vdb.cosine_better_than_threshold})"
     )
 
     if doc_scope is None:
         results = await relationships_vdb.query(
-            keywords, top_k=query_param.top_k, query_embedding=query_embedding
+            keywords, top_k=search_top_k, query_embedding=query_embedding
         )
     else:
         results = await query_doc_scope.rank_sub_graph_relations(
@@ -8062,7 +8122,7 @@ async def _get_edge_data(
             doc_scope.sub_graph,
             keywords,
             query_embedding,
-            query_param.top_k,
+            search_top_k,
         )
 
     if not len(results):
@@ -8096,11 +8156,36 @@ async def _get_edge_data(
 
     # Relations maintain vector search order (sorted by similarity)
 
+    endpoint_nodes = None
+    if wanted is not None:
+        endpoint_names = list(
+            dict.fromkeys(
+                name for e in edge_datas for name in (e["src_id"], e["tgt_id"])
+            )
+        )
+        endpoint_nodes = await knowledge_graph_inst.get_nodes_batch(endpoint_names)
+        allowed = {
+            name
+            for name in endpoint_names
+            if _has_wanted_entity_type(endpoint_nodes.get(name), wanted)
+        }
+        candidates = len(edge_datas)
+        edge_datas = [
+            e for e in edge_datas if e["src_id"] in allowed or e["tgt_id"] in allowed
+        ][: query_param.top_k]
+        logger.info(
+            f"Entity type filter: kept {len(edge_datas)} of {candidates} "
+            f"candidate relations ({', '.join(sorted(wanted))})"
+        )
+        if not edge_datas:
+            return [], []
+
     use_entities = await _find_most_related_entities_from_relationships(
         edge_datas,
         query_param,
         knowledge_graph_inst,
         doc_scope=doc_scope,
+        endpoint_nodes=endpoint_nodes,
     )
 
     logger.info(
@@ -8115,7 +8200,14 @@ async def _find_most_related_entities_from_relationships(
     query_param: QueryParam,
     knowledge_graph_inst: BaseGraphStorage,
     doc_scope: query_doc_scope.DocScope | None = None,
+    endpoint_nodes: dict[str, dict] | None = None,
 ):
+    """The relations' endpoints, in first-seen order.
+
+    ``endpoint_nodes`` holds node payloads the caller already read for every
+    endpoint; with ``query_param.entity_types`` only endpoints of a listed
+    type are kept."""
+    wanted = _query_entity_types(query_param)
     entity_names = []
     # With doc_scope only the endpoints the sub-graph holds.
     seen = (
@@ -8137,8 +8229,11 @@ async def _find_most_related_entities_from_relationships(
             entity_names.append(e["tgt_id"])
             seen.add(e["tgt_id"])
 
-    # Only get nodes data, no need for node degrees
-    nodes_dict = await knowledge_graph_inst.get_nodes_batch(entity_names)
+    if endpoint_nodes is not None:
+        nodes_dict = endpoint_nodes
+    else:
+        # Only get nodes data, no need for node degrees
+        nodes_dict = await knowledge_graph_inst.get_nodes_batch(entity_names)
 
     # Rebuild the list in the same order as entity_names
     node_datas = []
@@ -8146,6 +8241,8 @@ async def _find_most_related_entities_from_relationships(
         node = nodes_dict.get(entity_name)
         if node is None:
             logger.warning(f"Node '{entity_name}' not found in batch retrieval.")
+            continue
+        if wanted is not None and not _has_wanted_entity_type(node, wanted):
             continue
         # Combine the node data with the entity name, no rank needed
         combined = {**node, "entity_name": entity_name}

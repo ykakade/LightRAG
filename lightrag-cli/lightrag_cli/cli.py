@@ -159,6 +159,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Low-level entity keyword (repeatable)",
     )
+    p_query.add_argument(
+        "--entity-type",
+        dest="entity_types",
+        action="append",
+        default=None,
+        help="Retrieve only entities of this type, e.g. person (repeatable; graph modes only)",
+    )
     p_query.add_argument("--user-prompt", default=None)
     p_query.add_argument(
         "--enable-rerank", action=argparse.BooleanOptionalAction, default=None
@@ -187,6 +194,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ret.add_argument(
         "--ll-keyword", dest="ll_keywords", action="append", default=None
+    )
+    p_ret.add_argument(
+        "--entity-type",
+        dest="entity_types",
+        action="append",
+        default=None,
+        help="Retrieve only entities of this type, e.g. person (repeatable; graph modes only)",
     )
     p_ret.add_argument(
         "--enable-rerank", action=argparse.BooleanOptionalAction, default=None
@@ -579,6 +593,7 @@ async def dispatch_command(
             response_type=args.response_type,
             hl_keywords=args.hl_keywords,
             ll_keywords=args.ll_keywords,
+            entity_types=args.entity_types,
             user_prompt=args.user_prompt,
             enable_rerank=args.enable_rerank,
             include_references=args.include_references,
@@ -594,6 +609,7 @@ async def dispatch_command(
             chunk_top_k=args.chunk_top_k,
             hl_keywords=args.hl_keywords,
             ll_keywords=args.ll_keywords,
+            entity_types=args.entity_types,
             enable_rerank=args.enable_rerank,
             max_entity_tokens=args.max_entity_tokens,
             max_relation_tokens=args.max_relation_tokens,

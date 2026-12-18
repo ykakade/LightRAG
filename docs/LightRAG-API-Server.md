@@ -1409,6 +1409,20 @@ The request is refused with **400** before any retrieval when `doc_ids` is empty
 
 `doc_ids` narrows relevance; it is not access control. Omit it to search every document. Storage support and details: [Restricting a query to documents](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids).
 
+### Restricting a Query to Entity Types
+
+`/query`, `/query/stream` and `/query/data` accept an optional `entity_types` list in the graph modes (`local`, `global`, `hybrid`, `mix`). Local retrieval then ranks only entities of a listed type, global retrieval keeps only relations with at least one endpoint of a listed type, and the chunks the graph contributes come from those records. The vector chunks `mix` adds are not filtered. Case and whitespace are ignored, so `"Person"` matches the stored `person`.
+
+```json
+{
+  "query": "Who worked on the Acme merger?",
+  "mode": "hybrid",
+  "entity_types": ["person"]
+}
+```
+
+The request is refused with **422** for `naive` or `bypass`, for an empty or blank list, and for more than 64 types or a type longer than 128 characters. Details, including how `top_k` is still met: [EntityTypeFilter.md](EntityTypeFilter.md).
+
 ### .env Examples
 
 The examples below are reference snippets for tuning existing deployments. For a first run, follow [Progressive Setup Recipes](#progressive-setup-recipes) instead of copying the entire `env.example` file by hand.

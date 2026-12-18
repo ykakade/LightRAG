@@ -154,6 +154,7 @@ from lightrag.base import (
 )
 from lightrag.namespace import NameSpace
 from lightrag.query_validation import (
+    normalize_query_entity_types,
     validate_query_not_empty,
     validate_query_top_k,
     validate_rag_query,
@@ -6938,6 +6939,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             if param.doc_ids is None
             else await validate_query_doc_ids(param, self.doc_status, self.chunks_vdb)
         )
+        # Before any retrieval, like doc_ids: naive and bypass refuse it.
+        entity_types = normalize_query_entity_types(param.entity_types, param.mode)
 
         global_config = self._build_global_config()
 
@@ -6961,6 +6964,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             enable_rerank=param.enable_rerank,
             include_retrieval_diagnostics=param.include_retrieval_diagnostics,
             doc_ids=list(doc_ids) if doc_ids is not None else None,
+            entity_types=list(entity_types) if entity_types is not None else None,
         )
 
         # Both retrieval paths return None when all evidence is lost. Keep
@@ -7092,9 +7096,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             if param.doc_ids is None
             else await validate_query_doc_ids(param, self.doc_status, self.chunks_vdb)
         )
+        # Before any retrieval, like doc_ids: naive and bypass refuse it.
+        entity_types = normalize_query_entity_types(param.entity_types, param.mode)
         if doc_ids is not None:
             # A copy: the caller's QueryParam keeps the ids as given.
             param = replace(param, doc_ids=list(doc_ids))
+        if entity_types is not None:
+            # A copy, as for doc_ids: the caller's QueryParam is unchanged.
+            param = replace(param, entity_types=list(entity_types))
 
         logger.debug(f"[aquery_llm] Query param: {param}")
 

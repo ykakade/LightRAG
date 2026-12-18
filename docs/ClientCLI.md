@@ -75,6 +75,10 @@ To inspect raw retrieval results, use `lightrag retrieve`. It accepts
 parts of the retrieved context (`max_entity_tokens` and `max_relation_tokens` on
 `LightRAGClient.retrieve()`).
 
+Both commands accept a repeatable `--entity-type` option (`entity_types` on the
+Python methods) that keeps only entities of those types in the graph modes;
+see [EntityTypeFilter.md](EntityTypeFilter.md).
+
 Both commands accept repeatable `--hl-keyword` and `--ll-keyword` options
 (`hl_keywords` and `ll_keywords` on the Python methods). Each supplied
 keyword, response type, and user prompt must contain a non-whitespace
