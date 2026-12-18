@@ -185,6 +185,8 @@ _LEGACY_SUFFIXES = frozenset(
         "pptx",
         "xlsx",
         "rtf",
+        "odt",
+        "epub",
         "tex",
         "html",
         "htm",

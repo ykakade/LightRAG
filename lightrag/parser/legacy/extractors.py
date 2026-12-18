@@ -1045,6 +1045,20 @@ def _extract_ipynb(file_bytes: bytes) -> str:
     return "\n\n".join(parts)
 
 
+def _extract_odt(file_bytes: bytes) -> str:
+    """OpenDocument Text; see :mod:`lightrag.parser.legacy.odt`."""
+    from lightrag.parser.legacy.odt import extract_odt
+
+    return extract_odt(file_bytes)
+
+
+def _extract_epub(file_bytes: bytes) -> str:
+    """EPUB 2 / EPUB 3 book; see :mod:`lightrag.parser.legacy.epub`."""
+    from lightrag.parser.legacy.epub import extract_epub
+
+    return extract_epub(file_bytes)
+
+
 # Suffixes (without dot) routed to a dedicated extractor instead of the
 # plain-text decoder.
 _BINARY_EXTRACTORS = {
@@ -1054,6 +1068,8 @@ _BINARY_EXTRACTORS = {
     "xlsx": _extract_xlsx,
     "rtf": _extract_rtf,
     "ipynb": _extract_ipynb,
+    "odt": _extract_odt,
+    "epub": _extract_epub,
 }
 
 # OPC/OOXML formats — all ZIP archives, all parsed locally by a library that
@@ -1062,7 +1078,9 @@ _BINARY_EXTRACTORS = {
 # .xlsx (registered above, reachable by default routing) exposed to the same
 # zip-bomb class (GHSA-2wpj-ffvv-2pq8) — .xlsx worse, since _extract_xlsx
 # deliberately load_workbook()s the bytes twice.
-_ZIP_OFFICE_SUFFIXES = frozenset({"docx", "pptx", "xlsx"})
+# ODT and EPUB are ZIP archives too, read member by member with zipfile; they
+# go through the same budget before the archive is opened.
+_ZIP_OFFICE_SUFFIXES = frozenset({"docx", "pptx", "xlsx", "odt", "epub"})
 
 
 def _decode_text(file_bytes: bytes) -> str:
