@@ -437,14 +437,38 @@ async def test_startup_raises_on_malformed_mirrored_id_audit(global_config):
         await _make_doc_status(global_config, client)
 
 
-async def test_page_strict_raises_on_transport_error(global_config):
+@pytest.mark.parametrize(
+    "reply, strict, error",
+    [
+        pytest.param(_transient_error(), True, TransportError, id="transport"),
+        pytest.param(
+            {**_page([]), "timed_out": True},
+            True,
+            StorageControlPlaneError,
+            id="false-end",
+        ),
+        pytest.param(
+            {
+                **_page([_hit("d1", _status_source("d1"))]),
+                "_shards": {"total": 2, "successful": 1, "failed": 1},
+            },
+            False,
+            StorageControlPlaneError,
+            id="unsafe-cursor",
+        ),
+    ],
+)
+async def test_page_raises_before_advancing_on_failure(
+    global_config, reply, strict, error
+):
     client = _make_client()
     storage = await _make_doc_status(global_config, client)
-    client.search = AsyncMock(side_effect=_transient_error())
-    with pytest.raises(TransportError):
+    client.search = AsyncMock(side_effect=[reply])
+    with pytest.raises(error):
         await storage.get_docs_by_statuses_page(
-            [DocStatus.PENDING], limit=5, strict=True
+            [DocStatus.PENDING], limit=1, strict=strict
         )
+    client.search.assert_awaited_once()
 
 
 async def test_page_strict_raises_when_index_not_ready(global_config):
@@ -527,7 +551,12 @@ async def test_page_relaxed_skips_bad_row_strict_raises(global_config):
 async def test_count_uses_count_api_with_status_terms(global_config):
     client = _make_client()
     storage = await _make_doc_status(global_config, client)
-    client.count = AsyncMock(return_value={"count": 42})
+    client.count = AsyncMock(
+        return_value={
+            "count": 42,
+            "_shards": {"total": 2, "successful": 2, "failed": 0},
+        }
+    )
 
     assert (
         await storage.count_docs_by_statuses([DocStatus.PENDING, DocStatus.FAILED])
@@ -540,21 +569,32 @@ async def test_count_uses_count_api_with_status_terms(global_config):
     assert await storage.count_docs_by_statuses([]) == 0
 
 
-async def test_count_fails_closed(global_config):
+@pytest.mark.parametrize(
+    "reply, error",
+    [
+        pytest.param(_transient_error(), TransportError, id="transport"),
+        pytest.param(
+            {"count": "not-a-number"}, StorageControlPlaneError, id="malformed"
+        ),
+        pytest.param(
+            {"count": 0, "_shards": {"total": 2, "successful": 1, "failed": 1}},
+            StorageControlPlaneError,
+            id="partial-zero",
+        ),
+        pytest.param(
+            {"count": 3, "terminated_early": True}, StorageControlPlaneError, id="early"
+        ),
+        pytest.param(None, StorageControlPlaneError, id="not-ready"),
+    ],
+)
+async def test_count_fails_closed(global_config, reply, error):
     client = _make_client()
     storage = await _make_doc_status(global_config, client)
-
-    client.count = AsyncMock(side_effect=_transient_error())
-    with pytest.raises(TransportError):
+    storage._index_ready = reply is not None
+    client.count = AsyncMock(side_effect=[reply])
+    with pytest.raises(error):
         await storage.count_docs_by_statuses([DocStatus.PENDING])
-
-    client.count = AsyncMock(return_value={"count": "not-a-number"})
-    with pytest.raises(StorageControlPlaneError):
-        await storage.count_docs_by_statuses([DocStatus.PENDING])
-
-    storage._index_ready = False
-    with pytest.raises(StorageControlPlaneError):
-        await storage.count_docs_by_statuses([DocStatus.PENDING])
+    assert client.count.await_count == (0 if reply is None else 1)
 
 
 async def test_count_missing_index_raises_not_zero(global_config):

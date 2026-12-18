@@ -23,6 +23,7 @@ from opensearchpy import AsyncOpenSearch
 from opensearchpy.exceptions import NotFoundError, TransportError
 
 from lightrag.base import DocStatus
+from lightrag.exceptions import StorageControlPlaneError
 from lightrag.kg.opensearch_impl import (
     ClientManager,
     OpenSearchDocStatusStorage,
@@ -231,6 +232,24 @@ async def test_second_page_failure_raises_in_strict_partial_in_relaxed(
     client.search = AsyncMock(side_effect=[_page(big_page), _transient_error()])
     partial = await storage.get_docs_by_statuses([DocStatus.FAILED])
     assert len(partial) == 10000  # relaxed mode returned the partial result
+
+
+@pytest.mark.parametrize("stage", ["snapshot", "search"])
+async def test_strict_scan_closes_incomplete_snapshot(global_config, stage):
+    client = _make_client()
+    storage = await _make_doc_status(global_config, client)
+    snapshot = {"pit_id": "pit-1"}
+    page = _page([])
+    if stage == "snapshot":
+        snapshot["_shards"] = {"total": 2, "successful": 1, "failed": 1}
+    else:
+        page["timed_out"] = True
+    client.create_pit = AsyncMock(return_value=snapshot)
+    client.search = AsyncMock(return_value=page)
+    with pytest.raises(StorageControlPlaneError):
+        await storage.get_docs_by_statuses([DocStatus.PENDING], strict=True)
+    client.delete_pit.assert_awaited_once_with(body={"pit_id": ["pit-1"]})
+    assert client.search.await_count == (0 if stage == "snapshot" else 1)
 
 
 async def test_pit_creation_failure_raises_in_strict(global_config):

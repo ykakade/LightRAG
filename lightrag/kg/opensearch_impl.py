@@ -2862,6 +2862,26 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                 f"Permanent sample: {permanent_sample}"
             )
 
+    def _require_complete_status_read(self, response: dict, operation: str) -> None:
+        """A successful HTTP response can still omit documents from a shard."""
+        if response.get("timed_out"):
+            reason = "timed out"
+        elif response.get("terminated_early"):
+            reason = "terminated early"
+        else:
+            shards = response.get("_shards", {})
+            successful = shards.get("successful")
+            total = shards.get("total")
+            if not shards.get("failed") and successful == total:
+                return
+            reason = (
+                f"incomplete shard results (successful={successful}, "
+                f"total={total}, failed={shards.get('failed')})"
+            )
+        raise StorageControlPlaneError(
+            f"[{self.workspace}] OpenSearch {operation} for {self.namespace}: {reason}"
+        )
+
     async def get_status_counts(self) -> dict[str, int]:
         """Get document counts grouped by status.
 
@@ -2877,7 +2897,10 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                 "size": 0,
                 "aggs": {"status_counts": {"terms": {"field": "status", "size": 100}}},
             }
-            response = await self.client.search(index=self._index_name, body=body)
+            response = await self.client.search(
+                index=self._index_name, body=body, allow_partial_search_results=False
+            )
+            self._require_complete_status_read(response, "status aggregation")
             return {
                 bucket["key"]: bucket["doc_count"]
                 for bucket in response["aggregations"]["status_counts"]["buckets"]
@@ -2907,12 +2930,15 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
             return {}
         result = {}
         batch_size = 10000
+        params = {"keep_alive": "1m"}
+        if strict:
+            params["allow_partial_pit_creation"] = "false"
         try:
-            pit = await self.client.create_pit(
-                index=self._index_name, params={"keep_alive": "1m"}
-            )
+            pit = await self.client.create_pit(index=self._index_name, params=params)
             pit_id = pit["pit_id"]
             try:
+                if strict:
+                    self._require_complete_status_read(pit, "status snapshot")
                 search_after = None
                 while True:
                     body = {
@@ -2923,7 +2949,13 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                     }
                     if search_after:
                         body["search_after"] = search_after
-                    response = await self.client.search(body=body)
+                    if strict:
+                        response = await self.client.search(
+                            body=body, allow_partial_search_results=False
+                        )
+                        self._require_complete_status_read(response, "status scan")
+                    else:
+                        response = await self.client.search(body=body)
                     hits = response["hits"]["hits"]
                     if not hits:
                         break
@@ -3489,7 +3521,10 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
         if search_after is not None:
             body["search_after"] = search_after
         try:
-            response = await self.client.search(index=self._index_name, body=body)
+            response = await self.client.search(
+                index=self._index_name, body=body, allow_partial_search_results=False
+            )
+            self._require_complete_status_read(response, "scheduling page")
         except OpenSearchException as e:
             if _is_missing_index_error(e):
                 self._mark_index_missing()
@@ -3551,6 +3586,7 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                 ) from e
             logger.error(f"[{self.workspace}] Error counting doc statuses: {e}")
             raise
+        self._require_complete_status_read(response, "status count")
         count = response.get("count")
         if not isinstance(count, int):
             raise StorageControlPlaneError(

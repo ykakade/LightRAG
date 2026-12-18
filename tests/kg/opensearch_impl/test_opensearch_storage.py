@@ -2658,20 +2658,35 @@ class TestDocStatusStorage:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("method", ["get_status_counts", "get_all_status_counts"])
+    @pytest.mark.parametrize(
+        "reply, error, message",
+        [
+            pytest.param(
+                OpenSearchException("search_phase_execution_exception"),
+                OpenSearchException,
+                "search_phase",
+                id="transport",
+            ),
+            pytest.param(
+                {"timed_out": True, "aggregations": {"status_counts": {"buckets": []}}},
+                StorageControlPlaneError,
+                "timed out",
+                id="timeout",
+            ),
+        ],
+    )
     async def test_status_counts_raise_on_search_failure(
-        self, global_config, embed_func, mock_client, method
+        self, global_config, embed_func, mock_client, method, reply, error, message
     ):
         # Only a missing index means "no documents". Any other failure must
         # raise: ``{}`` reads as zero documents to /documents/status_counts
         # and /metrics, which then report no failed documents and no error.
-        mock_client.search = AsyncMock(
-            side_effect=OpenSearchException("search_phase_execution_exception")
-        )
+        mock_client.search = AsyncMock(side_effect=[reply])
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
 
-            with pytest.raises(OpenSearchException, match="search_phase"):
+            with pytest.raises(error, match=message):
                 await getattr(s, method)()
             assert s._index_ready is True
 
