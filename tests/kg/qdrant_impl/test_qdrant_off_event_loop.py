@@ -194,13 +194,22 @@ async def test_exact_count_is_exact_scoped_and_runs_in_the_qdrant_pool():
 
 
 @pytest.mark.asyncio
-async def test_strict_read_raises_where_get_by_ids_reports_nothing():
+@pytest.mark.parametrize("fail_after", [0, 1])
+async def test_strict_read_raises_where_get_by_ids_reports_nothing(
+    monkeypatch, fail_after
+):
+    monkeypatch.setattr(qdrant_impl, "_QDRANT_RETRIEVE_BATCH_SIZE", 1)
     s = _make_storage()
-    s._client.retrieve = MagicMock(side_effect=ConnectionError("qdrant down"))
+    await s.upsert({"pending": {"content": "local"}})
+    first = SimpleNamespace(id=None, payload={"id": "a"}, vector=[0.5])
+    responses = [[first]] * fail_after + [ConnectionError("qdrant down")]
+    s._client.retrieve = MagicMock(side_effect=responses * 3)
 
-    assert await s.get_by_ids(["a"]) == []
+    ids = ["pending", "a", "b"]
+    assert await s.get_by_ids(ids) == []
     with pytest.raises(ConnectionError):
-        await s.get_by_ids_strict(["a"])
+        await s.get_by_ids_strict(ids)
+    assert (await s.get_vectors_by_ids(ids)).keys() == {"pending"}
 
 
 # ---------------------------------------------------------------------------

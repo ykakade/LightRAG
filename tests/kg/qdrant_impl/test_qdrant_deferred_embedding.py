@@ -201,7 +201,8 @@ async def test_get_vectors_by_ids_lazy_embed_then_reuse_in_flush():
     s = _make_storage(embed)
 
     await s.upsert({"v1": {"content": "hello"}})
-    vectors = await s.get_vectors_by_ids(["v1"])
+    vectors = await s.get_vectors_by_ids(["v1", "v1"])
+    assert embed.texts == ["hello"]
     assert "v1" in vectors
     assert embed.call_count == 1
     assert s._pending_vector_docs["v1"].vector is not None
@@ -225,18 +226,30 @@ async def test_get_vectors_by_ids_falls_back_to_requested_id_when_payload_id_mis
     s = _make_storage(embed, namespace="chunks", workspace="test_ws")
 
     qdrant_id = compute_mdhash_id_for_qdrant("chunk-1", prefix=s.effective_workspace)
-    s._client.retrieve.return_value = [
-        SimpleNamespace(
-            id=qdrant_id,
-            payload={"content": "legacy chunk"},
-            vector=[0.1, 0.2, 0.3],
-        )
-    ]
+    legacy = SimpleNamespace(
+        id=qdrant_id, payload={"content": "legacy chunk"}, vector=[0.1, 0.2, 0.3]
+    )
+    current = SimpleNamespace(id=None, payload={"id": "chunk-2"}, vector=[0.4])
+    ids = ["chunk-1", "missing", "chunk-2", "chunk-1"]
+    s._client.retrieve.side_effect = [[legacy], [current], [legacy], [current]]
 
-    assert await s.get_by_ids(["chunk-1"]) == [
-        {"content": "legacy chunk", "created_at": None}
-    ]
-    assert await s.get_vectors_by_ids(["chunk-1"]) == {"chunk-1": [0.1, 0.2, 0.3]}
+    with patch("lightrag.kg.qdrant_impl._QDRANT_RETRIEVE_BATCH_SIZE", 2):
+        row = {"content": "legacy chunk", "created_at": None}
+        assert await s.get_by_ids(ids) == [
+            row,
+            None,
+            {"id": "chunk-2", "created_at": None},
+            row,
+        ]
+        assert await s.get_vectors_by_ids(ids) == {
+            "chunk-1": [0.1, 0.2, 0.3],
+            "chunk-2": [0.4],
+        }
+
+    calls = [call.kwargs for call in s._client.retrieve.call_args_list]
+    assert [len(call["ids"]) for call in calls] == [2, 1, 2, 1]
+    assert [call["with_payload"] for call in calls] == [True, True, ["id"], ["id"]]
+    assert [call["with_vectors"] for call in calls] == [False, False, True, True]
 
 
 @pytest.mark.asyncio

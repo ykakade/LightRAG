@@ -8,7 +8,7 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Callable, Collection, List, Optional, final
+from typing import Any, AsyncIterator, Callable, Collection, List, Optional, final
 
 import numpy as np
 import pipmaster as pm
@@ -151,6 +151,9 @@ ID_FIELD = "id"
 DEFAULT_QDRANT_UPSERT_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024  # 16MB
 DEFAULT_QDRANT_UPSERT_MAX_POINTS_PER_BATCH = 128
 DEFAULT_QDRANT_DELETE_MAX_POINTS_PER_BATCH = 1000
+# Match the document-scoped scorer's fetch size. Larger callers also need
+# a bound on the number of dense vectors decoded in one client response.
+_QDRANT_RETRIEVE_BATCH_SIZE = 256
 
 config = configparser.ConfigParser()
 config.read("config.ini", "utf-8")
@@ -1422,6 +1425,21 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         miss. See ``BaseVectorStorage.get_by_ids_strict``."""
         return await self._read_by_ids(ids, strict=True)
 
+    async def _retrieve_points(
+        self, qdrant_ids: list[str], *, vectors: bool
+    ) -> AsyncIterator[models.Record]:
+        """Read sequentially so a large lookup occupies one executor slot at a time."""
+        for start in range(0, len(qdrant_ids), _QDRANT_RETRIEVE_BATCH_SIZE):
+            for point in await run_in_qdrant_executor(
+                self._client.retrieve,
+                collection_name=self.final_namespace,
+                ids=qdrant_ids[start : start + _QDRANT_RETRIEVE_BATCH_SIZE],
+                with_vectors=vectors,
+                # Vector reads need only the original ID, never chunk text.
+                with_payload=[ID_FIELD] if vectors else True,
+            ):
+                yield point
+
     async def _read_by_ids(
         self, ids: list[str], *, strict: bool
     ) -> list[dict[str, Any] | None]:
@@ -1450,16 +1468,9 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             try:
                 qdrant_ids = [
                     compute_mdhash_id_for_qdrant(id, prefix=self.effective_workspace)
-                    for id in remaining
+                    for id in dict.fromkeys(remaining)
                 ]
-                results = await run_in_qdrant_executor(
-                    self._client.retrieve,
-                    collection_name=self.final_namespace,
-                    ids=qdrant_ids,
-                    with_payload=True,
-                )
-
-                for point in results:
+                async for point in self._retrieve_points(qdrant_ids, vectors=False):
                     payload = dict(point.payload or {})
                     if CREATED_AT_FIELD not in payload:
                         payload[CREATED_AT_FIELD] = None
@@ -1523,7 +1534,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         remaining: list[str] = []
         async with self._flush_lock:
             docs_to_embed: list[tuple[str, _PendingVectorDoc]] = []
-            for doc_id in ids:
+            for doc_id in dict.fromkeys(ids):
                 if doc_id in self._pending_vector_deletes:
                     continue
                 pending = self._pending_vector_docs.get(doc_id)
@@ -1575,16 +1586,12 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                 compute_mdhash_id_for_qdrant(id, prefix=self.effective_workspace): id
                 for id in remaining
             }
-            qdrant_ids = list(qdrant_id_to_requested_id)
-            results = await run_in_qdrant_executor(
-                self._client.retrieve,
-                collection_name=self.final_namespace,
-                ids=qdrant_ids,
-                with_vectors=True,
-                with_payload=True,
-            )
-
-            for point in results:
+            # Publish remote results only after every batch succeeds. On
+            # failure the previous single-call path returned buffered hits only.
+            remote: dict[str, list[float]] = {}
+            async for point in self._retrieve_points(
+                list(qdrant_id_to_requested_id), vectors=True
+            ):
                 if point and point.vector is not None:
                     payload = point.payload or {}
                     original_id = payload.get(ID_FIELD)
@@ -1597,8 +1604,9 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                     vector_data = point.vector
                     if isinstance(vector_data, np.ndarray):
                         vector_data = vector_data.tolist()
-                    result[str(original_id)] = vector_data
+                    remote[str(original_id)] = vector_data
 
+            result.update(remote)
             return result
         except Exception as e:
             logger.error(f"[{self.workspace}] Error getting vectors: {e}")
