@@ -4,6 +4,8 @@ import { useWorkspaceRetrievalHistoryStore } from '@/stores/workspaceRetrievalHi
 import MessageList from '@/features/retrieval/MessageList'
 import QueryComposer from '@/features/retrieval/QueryComposer'
 import { useQuerySession } from '@/features/retrieval/useQuerySession'
+import { runConversationExport } from '@/features/retrieval/runConversationExport'
+import type { ConversationExportFormat } from '@/features/retrieval/exportConversation'
 import WorkspaceEmptyState from './WorkspaceEmptyState'
 import type { QuerySettings } from '@/stores/querySettings'
 import { useTranslation } from 'react-i18next'
@@ -55,6 +57,13 @@ export default function WorkspaceQueryView() {
     [getQuerySettingsSnapshot, session, t]
   )
 
+  // End users get the readable transcript only; the evaluation dataset is an
+  // admin tool (see RetrievalView).
+  const handleExport = useCallback(
+    (format: ConversationExportFormat) => runConversationExport(format, session.messages, t),
+    [session.messages, t]
+  )
+
   return (
     <div className="flex size-full flex-col gap-2 overflow-hidden px-2 pt-2 pb-2 md:gap-4 md:px-4 md:pb-4">
       <MessageList
@@ -71,6 +80,7 @@ export default function WorkspaceQueryView() {
         onStop={session.handleStop}
         onClear={session.clearMessages}
         hasMessages={session.messages.length > 0}
+        onExport={handleExport}
       />
     </div>
   )

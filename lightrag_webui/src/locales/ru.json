@@ -434,6 +434,22 @@
       "startPrompt": "Начните поиск, введя ваш запрос ниже",
       "scrollToBottom": "К последнему сообщению",
       "clear": "Очистить",
+      "export": "Экспорт",
+      "exportFormats": {
+        "markdown": {
+          "label": "Стенограмма Markdown",
+          "description": "Вопросы и ответы в читаемом файле .md"
+        },
+        "eval": {
+          "label": "Кейсы оценки (JSON)",
+          "description": "Отвеченные вопросы как test_cases для скрипта оценки RAG"
+        }
+      },
+      "exportDone": "Загружен файл {{fileName}}",
+      "exportEvalDone": "Кейсов оценки загружено в {{fileName}}: {{count}}",
+      "exportEvalDoneSkipped": "Кейсов оценки загружено в {{fileName}}: {{count}}; пропущено вопросов без полного ответа LLM: {{skipped}}",
+      "exportEvalEmpty": "Ни на один вопрос ещё нет полного ответа LLM, поэтому экспортировать кейсы оценки нечего",
+      "exportFailed": "Не удалось экспортировать диалог",
       "send": "Отправить",
       "stop": "Остановить",
       "userTerminated": "Прервано пользователем — ответ может быть неполным",

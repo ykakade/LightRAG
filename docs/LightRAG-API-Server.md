@@ -347,6 +347,15 @@ Hiding the admin UI from query users is a UX split, **not** a security boundary:
 
 > **`WHITELIST_PATHS` is written without the prefix.** Its entries are internal route paths, exactly as the routes are declared. The mount prefix is removed before matching, in both forwarding styles, so with `LIGHTRAG_API_PREFIX=/site01` the shipped default `WHITELIST_PATHS=/health,/api/*` is already correct and exempts `/site01/health` as the browser sees it. Writing the browser-visible form (`WHITELIST_PATHS=/site01/health`) matches nothing and makes those paths require authentication.
 
+### Exporting a Retrieval Conversation
+
+The **Export** button next to **Clear** in the query composer downloads the current conversation. It is disabled while a query runs and when the conversation is empty. Everything happens in the browser; nothing is sent to the server.
+
+- **Markdown transcript** (both `/webui` and `/workspace`): `lightrag-conversation-<YYYYMMDD-HHMMSS>.md`, one section per question with the query mode, response time, the model's reasoning (collapsed) and the answer. A failed, stopped, unanswered or non-LLM reply (context-only or prompt-only debug output, the fixed no-context reply) is kept and labelled.
+- **Evaluation cases (JSON)** (`/webui` only): `lightrag-eval-cases-<YYYYMMDD-HHMMSS>.json`, in the dataset format `lightrag/evaluation/eval_rag_quality.py` reads. Each question that got a complete LLM answer becomes one test case: `question` (without a `/mode` prefix), `ground_truth` (the answer without its reasoning and its `### References` section), `case_id` (`webui-001`, ...) and `project` (`lightrag_webui`). The documents listed in the References section become `expected_sources`, which the evaluation's source-coverage check compares with the `file_path` of the references a later run retrieves. Failed, stopped, empty and non-LLM replies are skipped, and a question asked more than once keeps its last answer; the download notice reports how many questions were skipped. When no question qualifies, nothing is downloaded.
+
+The evaluation export turns answers you have checked by hand into a regression set: review `ground_truth` and `expected_sources` (the LLM chose the cited titles), then run `python lightrag/evaluation/eval_rag_quality.py --dataset <file>` after changing models, prompts or retrieval settings. Answers saved before the query mode was recorded on each message export without a mode.
+
 ### Launching LightRAG Server with Docker
 
 Using Docker Compose is the most convenient way to deploy and run the LightRAG Server.

@@ -347,6 +347,15 @@ lightrag-server --port 9621
 
 > **`WHITELIST_PATHS` 不带前缀书写。** 它的条目是内部路由路径，与路由声明时完全一致。匹配前会先剥离挂载前缀，两种转发方式下都是如此。因此在 `LIGHTRAG_API_PREFIX=/site01` 下，出厂默认的 `WHITELIST_PATHS=/health,/api/*` 本身就是正确的，会豁免浏览器所见的 `/site01/health`。若按浏览器可见形式书写（`WHITELIST_PATHS=/site01/health`），则匹配不到任何路径，反而会让这些路径要求认证。
 
+### 导出检索对话
+
+查询输入框中 **Clear** 旁边的 **Export** 按钮会下载当前对话。查询进行中或对话为空时该按钮不可用。导出完全在浏览器中完成，不会向服务器发送任何内容。
+
+- **Markdown 对话记录**（`/webui` 和 `/workspace` 均可用）：`lightrag-conversation-<YYYYMMDD-HHMMSS>.md`，每个问题一节，包含查询模式、响应时间、模型的推理过程（折叠）和回答。失败、被停止、无回答或非 LLM 生成的回复（仅上下文或仅提示词的调试输出、固定的无上下文回复）也会保留并加以标注。
+- **评估用例（JSON）**（仅 `/webui`）：`lightrag-eval-cases-<YYYYMMDD-HHMMSS>.json`，格式即 `lightrag/evaluation/eval_rag_quality.py` 读取的数据集格式。每个得到完整 LLM 回答的问题生成一个测试用例：`question`（去掉 `/mode` 前缀）、`ground_truth`（去掉推理过程和 `### References` 部分的回答）、`case_id`（`webui-001`……）和 `project`（`lightrag_webui`）。References 中列出的文档成为 `expected_sources`，评估的来源覆盖检查会将其与之后运行检索到的引用的 `file_path` 对比。失败、被停止、为空和非 LLM 生成的回复会被跳过；同一问题问了多次时保留最后一次回答；下载提示会说明跳过了多少个问题。没有符合条件的问题时不会下载任何文件。
+
+评估导出可以把人工核对过的回答变成回归测试集：先检查 `ground_truth` 和 `expected_sources`（引用标题由 LLM 选出），然后在更换模型、提示词或检索设置后运行 `python lightrag/evaluation/eval_rag_quality.py --dataset <file>`。在每条消息记录查询模式之前保存的回答，导出时不带模式。
+
 ### 使用 Docker 启动 LightRAG 服务器
 
 使用 Docker Compose 是部署和运行 LightRAG Server 最便捷的方式。

@@ -434,6 +434,22 @@
       "startPrompt": "Démarrez une récupération en tapant votre requête ci-dessous",
       "scrollToBottom": "Aller au dernier message",
       "clear": "Effacer",
+      "export": "Exporter",
+      "exportFormats": {
+        "markdown": {
+          "label": "Transcription Markdown",
+          "description": "Questions et réponses dans un fichier .md lisible"
+        },
+        "eval": {
+          "label": "Cas d'évaluation (JSON)",
+          "description": "Questions répondues sous forme de test_cases pour le script d'évaluation RAG"
+        }
+      },
+      "exportDone": "{{fileName}} téléchargé",
+      "exportEvalDone": "{{count}} cas d'évaluation téléchargé(s) dans {{fileName}}",
+      "exportEvalDoneSkipped": "{{count}} cas d'évaluation téléchargé(s) dans {{fileName}} ; {{skipped}} question(s) sans réponse LLM complète ignorée(s)",
+      "exportEvalEmpty": "Aucune question n'a encore de réponse LLM complète : rien à exporter comme cas d'évaluation",
+      "exportFailed": "Impossible d'exporter la conversation",
       "send": "Envoyer",
       "stop": "Arrêter",
       "userTerminated": "Interrompu par l'utilisateur — la réponse peut être incomplète",

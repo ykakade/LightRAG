@@ -434,6 +434,22 @@
       "startPrompt": "아래에 질문을 입력하여 검색을 시작하세요",
       "scrollToBottom": "최신 메시지로 이동",
       "clear": "지우기",
+      "export": "내보내기",
+      "exportFormats": {
+        "markdown": {
+          "label": "Markdown 대화 기록",
+          "description": "질문과 답변을 읽기 쉬운 .md 파일로 저장"
+        },
+        "eval": {
+          "label": "평가 케이스(JSON)",
+          "description": "답변된 질문을 RAG 평가 스크립트의 test_cases로 저장"
+        }
+      },
+      "exportDone": "{{fileName}}을(를) 다운로드했습니다",
+      "exportEvalDone": "평가 케이스 {{count}}개를 {{fileName}}(으)로 다운로드했습니다",
+      "exportEvalDoneSkipped": "평가 케이스 {{count}}개를 {{fileName}}(으)로 다운로드했습니다. 완전한 LLM 답변이 없는 질문 {{skipped}}개는 건너뛰었습니다",
+      "exportEvalEmpty": "아직 완전한 LLM 답변이 있는 질문이 없어 평가 케이스로 내보낼 수 없습니다",
+      "exportFailed": "대화를 내보낼 수 없습니다",
       "send": "전송",
       "stop": "중지",
       "userTerminated": "사용자가 중단했습니다. 응답이 불완전할 수 있습니다",

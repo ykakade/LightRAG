@@ -434,6 +434,22 @@
       "startPrompt": "輸入查詢開始檢索",
       "scrollToBottom": "回到最新訊息",
       "clear": "清空",
+      "export": "匯出",
+      "exportFormats": {
+        "markdown": {
+          "label": "Markdown 對話記錄",
+          "description": "以可讀的 .md 檔案儲存問題和回答"
+        },
+        "eval": {
+          "label": "評估案例（JSON）",
+          "description": "將已回答的問題匯出為 RAG 評估腳本的 test_cases"
+        }
+      },
+      "exportDone": "已下載 {{fileName}}",
+      "exportEvalDone": "已將 {{count}} 個評估案例下載到 {{fileName}}",
+      "exportEvalDoneSkipped": "已將 {{count}} 個評估案例下載到 {{fileName}}；略過了 {{skipped}} 個沒有完整 LLM 回答的問題",
+      "exportEvalEmpty": "尚無任何問題得到完整的 LLM 回答，無法匯出評估案例",
+      "exportFailed": "無法匯出對話",
       "send": "送出",
       "stop": "停止",
       "userTerminated": "使用者已終止，回應內容可能不完整",

@@ -325,6 +325,7 @@ export function useQuerySession({
       // knows a query found no context and got the canned reply instead of an
       // LLM call. Older servers report nothing and the prediction stands.
       let llmGenerated = producesAiGeneratedOutput(snapshot)
+      assistantMessage.queryMode = snapshot.mode
 
       // Start the live response timer.
       responseStartRef.current = Date.now()

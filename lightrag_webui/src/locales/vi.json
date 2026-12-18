@@ -434,6 +434,22 @@
       "startPrompt": "Bắt đầu truy xuất bằng cách nhập truy vấn của bạn bên dưới",
       "scrollToBottom": "Cuộn đến tin nhắn mới nhất",
       "clear": "Xóa",
+      "export": "Xuất",
+      "exportFormats": {
+        "markdown": {
+          "label": "Bản ghi Markdown",
+          "description": "Câu hỏi và câu trả lời dưới dạng tệp .md dễ đọc"
+        },
+        "eval": {
+          "label": "Ca đánh giá (JSON)",
+          "description": "Các câu hỏi đã được trả lời dưới dạng test_cases cho script đánh giá RAG"
+        }
+      },
+      "exportDone": "Đã tải xuống {{fileName}}",
+      "exportEvalDone": "Đã tải {{count}} ca đánh giá xuống {{fileName}}",
+      "exportEvalDoneSkipped": "Đã tải {{count}} ca đánh giá xuống {{fileName}}; bỏ qua {{skipped}} câu hỏi không có câu trả lời LLM hoàn chỉnh",
+      "exportEvalEmpty": "Chưa có câu hỏi nào có câu trả lời LLM hoàn chỉnh nên không có ca đánh giá để xuất",
+      "exportFailed": "Không thể xuất cuộc trò chuyện",
       "send": "Gửi",
       "stop": "Dừng",
       "userTerminated": "Người dùng đã dừng — phản hồi có thể chưa hoàn chỉnh",

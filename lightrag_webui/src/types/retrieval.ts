@@ -7,7 +7,7 @@
  * rendering component. `ChatMessage` re-exports it for compatibility.
  */
 
-import type { Message } from '@/api/lightrag'
+import type { Message, QueryMode } from '@/api/lightrag'
 
 export type MessageWithError = Message & {
   id: string // Unique identifier for stable React keys
@@ -23,6 +23,12 @@ export type MessageWithError = Message & {
    * conversation keeps the distinction.
    */
   aiGenerated?: boolean
+  /**
+   * The query mode this answer was produced with (the settings mode, or the
+   * `/mode` prefix override). Assistant messages only; absent on answers
+   * saved before the field existed. Read by the conversation export.
+   */
+  queryMode?: QueryMode
   isAborted?: boolean // Flag to indicate the user terminated this query (response may be incomplete)
   /**
    * Indicates if the mermaid diagram in this message has been rendered.

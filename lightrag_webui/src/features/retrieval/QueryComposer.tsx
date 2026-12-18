@@ -13,7 +13,16 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger
 } from '@/components/ui/AlertDialog'
-import { CircleAlertIcon, EraserIcon, SendIcon, SquareIcon, XIcon } from 'lucide-react'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/Popover'
+import {
+  CircleAlertIcon,
+  DownloadIcon,
+  EraserIcon,
+  SendIcon,
+  SquareIcon,
+  XIcon
+} from 'lucide-react'
+import type { ConversationExportFormat } from '@/features/retrieval/exportConversation'
 import { useTranslation } from 'react-i18next'
 import { isImeComposing } from '@/lib/utils'
 
@@ -29,6 +38,10 @@ import { isImeComposing } from '@/lib/utils'
  * runs only after the user confirms. Pass `hasMessages={false}` when the
  * conversation is empty to clear without asking; it defaults to `true`, so a
  * caller that does not pass it keeps the confirmation.
+ *
+ * Export is optional: pass `onExport` and the formats the page offers, and an
+ * Export menu appears next to Clear. It is disabled while a query runs (the
+ * answer is not final yet) and when there is nothing to export.
  */
 export interface QueryComposerProps {
   isLoading: boolean
@@ -39,6 +52,10 @@ export interface QueryComposerProps {
   onClear: () => void
   /** Whether there is anything to lose; when false, Clear runs without asking. */
   hasMessages?: boolean
+  /** Formats offered in the Export menu, in display order. */
+  exportFormats?: readonly ConversationExportFormat[]
+  /** Called with the chosen format; the menu is hidden when omitted. */
+  onExport?: (format: ConversationExportFormat) => void
 }
 
 export default function QueryComposer({
@@ -47,9 +64,12 @@ export default function QueryComposer({
   onSend,
   onStop,
   onClear,
-  hasMessages = true
+  hasMessages = true,
+  exportFormats = ['markdown'],
+  onExport
 }: QueryComposerProps) {
   const { t } = useTranslation()
+  const [exportMenuOpen, setExportMenuOpen] = useState(false)
   const [inputValue, setInputValue] = useState('')
   const [inputError, setInputError] = useState('')
   const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement>(null)
@@ -289,6 +309,46 @@ export default function QueryComposer({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+      {onExport && exportFormats.length > 0 && (
+        <Popover open={exportMenuOpen} onOpenChange={setExportMenuOpen}>
+          <PopoverTrigger asChild>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={isLoading || !hasMessages}
+              size="sm"
+              className="min-h-11"
+              aria-haspopup="menu"
+            >
+              <DownloadIcon />
+              {t('retrievePanel.retrieval.export')}
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent align="start" side="top" className="w-72 p-1">
+            <div role="menu" aria-label={t('retrievePanel.retrieval.export')}>
+              {exportFormats.map((format) => (
+                <button
+                  key={format}
+                  type="button"
+                  role="menuitem"
+                  className="hover:bg-accent focus-visible:bg-accent flex w-full flex-col items-start gap-0.5 rounded-sm px-3 py-2 text-left text-sm focus-visible:outline-none"
+                  onClick={() => {
+                    setExportMenuOpen(false)
+                    onExport(format)
+                  }}
+                >
+                  <span className="font-medium">
+                    {t(`retrievePanel.retrieval.exportFormats.${format}.label`)}
+                  </span>
+                  <span className="text-muted-foreground text-xs">
+                    {t(`retrievePanel.retrieval.exportFormats.${format}.description`)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </PopoverContent>
+        </Popover>
+      )}
       <div className="relative flex-1">
         <label htmlFor="query-input" className="sr-only">
           {t('retrievePanel.retrieval.placeholder')}

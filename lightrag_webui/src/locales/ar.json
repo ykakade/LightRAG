@@ -434,6 +434,22 @@
       "startPrompt": "ابدأ الاسترجاع بكتابة استفسارك أدناه",
       "scrollToBottom": "الانتقال إلى أحدث رسالة",
       "clear": "مسح",
+      "export": "تصدير",
+      "exportFormats": {
+        "markdown": {
+          "label": "نص المحادثة بصيغة Markdown",
+          "description": "الأسئلة والإجابات في ملف .md قابل للقراءة"
+        },
+        "eval": {
+          "label": "حالات التقييم (JSON)",
+          "description": "الأسئلة المُجاب عنها بصيغة test_cases لسكربت تقييم RAG"
+        }
+      },
+      "exportDone": "تم تنزيل {{fileName}}",
+      "exportEvalDone": "تم تنزيل {{count}} من حالات التقييم إلى {{fileName}}",
+      "exportEvalDoneSkipped": "تم تنزيل {{count}} من حالات التقييم إلى {{fileName}}؛ وتم تخطي {{skipped}} من الأسئلة دون إجابة LLM كاملة",
+      "exportEvalEmpty": "لا يوجد سؤال بإجابة LLM كاملة بعد، لذا لا توجد حالات تقييم للتصدير",
+      "exportFailed": "تعذّر تصدير المحادثة",
       "send": "إرسال",
       "stop": "إيقاف",
       "userTerminated": "أوقف المستخدم العملية — قد تكون الإجابة غير مكتملة",

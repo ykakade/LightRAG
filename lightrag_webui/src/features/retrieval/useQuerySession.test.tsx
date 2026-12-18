@@ -142,6 +142,9 @@ describe('query error persistence', () => {
       expect(screen.queryAllByRole('alert')).toHaveLength(0)
       expect(persistedAssistant().isError === true).toBe(false)
       expect(persistedAssistant().content).toBe(ANSWER)
+      // The export labels each answer with the mode it ran in; 'bypass' is
+      // not the settings default, so a missing field cannot pass for it.
+      expect(persistedAssistant().queryMode).toBe('bypass')
 
       view.unmount()
       querySpy?.mockRestore()

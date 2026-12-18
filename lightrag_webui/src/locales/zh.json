@@ -434,6 +434,22 @@
       "startPrompt": "输入查询开始检索",
       "scrollToBottom": "回到最新消息",
       "clear": "清空",
+      "export": "导出",
+      "exportFormats": {
+        "markdown": {
+          "label": "Markdown 对话记录",
+          "description": "以可读的 .md 文件保存问题和回答"
+        },
+        "eval": {
+          "label": "评估用例（JSON）",
+          "description": "将已回答的问题导出为 RAG 评估脚本的 test_cases"
+        }
+      },
+      "exportDone": "已下载 {{fileName}}",
+      "exportEvalDone": "已将 {{count}} 个评估用例下载到 {{fileName}}",
+      "exportEvalDoneSkipped": "已将 {{count}} 个评估用例下载到 {{fileName}}；跳过了 {{skipped}} 个没有完整 LLM 回答的问题",
+      "exportEvalEmpty": "还没有任何问题得到完整的 LLM 回答，无法导出评估用例",
+      "exportFailed": "无法导出对话",
       "send": "发送",
       "stop": "停止",
       "userTerminated": "用户已终止，返回内容可能不完整",

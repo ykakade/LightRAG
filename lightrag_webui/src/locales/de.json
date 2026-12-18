@@ -434,6 +434,22 @@
       "startPrompt": "Starten Sie eine Abfrage, indem Sie Ihre Frage unten eingeben",
       "scrollToBottom": "Zur neuesten Nachricht",
       "clear": "Löschen",
+      "export": "Exportieren",
+      "exportFormats": {
+        "markdown": {
+          "label": "Markdown-Protokoll",
+          "description": "Fragen und Antworten als lesbare .md-Datei"
+        },
+        "eval": {
+          "label": "Evaluationsfälle (JSON)",
+          "description": "Beantwortete Fragen als test_cases für das RAG-Evaluationsskript"
+        }
+      },
+      "exportDone": "{{fileName}} heruntergeladen",
+      "exportEvalDone": "{{count}} Evaluationsfall/-fälle nach {{fileName}} heruntergeladen",
+      "exportEvalDoneSkipped": "{{count}} Evaluationsfall/-fälle nach {{fileName}} heruntergeladen; {{skipped}} Frage(n) ohne vollständige LLM-Antwort übersprungen",
+      "exportEvalEmpty": "Noch keine Frage hat eine vollständige LLM-Antwort, daher gibt es keine Evaluationsfälle zu exportieren",
+      "exportFailed": "Die Unterhaltung konnte nicht exportiert werden",
       "send": "Senden",
       "stop": "Stopp",
       "userTerminated": "Vom Benutzer abgebrochen — die Antwort ist möglicherweise unvollständig",

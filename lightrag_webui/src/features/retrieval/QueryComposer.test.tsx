@@ -466,7 +466,7 @@ describe('query composer clear confirmation', () => {
     expect(screen.queryAllByRole('alertdialog')).toHaveLength(0)
   })
 
-  test('every interface language ships the clear confirmation and conversation strings', () => {
+  test('every interface language ships the clear, export and conversation strings', () => {
     const localesDir = join(import.meta.dir, '..', '..', 'locales')
     const files = readdirSync(localesDir).filter((name) => name.endsWith('.json'))
     expect(files.length).toBeGreaterThan(1)
@@ -476,16 +476,73 @@ describe('query composer clear confirmation', () => {
       'clearConfirmDescription',
       'clearConfirmCancel',
       'clearConfirmButton',
-      'conversationLabel'
+      'conversationLabel',
+      // The menu builds these keys at run time, out of the static key scan.
+      'exportFormats.markdown.label',
+      'exportFormats.markdown.description',
+      'exportFormats.eval.label',
+      'exportFormats.eval.description'
     ] as const
 
     const missing = files.flatMap((name) => {
       const bundle = JSON.parse(readFileSync(join(localesDir, name), 'utf-8'))
       const panel = bundle?.retrievePanel?.retrieval
       return keys
-        .filter((key) => typeof panel?.[key] !== 'string' || panel[key].trim().length === 0)
+        .filter((key) => {
+          const value = key.split('.').reduce((node, part) => node?.[part], panel)
+          return typeof value !== 'string' || value.trim().length === 0
+        })
         .map((key) => `${name}:${key}`)
     })
     expect(missing).toEqual([])
+  })
+})
+
+describe('query composer export menu', () => {
+  const strings = en.retrievePanel.retrieval
+
+  const renderWithExport = (props: { hasMessages?: boolean; isLoading?: boolean }, exported: string[]) =>
+    renderWithProviders(
+      <QueryComposer
+        isLoading={props.isLoading ?? false}
+        stopDisabled={false}
+        onSend={onSend}
+        onStop={() => {}}
+        onClear={() => {}}
+        hasMessages={props.hasMessages ?? true}
+        exportFormats={['markdown', 'eval']}
+        onExport={(format) => exported.push(format)}
+      />
+    )
+
+  test('offers the given formats and reports the one picked', async () => {
+    const user = userEvent.setup()
+    const exported: string[] = []
+    renderWithExport({}, exported)
+
+    await user.click(screen.getByRole('button', { name: strings.export }))
+    const items = screen.getAllByRole('menuitem').map((item) => item.textContent)
+    expect(items).toEqual([
+      strings.exportFormats.markdown.label + strings.exportFormats.markdown.description,
+      strings.exportFormats.eval.label + strings.exportFormats.eval.description
+    ])
+
+    await user.click(screen.getAllByRole('menuitem')[1])
+    expect(exported).toEqual(['eval'])
+    // The menu closes after a pick.
+    expect(screen.queryAllByRole('menuitem')).toHaveLength(0)
+  })
+
+  test('is disabled with nothing to export or while a query runs, and absent without a handler', () => {
+    renderWithExport({ hasMessages: false }, [])
+    expect(screen.getByRole('button', { name: strings.export }).hasAttribute('disabled')).toBe(true)
+    cleanup()
+
+    renderWithExport({ isLoading: true }, [])
+    expect(screen.getByRole('button', { name: strings.export }).hasAttribute('disabled')).toBe(true)
+    cleanup()
+
+    renderComposer()
+    expect(screen.queryAllByRole('button', { name: strings.export })).toHaveLength(0)
   })
 })

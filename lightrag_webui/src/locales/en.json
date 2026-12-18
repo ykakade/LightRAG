@@ -434,6 +434,22 @@
       "startPrompt": "Start a retrieval by typing your query below",
       "scrollToBottom": "Scroll to latest",
       "clear": "Clear",
+      "export": "Export",
+      "exportFormats": {
+        "markdown": {
+          "label": "Markdown transcript",
+          "description": "Questions and answers as a readable .md file"
+        },
+        "eval": {
+          "label": "Evaluation cases (JSON)",
+          "description": "Answered questions as test_cases for the RAG evaluation script"
+        }
+      },
+      "exportDone": "Downloaded {{fileName}}",
+      "exportEvalDone": "Downloaded {{count}} evaluation case(s) to {{fileName}}",
+      "exportEvalDoneSkipped": "Downloaded {{count}} evaluation case(s) to {{fileName}}; skipped {{skipped}} question(s) without a complete LLM answer",
+      "exportEvalEmpty": "No question has a complete LLM answer yet, so there is nothing to export as an evaluation case",
+      "exportFailed": "Could not export the conversation",
       "send": "Send",
       "stop": "Stop",
       "userTerminated": "User terminated — response may be incomplete",

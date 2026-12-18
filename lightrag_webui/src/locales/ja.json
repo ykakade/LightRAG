@@ -434,6 +434,22 @@
       "startPrompt": "下にクエリを入力して検索を開始",
       "scrollToBottom": "最新のメッセージへ",
       "clear": "クリア",
+      "export": "エクスポート",
+      "exportFormats": {
+        "markdown": {
+          "label": "Markdown 会話記録",
+          "description": "質問と回答を読みやすい .md ファイルとして保存"
+        },
+        "eval": {
+          "label": "評価ケース（JSON）",
+          "description": "回答済みの質問を RAG 評価スクリプトの test_cases として保存"
+        }
+      },
+      "exportDone": "{{fileName}} をダウンロードしました",
+      "exportEvalDone": "{{count}} 件の評価ケースを {{fileName}} にダウンロードしました",
+      "exportEvalDoneSkipped": "{{count}} 件の評価ケースを {{fileName}} にダウンロードしました。完全な LLM 回答のない質問 {{skipped}} 件はスキップしました",
+      "exportEvalEmpty": "完全な LLM 回答のある質問がまだないため、評価ケースとしてエクスポートできません",
+      "exportFailed": "会話をエクスポートできませんでした",
       "send": "送信",
       "stop": "停止",
       "userTerminated": "ユーザーが中断しました。応答が不完全な可能性があります",

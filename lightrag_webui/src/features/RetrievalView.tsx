@@ -6,8 +6,12 @@ import QuerySettings from '@/components/retrieval/QuerySettings'
 import MessageList from '@/features/retrieval/MessageList'
 import QueryComposer from '@/features/retrieval/QueryComposer'
 import { useQuerySession } from '@/features/retrieval/useQuerySession'
+import { runConversationExport } from '@/features/retrieval/runConversationExport'
+import type { ConversationExportFormat } from '@/features/retrieval/exportConversation'
 import { useTranslation } from 'react-i18next'
 import { prepareQueryInput, SUPPORTED_QUERY_MODES } from '@/features/retrieval/queryInput'
+
+const ADMIN_EXPORT_FORMATS: readonly ConversationExportFormat[] = ['markdown', 'eval']
 
 /**
  * The ADMIN query page: composes the shared query session, message list and
@@ -59,6 +63,13 @@ export default function RetrievalView() {
     [getQuerySettingsSnapshot, session, t]
   )
 
+  // The admin page also offers the evaluation dataset: it is where queries
+  // are tuned, and a checked answer is a regression case for the eval script.
+  const handleExport = useCallback(
+    (format: ConversationExportFormat) => runConversationExport(format, session.messages, t),
+    [session.messages, t]
+  )
+
   // Match DocumentManager's 24px content padding plus its 8px inner-card
   // margin. The resulting 32px clearance also stays above StatusIndicator.
   return (
@@ -82,6 +93,8 @@ export default function RetrievalView() {
           onStop={session.handleStop}
           onClear={session.clearMessages}
           hasMessages={session.messages.length > 0}
+          onExport={handleExport}
+          exportFormats={ADMIN_EXPORT_FORMATS}
         />
       </div>
       <QuerySettings />

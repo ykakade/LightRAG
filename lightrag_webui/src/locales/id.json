@@ -434,6 +434,22 @@
       "startPrompt": "Mulai retrieval dengan mengetik query Anda di bawah",
       "scrollToBottom": "Gulir ke terbaru",
       "clear": "Bersihkan",
+      "export": "Ekspor",
+      "exportFormats": {
+        "markdown": {
+          "label": "Transkrip Markdown",
+          "description": "Pertanyaan dan jawaban sebagai file .md yang mudah dibaca"
+        },
+        "eval": {
+          "label": "Kasus evaluasi (JSON)",
+          "description": "Pertanyaan yang sudah dijawab sebagai test_cases untuk skrip evaluasi RAG"
+        }
+      },
+      "exportDone": "{{fileName}} telah diunduh",
+      "exportEvalDone": "{{count}} kasus evaluasi diunduh ke {{fileName}}",
+      "exportEvalDoneSkipped": "{{count}} kasus evaluasi diunduh ke {{fileName}}; {{skipped}} pertanyaan tanpa jawaban LLM lengkap dilewati",
+      "exportEvalEmpty": "Belum ada pertanyaan dengan jawaban LLM lengkap, jadi tidak ada kasus evaluasi untuk diekspor",
+      "exportFailed": "Tidak dapat mengekspor percakapan",
       "send": "Kirim",
       "stop": "Hentikan",
       "userTerminated": "Dihentikan pengguna — respons mungkin tidak lengkap",
