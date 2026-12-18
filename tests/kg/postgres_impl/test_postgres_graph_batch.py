@@ -6,8 +6,10 @@ run in a single transaction; ``remove_nodes`` runs all chunks in ONE
 transaction (all-or-nothing); ``remove_edges`` runs one transaction per chunk.
 """
 
-import pytest
+import json
 from unittest.mock import AsyncMock
+
+import pytest
 
 from lightrag.kg.postgres_impl import PGGraphStorage
 
@@ -211,17 +213,35 @@ async def test_remove_nodes_empty_noop():
 
 
 @pytest.mark.asyncio
-async def test_remove_edges_one_transaction_per_chunk():
-    storage, cap = make_graph_storage(max_delete_records=2)
-    edges = [(f"s{i}", f"t{i}") for i in range(5)]
+@pytest.mark.parametrize(
+    "record_cap, byte_cap, sizes",
+    [(2, 0, [2, 2, 1]), (0, 70, [1, 2, 2]), (0, 1, [1] * 5)],
+)
+async def test_remove_edges_one_transaction_per_chunk(record_cap, byte_cap, sizes):
+    storage, cap = make_graph_storage(
+        max_delete_records=record_cap, max_upsert_payload=byte_cap
+    )
+    edges = [
+        ('雪雪雪雪雪"$$', "a\\b\x00"),
+        ("a", "b"),
+        ("b", "a"),
+        ("a", "b"),
+        ("x", "y"),
+    ]
 
     await storage.remove_edges(edges)
 
-    # 5 edges / cap 2 => 3 chunks, each its own transaction.
-    assert cap.run_count == 3
-    assert cap.tx_count == 3
-    # One DELETE r statement per edge.
-    assert _sql_count(cap, "DELETE r") == 5
+    assert cap.run_count == cap.tx_count == len(cap.calls) == len(sizes)
+    assert len({call["sql"] for call in cap.calls}) == 1
+    sql = cap.calls[0]["sql"]
+    assert "UNWIND $pairs" in sql and "$1::agtype" in sql
+    assert "MATCH (a)-[r]-(b)" in sql and "WITH DISTINCT r" in sql
+    assert "DELETE r" in sql and "雪" not in sql
+    batches = [json.loads(call["args"][0])["pairs"] for call in cap.calls]
+    assert [len(batch) for batch in batches] == sizes
+    assert [pair for batch in batches for pair in batch] == [
+        {"src": src, "tgt": tgt.rstrip("\x00")} for src, tgt in edges
+    ]
 
 
 @pytest.mark.asyncio

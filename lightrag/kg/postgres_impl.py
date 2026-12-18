@@ -8413,7 +8413,7 @@ class PGGraphStorage(BaseGraphStorage):
         Normalize node ID to ensure special characters are properly handled in Cypher queries.
 
         Used by write paths that still embed entity IDs in Cypher strings
-        (delete_node, remove_nodes, remove_edges).  The upsert paths now use
+        (delete_node, remove_nodes).  The upsert paths now use
         parameterized Cypher instead.
 
         Within a Cypher double-quoted string the only recognised escape
@@ -9550,49 +9550,57 @@ class PGGraphStorage(BaseGraphStorage):
     async def remove_edges(self, edges: list[tuple[str, str]]) -> None:
         """Remove multiple edges from the graph.
 
-        Endpoint ids are inlined into Cypher, so the edge list is chunked by the
-        delete record cap and the payload-byte budget. Each chunk runs in one
-        transaction (the old path opened one transaction per edge), bounding both
-        the Cypher text and the transaction duration per chunk.
-
-        Args:
-            edges (list[tuple[str, str]]): A list of edges to remove, where each edge is a tuple of (source_node_id, target_node_id).
+        Each bounded chunk runs as one parameterized Cypher statement in
+        its own transaction, preserving the per-chunk retry boundary.
         """
         if not edges:
             return
-        normalized = [
-            (self._normalize_node_id(src), self._normalize_node_id(tgt))
+
+        # Keep endpoints paired through UNWIND. Repeated or reversed pairs
+        # can match the same relationship, so delete each physical edge once.
+        cypher = """UNWIND $pairs AS pair
+                    WITH pair.src AS src, pair.tgt AS tgt
+                    MATCH (a:base {entity_id: src})
+                    MATCH (b:base {entity_id: tgt})
+                    MATCH (a)-[r]-(b)
+                    WITH DISTINCT r
+                    DELETE r"""
+        sql = (
+            f"SELECT * FROM cypher({_dollar_quote(self.graph_name)}::name, "
+            f"{_dollar_quote(cypher)}::cstring, $1::agtype) AS (r agtype)"
+        )
+        # Preserve NUL stripping but leave quoting to JSON. Serialize once
+        # so the budget includes UTF-8 and escapes exactly as sent to AGE.
+        pairs = [
+            json.dumps(
+                {"src": src.replace("\x00", ""), "tgt": tgt.replace("\x00", "")},
+                ensure_ascii=False,
+            )
             for src, tgt in edges
         ]
+        # _chunk_by_budget accounts for the array brackets and separators.
+        budget = self._max_upsert_payload_bytes
+        if budget > 0:
+            budget = max(1, budget - len('{"pairs":}'))
         batches = _chunk_by_budget(
-            normalized,
-            lambda pair: (
-                len(pair[0].encode("utf-8")) + len(pair[1].encode("utf-8")) + 8
-            ),
-            self._max_upsert_payload_bytes,
+            pairs,
+            lambda pair: len(pair.encode("utf-8")),
+            budget,
             self._max_delete_records_per_batch,
         )
         if len(batches) > 1:
             logger.info(
                 f"[{self.workspace}] {self.namespace} edges: edge removal split "
-                f"into {len(batches)} chunks for {len(normalized)} edges"
+                f"into {len(batches)} chunks for {len(edges)} edges"
             )
         for chunk, _estimated_bytes in batches:
-            # Build Cypher with dynamic dollar-quoting to handle entity_id containing $ sequences
-            queries: list[str] = []
-            for src_label, tgt_label in chunk:
-                cypher_query = f"""MATCH (a:base {{entity_id: "{src_label}"}})-[r]-(b:base {{entity_id: "{tgt_label}"}})
-                         DELETE r"""
-                queries.append(
-                    f"SELECT * FROM cypher({_dollar_quote(self.graph_name)}, {_dollar_quote(cypher_query)}) AS (r agtype)"
-                )
+            params = '{"pairs":[' + ",".join(chunk) + "]}"
 
             async def _operation(
-                connection: asyncpg.Connection, _queries: list[str] = queries
+                connection: asyncpg.Connection, _params: str = params
             ) -> None:
                 async with connection.transaction():
-                    for query in _queries:
-                        await connection.execute(query)
+                    await connection.execute(sql, _params)
 
             try:
                 await self.db._run_with_retry(

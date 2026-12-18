@@ -132,6 +132,17 @@ async def test_initialize_and_round_trip_for_workspace(kind):
 
         assert sorted(await storage.get_all_labels()) == ["A", "B"]
         assert await storage.has_edge("A", "B")
+
+        # A and C occur in the request but their edge must survive.
+        await storage.upsert_node("C", {"entity_id": "C", "entity_type": "t"})
+        await storage.upsert_edge("B", "C", {"weight": 1.0})
+        await storage.upsert_edge("A", "C", {"weight": 1.0})
+        await storage.remove_edges(
+            [("A", "B"), ("B", "A"), ("B", "C"), ("A", "missing")]
+        )
+        assert not await storage.has_edge("A", "B")
+        assert not await storage.has_edge("B", "C")
+        assert await storage.has_edge("A", "C")
     finally:
         await _drop_graph(storage.graph_name)
         await storage.finalize()
