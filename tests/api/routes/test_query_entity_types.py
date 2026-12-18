@@ -1,6 +1,10 @@
 """``entity_types`` on /query, /query/stream and /query/data: refused with 422
 before the core is called when the mode cannot apply it, and otherwise handed
-to the core as given."""
+to the core as given.
+
+New file: the closest existing test, test_query_chunk_order.py, covers one
+route's response shape. These cases cover request validation on all three
+routes, which no route test parametrizes over."""
 
 import sys
 from types import SimpleNamespace

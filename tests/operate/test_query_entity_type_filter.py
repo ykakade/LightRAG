@@ -4,6 +4,13 @@ storages, queried through ``aquery_data`` and ``aquery_llm`` with a stub LLM.
 Every embedding is the same vector, so every entity and relation clears the
 cosine threshold equally and the vector search order says nothing about type:
 only the filter can explain which types come back.
+
+New file because no existing test could take these cases.
+test_query_doc_filter.py drives its filter through mocked storages, and the
+filter here is a graph property, so mocks would only restate the
+implementation. The other tests in tests/operate stop at context building,
+not at retrieval from a real graph, and none of them reads the answer cache
+key.
 """
 
 from uuid import uuid4
