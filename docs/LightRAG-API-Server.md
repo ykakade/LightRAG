@@ -319,7 +319,7 @@ During startup, configurations in the `.env` file can be overridden by command-l
 - `--input-dir`: Directory for uploaded files (default: ./inputs)
 - `--workspace`: Workspace name, used to logically isolate data between multiple LightRAG instances (default: empty)
 - `--api-prefix`: Reverse-proxy path prefix exposed to browsers, also configurable with `LIGHTRAG_API_PREFIX`
-- `--rerank-binding`: Rerank provider (`null`, `cohere`, `jina`, or `aliyun`)
+- `--rerank-binding`: Rerank provider (`null`, `cohere`, `jina`, `aliyun`, or `tei`)
 
 ### Path Prefix and Multi-Site WebUI
 
@@ -1239,7 +1239,7 @@ If you deployed with the setup wizard, run `make env-storage` again and choose P
 | `--workers` | `1` | Gunicorn worker count |
 | `--llm-binding` | `ollama` | LLM binding type (`lollms`, `ollama`, `openai`, `openai-ollama`, `openai_responses`, `azure_openai`, `bedrock`, `gemini`) |
 | `--embedding-binding` | `ollama` | Embedding binding type (`lollms`, `ollama`, `openai`, `azure_openai`, `bedrock`, `jina`, `gemini`, `voyageai`) |
-| `--rerank-binding` | `null` | Rerank binding type (`null`, `cohere`, `jina`, `aliyun`) |
+| `--rerank-binding` | `null` | Rerank binding type (`null`, `cohere`, `jina`, `aliyun`, `tei`) |
 
 ### Reranking Configuration
 
@@ -1248,6 +1248,7 @@ Reranking query-recalled chunks can significantly enhance retrieval quality by r
 - **Cohere / vLLM**: Offers full API integration with Cohere AI's `v2/rerank` endpoint. As vLLM provides a Cohere-compatible reranker API, all reranker models deployed via vLLM are also supported.
 - **Jina AI**: Provides complete implementation compatibility with all Jina rerank models.
 - **Aliyun**: Features a custom implementation designed to support Aliyun's rerank API format.
+- **Hugging Face TEI**: Supports self-hosted cross-encoders (e.g. `BAAI/bge-reranker-v2-m3`) served by [Text Embeddings Inference](https://github.com/huggingface/text-embeddings-inference), with client-side batching.
 
 The rerank provider is configured via the `.env` file. Below is an example configuration for a rerank model deployed locally using vLLM:
 
@@ -1275,6 +1276,21 @@ RERANK_MODEL=qwen3-rerank
 RERANK_BINDING_HOST=https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-api/v1/reranks
 RERANK_BINDING_API_KEY=your_rerank_api_key_here
 ```
+
+**Hugging Face Text Embeddings Inference (TEI)**: TEI's `/rerank` route is not Cohere-compatible (it takes `texts`, has no `top_n`, and answers with a bare list of `{"index", "score"}`), so the `cohere` binding fails every rerank against it with HTTP 422 ("missing field texts") and queries silently fall back to unreranked chunks. Use `RERANK_BINDING=tei`. TEI serves one model per server, so `RERANK_MODEL` is optional and only names the model in logs:
+
+```
+RERANK_BINDING=tei
+RERANK_BINDING_HOST=http://localhost:8080/rerank
+# Only if TEI was started with --api-key
+# RERANK_BINDING_API_KEY=your_tei_api_key
+# Most texts per request; keep it <= the server's --max-client-batch-size (TEI default 32)
+# RERANK_TEI_BATCH_SIZE=32
+# Let TEI cut texts longer than the model's input limit instead of failing with HTTP 413
+# RERANK_TEI_TRUNCATE=true
+```
+
+TEI refuses a request with more texts than its `--max-client-batch-size` (HTTP 413), so the binding splits the candidate chunks into requests of `RERANK_TEI_BATCH_SIZE` texts, sends them concurrently, and merges the scores before `top_n` is applied. Scores are TEI's normalized (sigmoid) scores, so `MIN_RERANK_SCORE` works the same way across batches. The server refuses to start when `RERANK_TEI_BATCH_SIZE` is below 1.
 
 Reranker calls have their own concurrency and timeout controls:
 

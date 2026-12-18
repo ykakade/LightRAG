@@ -2561,7 +2561,9 @@ def create_app(args):
             cohere_rerank,
             jina_rerank,
             ali_rerank,
+            tei_rerank,
             DEFAULT_RERANK_MAX_TOKENS_PER_DOC,
+            DEFAULT_TEI_RERANK_BATCH_SIZE,
             MIN_PRACTICAL_RERANK_MAX_TOKENS,
         )
 
@@ -2570,6 +2572,7 @@ def create_app(args):
             "cohere": cohere_rerank,
             "jina": jina_rerank,
             "aliyun": ali_rerank,
+            "tei": tei_rerank,
         }
 
         # Select the appropriate rerank function based on binding
@@ -2627,6 +2630,20 @@ def create_app(args):
                     f"split each document into many tiny, low-signal chunks."
                 )
 
+        # TEI refuses a request with more texts than its --max-client-batch-size
+        # (HTTP 413), so the binding splits candidates into batches of this size.
+        tei_batch_size = DEFAULT_TEI_RERANK_BATCH_SIZE
+        tei_truncate = True
+        if args.rerank_binding == "tei":
+            tei_batch_size = get_env_value(
+                "RERANK_TEI_BATCH_SIZE", DEFAULT_TEI_RERANK_BATCH_SIZE, int
+            )
+            if tei_batch_size < 1:
+                raise ValueError(
+                    f"RERANK_TEI_BATCH_SIZE must be >= 1, got {tei_batch_size}"
+                )
+            tei_truncate = get_env_value("RERANK_TEI_TRUNCATE", True, bool)
+
         async def server_rerank_func(
             query: str, documents: list, top_n: int = None, extra_body: dict = None
         ):
@@ -2645,6 +2662,9 @@ def create_app(args):
             if args.rerank_binding == "cohere":
                 kwargs["enable_chunking"] = rerank_enable_chunking
                 kwargs["max_tokens_per_doc"] = rerank_max_tokens_per_doc
+            elif args.rerank_binding == "tei":
+                kwargs["batch_size"] = tei_batch_size
+                kwargs["truncate"] = tei_truncate
 
             return await selected_rerank_func(**kwargs, extra_body=extra_body)
 

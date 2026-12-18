@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
@@ -246,6 +247,44 @@ def aggregate_chunk_scores(
     return aggregated_results
 
 
+async def _raise_rerank_http_error(response: aiohttp.ClientResponse) -> None:
+    """Log and raise ``aiohttp.ClientResponseError`` for a non-200 rerank reply.
+
+    An HTML error page (a proxy's 502/503/504) is replaced by a short message;
+    any other body is kept as the provider's own explanation. The response
+    headers ride along so the 429 schedule can read ``Retry-After``.
+    """
+    error_text = await response.text(errors="replace")
+    content_type = response.headers.get("content-type", "").lower()
+    # The doctype is case-insensitive in HTML, and a legacy one
+    # (<!DOCTYPE HTML PUBLIC ...>) continues after "html", so the
+    # prefix is compared lowercased and without the closing ">".
+    is_html_error = (
+        error_text.strip().lower().startswith("<!doctype html")
+        or "text/html" in content_type
+    )
+    if is_html_error:
+        if response.status == 502:
+            clean_error = "Bad Gateway (502) - Rerank service temporarily unavailable. Please try again in a few minutes."
+        elif response.status == 503:
+            clean_error = "Service Unavailable (503) - Rerank service is temporarily overloaded. Please try again later."
+        elif response.status == 504:
+            clean_error = "Gateway Timeout (504) - Rerank service request timed out. Please try again."
+        else:
+            clean_error = f"HTTP {response.status} - Rerank service error. Please try again later."
+    else:
+        clean_error = error_text
+    logger.error(f"Rerank API error {response.status}: {clean_error}")
+    raise aiohttp.ClientResponseError(
+        request_info=response.request_info,
+        history=response.history,
+        status=response.status,
+        message=f"Rerank API error: {clean_error}",
+        # Retry-After, read by the 429 schedule.
+        headers=response.headers,
+    )
+
+
 # A throughput 429 is waited out within the call's rerank timeout (the shared
 # schedule in lightrag.llm._rate_limit_retry); every other transient error
 # gets three attempts.
@@ -257,7 +296,7 @@ _RERANK_RETRY = RateLimitAwareRetry(
 )
 
 
-@retry(
+_retry_transient_rerank_errors = retry(
     stop=_RERANK_RETRY.stop,
     wait=_RERANK_RETRY.wait,
     retry=retry_if_exception(is_transient_aiohttp_error),
@@ -265,6 +304,9 @@ _RERANK_RETRY = RateLimitAwareRetry(
     # so the "Error during reranking" log names the provider's message.
     reraise=True,
 )
+
+
+@_retry_transient_rerank_errors
 async def generic_rerank_api(
     query: str,
     documents: List[str],
@@ -423,35 +465,7 @@ async def generic_rerank_api(
     async with aiohttp.ClientSession(**session_kwargs) as session:
         async with session.post(base_url, headers=headers, json=payload) as response:
             if response.status != 200:
-                error_text = await response.text(errors="replace")
-                content_type = response.headers.get("content-type", "").lower()
-                # The doctype is case-insensitive in HTML, and a legacy one
-                # (<!DOCTYPE HTML PUBLIC ...>) continues after "html", so the
-                # prefix is compared lowercased and without the closing ">".
-                is_html_error = (
-                    error_text.strip().lower().startswith("<!doctype html")
-                    or "text/html" in content_type
-                )
-                if is_html_error:
-                    if response.status == 502:
-                        clean_error = "Bad Gateway (502) - Rerank service temporarily unavailable. Please try again in a few minutes."
-                    elif response.status == 503:
-                        clean_error = "Service Unavailable (503) - Rerank service is temporarily overloaded. Please try again later."
-                    elif response.status == 504:
-                        clean_error = "Gateway Timeout (504) - Rerank service request timed out. Please try again."
-                    else:
-                        clean_error = f"HTTP {response.status} - Rerank service error. Please try again later."
-                else:
-                    clean_error = error_text
-                logger.error(f"Rerank API error {response.status}: {clean_error}")
-                raise aiohttp.ClientResponseError(
-                    request_info=response.request_info,
-                    history=response.history,
-                    status=response.status,
-                    message=f"Rerank API error: {clean_error}",
-                    # Retry-After, read by the 429 schedule above.
-                    headers=response.headers,
-                )
+                await _raise_rerank_http_error(response)
 
             response_json = await response.json()
 
@@ -693,11 +707,187 @@ async def ali_rerank(
     )
 
 
+# TEI's own default for ``--max-client-batch-size``: a request with more texts
+# is refused with HTTP 413, so larger candidate lists are split client-side.
+DEFAULT_TEI_RERANK_BATCH_SIZE = 32
+
+
+@_retry_transient_rerank_errors
+async def _tei_rerank_batch(
+    session: aiohttp.ClientSession,
+    base_url: str,
+    headers: Dict[str, str],
+    payload: Dict[str, Any],
+) -> Any:
+    """POST one TEI ``/rerank`` request and return its decoded JSON body.
+
+    Retried per batch, so one throttled or reset batch does not resend the
+    batches that already succeeded.
+    """
+    async with session.post(base_url, headers=headers, json=payload) as response:
+        if response.status != 200:
+            await _raise_rerank_http_error(response)
+        return await response.json()
+
+
+async def tei_rerank(
+    query: str,
+    documents: List[str],
+    top_n: Optional[int] = None,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+    base_url: str = "http://localhost:8080/rerank",
+    extra_body: Optional[Dict[str, Any]] = None,
+    batch_size: int = DEFAULT_TEI_RERANK_BATCH_SIZE,
+    truncate: bool = True,
+    timeout: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Rerank documents with a Hugging Face Text Embeddings Inference server.
+
+    TEI's ``/rerank`` route is not Cohere-compatible: it takes ``texts``
+    instead of ``documents``, has no ``top_n``, refuses more than
+    ``--max-client-batch-size`` texts (32 by default) with HTTP 413, and
+    answers with a bare JSON list of ``{"index", "score"}``. This binding
+    splits ``documents`` into requests of at most ``batch_size`` texts, sends
+    them concurrently on one session, and merges the scores. TEI serves one
+    model per server, so ``model`` is not sent; it only names the model in logs.
+
+    Args:
+        query: The search query
+        documents: List of strings to rerank
+        top_n: Number of top results to return, applied after merging batches
+        api_key: Bearer token for a TEI server started with ``--api-key``
+        model: Unused by the request; TEI picks the model at server start
+        base_url: Full URL of the ``/rerank`` route
+        extra_body: Extra request fields (e.g. ``truncation_direction``),
+            merged into every batch. ``query`` and ``texts`` cannot be
+            overridden.
+        batch_size: Most texts per request; keep it at or below the server's
+            ``--max-client-batch-size``
+        truncate: Ask TEI to truncate texts longer than the model's maximum
+            input length instead of failing the request with HTTP 413
+        timeout: Request timeout in seconds per batch attempt; see
+            ``generic_rerank_api``.
+
+    Returns:
+        List of dictionary of ["index": int, "relevance_score": float], sorted
+        by score (descending), ties in document order.
+
+    Raises:
+        ValueError: If ``base_url`` is empty, ``top_n`` is negative or
+            ``batch_size`` is below 1.
+        aiohttp.ClientResponseError: If any batch gets a non-200 response
+            (after the retries ``generic_rerank_api`` documents).
+    """
+    if not base_url:
+        raise ValueError("Base URL is required")
+    if top_n is not None and top_n < 0:
+        raise ValueError(f"top_n must be non-negative, got {top_n}")
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
+    if not documents:
+        return []
+
+    if api_key is None:
+        api_key = os.getenv("TEI_API_KEY") or os.getenv("RERANK_BINDING_API_KEY")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    base_payload: Dict[str, Any] = {
+        "truncate": truncate,
+        # Sigmoid-normalized scores are comparable across batches and with
+        # MIN_RERANK_SCORE; raw logits are neither.
+        "raw_scores": False,
+        "return_text": False,
+    }
+    if extra_body:
+        base_payload.update(
+            {k: v for k, v in extra_body.items() if k not in ("query", "texts")}
+        )
+
+    offsets = range(0, len(documents), batch_size)
+    logger.debug(
+        f"TEI rerank request: {len(documents)} documents in {len(offsets)} "
+        f"batch(es) of at most {batch_size}, model: {model or 'server default'}"
+    )
+
+    session_kwargs: Dict[str, Any] = {}
+    effective_timeout = rerank_timeout(timeout)
+    if effective_timeout is not None:
+        session_kwargs["timeout"] = aiohttp.ClientTimeout(total=effective_timeout)
+
+    async with aiohttp.ClientSession(**session_kwargs) as session:
+        batch_bodies = await asyncio.gather(
+            *(
+                _tei_rerank_batch(
+                    session,
+                    base_url,
+                    headers,
+                    {
+                        **base_payload,
+                        "query": query,
+                        "texts": documents[start : start + batch_size],
+                    },
+                )
+                for start in offsets
+            )
+        )
+
+    invalid_results: Counter = Counter()
+    merged: List[Dict[str, Any]] = []
+    for start, body in zip(offsets, batch_bodies):
+        batch_len = len(documents[start : start + batch_size])
+        if not isinstance(body, list):
+            invalid_results["batch response is not a list"] += 1
+            continue
+        for result in body:
+            if not isinstance(result, dict):
+                invalid_results["not an object"] += 1
+                continue
+            normalized, reason = normalize_rerank_result(
+                {"index": result.get("index"), "relevance_score": result.get("score")},
+                batch_len,
+            )
+            if normalized is None:
+                invalid_results[reason] += 1
+                continue
+            normalized["index"] += start
+            merged.append(normalized)
+
+    if invalid_results:
+        logger.warning(
+            "Discarded malformed TEI rerank result(s): %s",
+            ", ".join(
+                f"{reason}={count}" for reason, count in sorted(invalid_results.items())
+            ),
+        )
+    if not merged:
+        logger.warning("TEI rerank returned no usable results")
+        return []
+
+    # A duplicated index keeps its best score, so no document is listed twice.
+    best: Dict[int, float] = {}
+    for item in merged:
+        index = item["index"]
+        if index not in best or item["relevance_score"] > best[index]:
+            best[index] = item["relevance_score"]
+    results = [
+        {"index": index, "relevance_score": score}
+        for index, score in sorted(best.items())
+    ]
+    # Stable sort: equal scores keep document order.
+    results.sort(key=lambda item: item["relevance_score"], reverse=True)
+    if top_n is not None:
+        results = results[:top_n]
+    return results
+
+
 """Please run this test as a module:
 python -m lightrag.rerank
 """
 if __name__ == "__main__":
-    import asyncio
 
     async def main():
         # Example usage - documents should be strings, not dictionaries

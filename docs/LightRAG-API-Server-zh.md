@@ -319,7 +319,7 @@ lightrag-gunicorn --workers 4
 - `--input-dir`：上传文件存放目录（默认：./inputs）
 - `--workspace`: 工作空间名称，用于逻辑上隔离多个LightRAG实例之间的数据（默认：空）。以 `$` 开头的名称为系统保留，规范化前即拒绝使用。
 - `--api-prefix`：对浏览器暴露的反向代理路径前缀，也可通过 `LIGHTRAG_API_PREFIX` 配置
-- `--rerank-binding`：Rerank provider（`null`、`cohere`、`jina` 或 `aliyun`）
+- `--rerank-binding`：Rerank provider（`null`、`cohere`、`jina`、`aliyun` 或 `tei`）
 
 ### 路径前缀和多站点 WebUI
 
@@ -1176,7 +1176,7 @@ OpenSearch 存储已被标记为废弃，计划在 LightRAG 2.0 中正式移除�
 | `--workers` | `1` | Gunicorn worker 数量 |
 | `--llm-binding` | `ollama` | LLM 绑定类型（`lollms`、`ollama`、`openai`、`openai-ollama`、`openai_responses`、`azure_openai`、`bedrock`、`gemini`） |
 | `--embedding-binding` | `ollama` | Embedding 绑定类型（`lollms`、`ollama`、`openai`、`azure_openai`、`bedrock`、`jina`、`gemini`、`voyageai`） |
-| `--rerank-binding` | `null` | Rerank 绑定类型（`null`、`cohere`、`jina`、`aliyun`） |
+| `--rerank-binding` | `null` | Rerank 绑定类型（`null`、`cohere`、`jina`、`aliyun`、`tei`） |
 
 ### Reranking 配置
 
@@ -1185,6 +1185,7 @@ Reranking 查询召回的块可以显著提高检索质量，它通过基于优�
 - **Cohere / vLLM**：提供与 Cohere AI 的 `v2/rerank` 端点的完整 API 集成。由于 vLLM 提供了与 Cohere 兼容的 reranker API，因此也支持所有通过 vLLM 部署的 reranker 模型。
 - **Jina AI**：提供与所有 Jina rerank 模型的完全实现兼容性。
 - **阿里云**：具有旨在支持阿里云 rerank API 格式的自定义实现。
+- **Hugging Face TEI**：支持通过 [Text Embeddings Inference](https://github.com/huggingface/text-embeddings-inference) 自托管的 cross-encoder（如 `BAAI/bge-reranker-v2-m3`），并在客户端分批请求。
 
 Rerank 提供商通过 `.env` 文件进行配置。以下是使用 vLLM 本地部署的 rerank 模型的示例配置：
 
@@ -1212,6 +1213,21 @@ RERANK_MODEL=qwen3-rerank
 RERANK_BINDING_HOST=https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-api/v1/reranks
 RERANK_BINDING_API_KEY=your_rerank_api_key_here
 ```
+
+**Hugging Face Text Embeddings Inference（TEI）**：TEI 的 `/rerank` 接口与 Cohere 不兼容（请求字段为 `texts`，没有 `top_n`，响应是 `{"index", "score"}` 组成的裸列表），因此用 `cohere` binding 指向它时每次重排都会因 HTTP 422（"missing field texts"）失败，查询会静默回退为未重排的 chunk。请使用 `RERANK_BINDING=tei`。TEI 每个服务只加载一个模型，所以 `RERANK_MODEL` 可选，仅用于日志：
+
+```
+RERANK_BINDING=tei
+RERANK_BINDING_HOST=http://localhost:8080/rerank
+# 仅当 TEI 以 --api-key 启动时需要
+# RERANK_BINDING_API_KEY=your_tei_api_key
+# 每个请求的最大文本数；应不大于服务端的 --max-client-batch-size（TEI 默认 32）
+# RERANK_TEI_BATCH_SIZE=32
+# 让 TEI 截断超过模型输入上限的文本，而不是返回 HTTP 413
+# RERANK_TEI_TRUNCATE=true
+```
+
+TEI 会以 HTTP 413 拒绝文本数超过 `--max-client-batch-size` 的请求，因此该 binding 会把候选 chunk 按 `RERANK_TEI_BATCH_SIZE` 拆分为多个请求并发发送，合并分数后再应用 `top_n`。分数为 TEI 归一化（sigmoid）后的分数，因此 `MIN_RERANK_SCORE` 在各批次间含义一致。`RERANK_TEI_BATCH_SIZE` 小于 1 时服务拒绝启动。
 
 Reranker 调用有独立的并发和超时控制：
 
