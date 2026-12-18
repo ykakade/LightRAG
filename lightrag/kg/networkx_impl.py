@@ -2,6 +2,7 @@ import asyncio
 import os
 from collections import deque
 from dataclasses import dataclass
+from heapq import nsmallest
 from operator import itemgetter
 from typing import ClassVar, final
 
@@ -31,6 +32,41 @@ from dotenv import load_dotenv
 # allows to use different .env file for each lightrag instance
 # the OS environment variables take precedence over the .env file
 load_dotenv(dotenv_path=".env", override=False)
+
+
+def _highest_degree_nodes(graph: nx.Graph, limit: int) -> list:
+    """Rank by degree descending, breaking ties by label even at the cutoff."""
+    # Stream the degree view for small windows. For large windows a heap
+    # approaches the size of the graph and a stable two-pass sort is cheaper.
+    # The sort also preserves Python slice semantics for negative limits.
+    if limit is not None and 0 <= limit <= len(graph) // 4:
+        ranked = nsmallest(
+            limit, graph.degree(), key=lambda pair: (-pair[1], str(pair[0]))
+        )
+    else:
+        ranked = sorted(graph.degree(), key=lambda pair: str(pair[0]))
+        ranked.sort(key=itemgetter(1), reverse=True)
+        if limit is not None:
+            del ranked[limit:]
+    return [node for node, _ in ranked]
+
+
+def _label_matches(graph: nx.Graph, query: str):
+    """Yield (negative relevance, label) so the smallest pairs rank first."""
+    for node in graph:
+        label = str(node)
+        lower = label.lower()
+        if query not in lower:
+            continue
+        if lower == query:
+            score = 1000
+        elif lower.startswith(query):
+            score = 500
+        else:
+            score = 100 - len(label)
+            if f" {query}" in lower or f"_{query}" in lower:
+                score += 50
+        yield -score, label
 
 
 def _walk_live_view(view, method: str):
@@ -1110,23 +1146,7 @@ class NetworkXStorage(BaseGraphStorage):
         """
         graph = await self._get_graph()
 
-        # Degree descending, then label ascending. The tie-break is not
-        # cosmetic: `sorted(..., key=degree, reverse=True)` is stable, so ties
-        # used to come back in node INSERTION order, and when more labels share
-        # the cutoff degree than fit in `limit` that decided which ones the
-        # caller never sees — a graph that happened to insert "Zeta" before
-        # "Alpha" returned Zeta and dropped Alpha. Every other backend orders
-        # ties by label (SQL `ORDER BY degree DESC, label ASC` / COLLATE "C",
-        # Cypher `ORDER BY degree DESC, label ASC`), and this is the default
-        # backend the contract in BaseGraphStorage points at. Comparing on
-        # str() gives the same code-point order as COLLATE "C".
-        degrees = dict(graph.degree())
-        sorted_nodes = sorted(
-            degrees.items(), key=lambda item: (-item[1], str(item[0]))
-        )
-
-        # Return top labels limited by the specified limit
-        popular_labels = [str(node) for node, _ in sorted_nodes[:limit]]
+        popular_labels = [str(node) for node in _highest_degree_nodes(graph, limit)]
 
         logger.debug(
             f"[{self.workspace}] Retrieved {len(popular_labels)} popular labels (limit: {limit})"
@@ -1151,38 +1171,13 @@ class NetworkXStorage(BaseGraphStorage):
         if not query_lower:
             return []
 
-        # Collect matching nodes with relevance scores
-        matches = []
-        for node in graph.nodes():
-            node_str = str(node)
-            node_lower = node_str.lower()
-
-            # Skip if no match
-            if query_lower not in node_lower:
-                continue
-
-            # Calculate relevance score
-            # Exact match gets highest score
-            if node_lower == query_lower:
-                score = 1000
-            # Prefix match gets high score
-            elif node_lower.startswith(query_lower):
-                score = 500
-            # Contains match gets base score, with bonus for shorter strings
-            else:
-                # Shorter strings with matches are more relevant
-                score = 100 - len(node_str)
-                # Bonus for word boundary matches
-                if f" {query_lower}" in node_lower or f"_{query_lower}" in node_lower:
-                    score += 50
-
-            matches.append((node_str, score))
-
-        # Sort by relevance score (desc) then alphabetically
-        matches.sort(key=lambda x: (-x[1], x[0]))
-
-        # Return top matches limited by the specified limit
-        search_results = [match[0] for match in matches[:limit]]
+        matches = _label_matches(graph, query_lower)
+        ranked = (
+            nsmallest(limit, matches)
+            if limit is not None and limit >= 0
+            else sorted(matches)[:limit]
+        )
+        search_results = [label for _, label in ranked]
 
         logger.debug(
             f"[{self.workspace}] Search query '{query}' returned {len(search_results)} results (limit: {limit})"
@@ -1221,33 +1216,12 @@ class NetworkXStorage(BaseGraphStorage):
 
         # Handle special case for "*" label
         if node_label == "*":
-            # Get degrees of all nodes
-            degrees = dict(graph.degree())
-            # Degree descending, then label ascending — same contract as
-            # get_popular_labels / BaseGraphStorage. Stable degree-only sort
-            # kept insertion order on ties, so max_nodes truncation dropped
-            # different isolates depending on insert order.
-            #
-            # Two stable passes rather than one `(-degree, label)` tuple key:
-            # this ranks EVERY node in the graph, and building a tuple per node
-            # costs about 3x the sort (measured 56ms -> 189ms at 500k nodes,
-            # against 74ms for the two passes). The label pass runs FIRST and
-            # the degree pass second — `list.sort` is stable, so equal degrees
-            # keep the label order established by the first pass. Swapping them
-            # silently restores the insertion-order bug.
-            sorted_nodes = sorted(degrees.items(), key=lambda item: str(item[0]))
-            sorted_nodes.sort(key=itemgetter(1), reverse=True)
-
-            # Check if graph is truncated
-            if len(sorted_nodes) > max_nodes:
+            if len(graph) > max_nodes:
                 result.is_truncated = True
                 logger.info(
-                    f"[{self.workspace}] Graph truncated: {len(sorted_nodes)} nodes found, limited to {max_nodes}"
+                    f"[{self.workspace}] Graph truncated: {len(graph)} nodes found, limited to {max_nodes}"
                 )
-
-            limited_nodes = [node for node, _ in sorted_nodes[:max_nodes]]
-            # Create subgraph with the highest degree nodes
-            subgraph = graph.subgraph(limited_nodes)
+            subgraph = graph.subgraph(_highest_degree_nodes(graph, max_nodes))
         else:
             # Check if node exists
             if node_label not in graph:
@@ -1280,9 +1254,6 @@ class NetworkXStorage(BaseGraphStorage):
                 # Degree descending, then label ascending — matches '*' mode
                 # and get_popular_labels. Degree-only reverse sort is stable and
                 # kept neighbor insertion order on ties at the max_nodes cutoff.
-                # Plain tuple key here, unlike '*' mode: this sorts one depth
-                # level, not the whole graph, so the tuple allocation does not
-                # pay for the two-pass idiom's dependence on sort stability.
                 current_level_nodes.sort(key=lambda x: (-x[2], str(x[0])))
 
                 # Process all nodes at current depth in order of degree

@@ -9,7 +9,10 @@ pytestmark = pytest.mark.offline
 
 
 @pytest.mark.asyncio
-async def test_get_knowledge_graph_star_breaks_degree_ties_by_label(tmp_path):
+@pytest.mark.parametrize("extra_isolates", [0, 12])
+async def test_get_knowledge_graph_star_breaks_degree_ties_by_label(
+    tmp_path, extra_isolates
+):
     """Isolates at the max_nodes cutoff must prefer label order, not insert order."""
     initialize_share_data()
     storage = NetworkXStorage(
@@ -23,6 +26,7 @@ async def test_get_knowledge_graph_star_breaks_degree_ties_by_label(tmp_path):
     g = nx.Graph()
     for name in ["Zeta", "Alpha", "Beta"]:
         g.add_node(name, entity_type="CONCEPT", description=name)
+    g.add_nodes_from(f"Ω{i}" for i in range(extra_isolates))
     storage._graph = g
 
     result = await storage.get_knowledge_graph("*", max_depth=1, max_nodes=2)

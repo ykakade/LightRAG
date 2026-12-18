@@ -30,7 +30,8 @@ def _make_storage(graph: nx.Graph) -> NetworkXStorage:
 
 
 @pytest.mark.asyncio
-async def test_ties_break_on_label_not_insertion_order():
+@pytest.mark.parametrize("extra_isolates", [0, 12])
+async def test_ties_break_on_label_not_insertion_order(extra_isolates):
     """Regression: ties used to come back in node insertion order.
 
     ``sorted(..., key=degree, reverse=True)`` is stable, so equal degrees kept
@@ -47,11 +48,19 @@ async def test_ties_break_on_label_not_insertion_order():
     graph.add_edge("Hub", "Mu")
     graph.add_edge("Hub", "Alpha")
 
+    isolates = [f"Entity {i:02d}" for i in range(extra_isolates)]
+    graph.add_nodes_from(reversed(isolates))
     storage = _make_storage(graph)
 
     # Hub has degree 3; the three leaves all tie at 1 and must come back
     # alphabetically, not Zeta-first.
-    assert await storage.get_popular_labels() == ["Hub", "Alpha", "Mu", "Zeta"]
+    assert await storage.get_popular_labels() == [
+        "Hub",
+        "Alpha",
+        "Mu",
+        "Zeta",
+        *isolates,
+    ]
 
     # And the tie-break decides truncation, which is the part that actually
     # loses data for the caller.
@@ -71,3 +80,26 @@ async def test_isolated_nodes_are_ranked_last_but_still_ranked():
     assert set(labels) == {"Connected", "Peer", "Orphan", "Aardvark"}
     # Both degree-0 entities are present, in label order.
     assert labels[-2:] == ["Aardvark", "Orphan"]
+    assert await storage.get_popular_labels(limit=None) == labels
+    assert await storage.get_popular_labels(limit=-1) == labels[:-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, 1, 2, 3, 5, 20, -1, None])
+async def test_search_labels_preserves_relevance_and_cutoff_ties(limit):
+    # Exact, prefix, word boundary, then plain substring. Within each
+    # substring class shorter labels win, with label order breaking ties.
+    expected = [
+        "Cat",
+        "Catfish",
+        "Cattle",
+        "a cat",
+        "b_cat",
+        "some cat",
+        "scat",
+        "locate",
+    ]
+    graph = nx.Graph()
+    graph.add_nodes_from(["dog", *reversed(expected)])
+    storage = _make_storage(graph)
+    assert await storage.search_labels(" CAT ", limit) == expected[:limit]
