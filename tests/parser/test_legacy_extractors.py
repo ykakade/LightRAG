@@ -1355,13 +1355,16 @@ _RTF_CASES = {
 }
 
 
-def _notebook_bytes(cells: list, *, metadata: dict | None = None) -> bytes:
+def _notebook_bytes(
+    cells: list, *, metadata: dict | None = None, extra: dict | None = None
+) -> bytes:
     """Serialize a minimal nbformat-4 notebook document around ``cells``."""
     notebook = {
         "cells": cells,
         "metadata": metadata if metadata is not None else {},
         "nbformat": 4,
         "nbformat_minor": 5,
+        **(extra or {}),
     }
     return json.dumps(notebook).encode("utf-8")
 
@@ -1371,7 +1374,9 @@ def test_extract_text_ipynb_keeps_cell_sources_only():
     # Markdown and raw cells are verbatim, code cells are fenced, and the
     # cells are separated by blank lines. Exact equality also pins what must
     # stay out: execution counts, every output kind (stream, result text,
-    # base64 image, error traceback) and cells with no text source.
+    # base64 image, error traceback) and cells with no text source. The
+    # nbformat 3 fields (a stray "input", "worksheets") stay unread when the
+    # version 4 "source" and "cells" are present.
     file_bytes = _notebook_bytes(
         [
             {"cell_type": "markdown", "metadata": {}, "source": "# Study notes"},
@@ -1384,6 +1389,7 @@ def test_extract_text_ipynb_keeps_cell_sources_only():
                 "metadata": {},
                 # nbformat's list-of-lines source form.
                 "source": ["fit = train(model)\n", "print(fit)"],
+                "input": "V3-INPUT-ONLY-TOKEN",
                 "outputs": [
                     {
                         "output_type": "stream",
@@ -1415,7 +1421,12 @@ def test_extract_text_ipynb_keeps_cell_sources_only():
                 # A fence inside the code must not close the cell's fence.
                 "source": 'prompt = """\n```json\n{}\n```\n"""',
             },
-        ]
+        ],
+        extra={
+            "worksheets": [
+                {"cells": [{"cell_type": "markdown", "source": "V3-SHEET-TOKEN"}]}
+            ]
+        },
     )
 
     assert extract_text(file_bytes, "ipynb") == (
@@ -1503,6 +1514,9 @@ def test_extract_text_ipynb_without_any_source_extracts_nothing():
 
 @pytest.mark.offline
 def test_extract_text_ipynb_reads_nbformat3_worksheets():
+    # New test: test_extract_text_ipynb_keeps_cell_sources_only was
+    # considered, but its _notebook_bytes builds the version 4 layout, and
+    # this case needs a notebook with no top-level "cells" at all.
     # nbformat 3 nests cells in worksheets, keeps code in "input", names the
     # language on each code cell and has heading cells. Before, the missing
     # top-level "cells" failed the whole notebook.
@@ -1563,26 +1577,6 @@ def test_extract_text_ipynb_reads_nbformat3_worksheets():
         "###### Appendix\n\n"
         "# Notes\n\n"
         "```julia\nprintln(1)\n```"
-    )
-
-
-@pytest.mark.offline
-def test_extract_text_ipynb_nbformat4_ignores_v3_fields():
-    # "cells" wins over "worksheets", and a version 4 code cell reads
-    # "source" even when a stray "input" is present.
-    notebook = {
-        "cells": [
-            {"cell_type": "code", "source": "kept()", "input": "ignored()"},
-        ],
-        "worksheets": [{"cells": [{"cell_type": "markdown", "source": "ignored"}]}],
-        "metadata": {},
-        "nbformat": 4,
-        "nbformat_minor": 5,
-    }
-
-    assert (
-        extract_text(json.dumps(notebook).encode("utf-8"), "ipynb")
-        == "```python\nkept()\n```"
     )
 
 
