@@ -92,6 +92,7 @@ export const supportedFileTypes = {
     '.less', // # Less
     '.ipynb' // # Jupyter Notebook
   ],
+  'text/calendar': ['.ics'],
   'application/pdf': ['.pdf'],
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
   'application/vnd.openxmlformats-officedocument.presentationml.presentation': ['.pptx'],

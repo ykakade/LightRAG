@@ -67,6 +67,7 @@ def test_default_deployment_contract(client):
 
     engines = body["engines"]
     assert set(engines) >= {"native", "legacy"}
+    assert ".ics" in exts and ".ics" in engines["legacy"]
     # External engines only join once their endpoint is configured.
     assert "mineru" not in engines and "docling" not in engines
     # Internal (non-user-selectable) engines are never advertised.

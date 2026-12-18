@@ -47,20 +47,33 @@ def _ctx(rag, source_path):
     return ParseContext(rag, "doc-legacy", str(source_path), {})
 
 
-async def test_legacy_parse_txt_persists_and_archives(tmp_path, archived):
-    source = tmp_path / "notes.txt"
-    source.write_text("plain text body", encoding="utf-8")
+@pytest.mark.parametrize(
+    "filename,body,expected",
+    [
+        ("notes.txt", "plain text body", "plain text body"),
+        (
+            "team.ICS",
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Planning\nEND:VEVENT\nEND:VCALENDAR",
+            "Event\nSummary: Planning",
+        ),
+    ],
+)
+async def test_legacy_parse_persists_and_archives(
+    tmp_path, archived, filename, body, expected
+):
+    source = tmp_path / filename
+    source.write_text(body, encoding="utf-8")
     rag = _FakeRag()
 
     result = await LegacyParser().parse(_ctx(rag, source))
 
     assert result.parse_format == FULL_DOCS_FORMAT_RAW
-    assert result.content == "plain text body"
+    assert result.content == expected
     assert result.parse_engine == "legacy"
     assert result.blocks_path == ""
     doc_id, payload = rag.persisted[0]
     assert doc_id == "doc-legacy"
-    assert payload["content"] == "plain text body"
+    assert payload["content"] == expected
     assert payload["parse_format"] == FULL_DOCS_FORMAT_RAW
     assert archived == [str(source)]
     # to_dict stays byte-compatible: no spurious skip/warning keys.
@@ -146,3 +159,25 @@ async def test_legacy_parse_passes_pdf_password_from_env(
         "file_path": _ctx(rag, source).file_path,
     }
     assert result.content == "decrypted text"
+
+
+@pytest.mark.parametrize(
+    "calendar",
+    [
+        b"plain text",
+        b"BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:partial\nEND:VCALENDAR",
+        b"BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:partial\nEND:VEVENT",
+        b"BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:\xff\nEND:VEVENT\nEND:VCALENDAR",
+        b"BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:123\nEND:VEVENT\nEND:VCALENDAR",
+    ],
+)
+async def test_unusable_calendar_is_not_persisted_or_archived(
+    tmp_path, archived, calendar
+):
+    source = tmp_path / "broken.ics"
+    source.write_bytes(calendar)
+    rag = _FakeRag()
+    with pytest.raises(LegacyExtractionError):
+        await LegacyParser().parse(_ctx(rag, source))
+    assert rag.persisted == []
+    assert archived == []
