@@ -36,6 +36,7 @@ from .shared_storage import (
     get_update_flag,
     leave_namespace_init,
     namespace_init_claim,
+    namespace_missing_keys,
     set_all_update_flags,
     clear_all_update_flags,
 )
@@ -410,7 +411,7 @@ class JsonKVStorage(BaseKVStorage):
         if self._storage_lock is None:
             raise StorageNotInitializedError("JsonKVStorage")
         async with self._storage_lock:
-            return set(keys) - set(self._data.keys())
+            return namespace_missing_keys(self._data, keys)
 
     async def upsert(self, data: dict[str, dict[str, Any]]) -> None:
         """Insert or update KV records in shared memory; mark all processes dirty.

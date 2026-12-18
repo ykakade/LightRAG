@@ -1,4 +1,4 @@
-"""RPC-count regression tests for the JSON storage persistence snapshot.
+"""RPC-count regression tests for JSON storage snapshots and key filtering.
 
 ``index_done_callback`` snapshots the whole shared namespace before writing it
 to disk. Under multi-worker mode ``self._data`` is a ``multiprocessing.Manager``
@@ -15,6 +15,7 @@ import json
 import pytest
 
 from lightrag.base import DocStatus
+from lightrag.kg import shared_storage
 from lightrag.kg.json_doc_status_impl import JsonDocStatusStorage
 from lightrag.kg.json_kv_impl import JsonKVStorage
 from lightrag.kg.shared_storage import finalize_share_data, initialize_share_data
@@ -106,6 +107,8 @@ async def test_kv_index_done_callback_snapshots_with_single_copy(
     storage._data = counting
     storage.storage_updated.value = True
 
+    assert await storage.filter_keys({"chunk-0", "absent"}) == {"absent"}
+    assert counting.contains_calls == 2
     await storage.index_done_callback()
 
     assert counting.copy_calls == 1
@@ -135,6 +138,8 @@ async def test_doc_status_index_done_callback_snapshots_with_single_copy(
     storage._data = counting
     storage.storage_updated.value = True
 
+    assert await storage.filter_keys({"doc-0", "absent"}) == {"absent"}
+    assert counting.contains_calls == 2
     await storage.index_done_callback()
 
     assert counting.copy_calls == 1
@@ -147,8 +152,30 @@ async def test_doc_status_index_done_callback_snapshots_with_single_copy(
 # ---------------------------------------------------------------------------
 
 
+async def _check_filter_rpcs(storage, present, monkeypatch):
+    calls = []
+    original = storage._data._callmethod
+
+    def record(method, args=(), kwds=None):
+        calls.append(method)
+        return original(method, args, kwds or {})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage._data, "_callmethod", record)
+        patch.setattr(shared_storage, "_KEY_FILTER_BATCH_SIZE", 2)
+        assert await storage.filter_keys(set()) == set()
+        assert calls == []
+        assert await storage.filter_keys({present, "new"}) == {"new"}
+        assert calls == ["missing_keys"]
+        calls.clear()
+        keys = {present, "new", "other"}
+        assert await storage.filter_keys(keys) == {"new", "other"}
+        assert calls == ["missing_keys", "missing_keys"]
+        assert keys == {present, "new", "other"}
+
+
 @pytest.mark.asyncio
-async def test_kv_index_done_callback_real_manager_persists(tmp_path):
+async def test_kv_index_done_callback_real_manager_persists(tmp_path, monkeypatch):
     # A real 2-worker Manager makes self._data a genuine DictProxy, exercising
     # the actual copy() RPC path (not the single-process plain-dict shortcut).
     finalize_share_data()
@@ -168,6 +195,7 @@ async def test_kv_index_done_callback_real_manager_persists(tmp_path):
                 "chunk-b": {"content": "beta"},
             }
         )
+        await _check_filter_rpcs(storage, "chunk-a", monkeypatch)
         await storage.index_done_callback()
 
         with open(storage._file_name) as f:
@@ -180,7 +208,7 @@ async def test_kv_index_done_callback_real_manager_persists(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_doc_status_upsert_real_manager_persists(tmp_path):
+async def test_doc_status_upsert_real_manager_persists(tmp_path, monkeypatch):
     finalize_share_data()
     initialize_share_data(2)
     try:
@@ -195,6 +223,7 @@ async def test_doc_status_upsert_real_manager_persists(tmp_path):
         # DocStatus.upsert flushes synchronously via index_done_callback.
         await storage.upsert({"doc-1": _doc("processed", "a.pdf")})
 
+        await _check_filter_rpcs(storage, "doc-1", monkeypatch)
         with open(storage._file_name) as f:
             on_disk = json.load(f)
         assert on_disk["doc-1"]["status"] == DocStatus.PROCESSED.value

@@ -5,7 +5,8 @@ import random
 import threading
 import uuid
 from multiprocessing.synchronize import Lock as ProcessLock
-from multiprocessing.managers import BaseProxy, SyncManager
+from multiprocessing.managers import BaseProxy, DictProxy, SyncManager
+from itertools import islice
 import time
 import logging
 from contextlib import asynccontextmanager
@@ -865,12 +866,45 @@ class _HolderTableProxy(BaseProxy):
         return self._callmethod("holders_snapshot")
 
 
+class _NamespaceDict(dict):
+    def missing_keys(self, keys: set[str]) -> set[str]:
+        return {key for key in keys if key not in self}
+
+
+class _NamespaceDictProxy(DictProxy):
+    _exposed_ = (*DictProxy._exposed_, "missing_keys")
+
+    def missing_keys(self, keys: set[str]) -> set[str]:
+        return self._callmethod("missing_keys", (keys,))
+
+
+# Bound each Manager request and reply even for a whole-corpus import.
+_KEY_FILTER_BATCH_SIZE = 4096
+
+
+def namespace_missing_keys(data: Mapping[str, Any], keys: set[str]) -> set[str]:
+    """Check only requested keys while the caller holds the namespace lock."""
+    if not isinstance(data, _NamespaceDictProxy):
+        return {key for key in keys if key not in data}
+
+    # Keep membership probes in the Manager process. Fetching keys() transfers
+    # the whole namespace, while probing the proxy directly costs one RPC per ID.
+    missing = set()
+    pending = iter(keys)
+    while batch := set(islice(pending, _KEY_FILTER_BATCH_SIZE)):
+        missing.update(data.missing_keys(batch))
+    return missing
+
+
 class _LightRAGManager(SyncManager):
     """SyncManager plus the LightRAG-specific server-side types."""
 
 
 # Module level so the server process can import the class under both fork and
 # spawn start methods.
+_LightRAGManager.register(
+    "NamespaceDict", _NamespaceDict, proxytype=_NamespaceDictProxy
+)
 _LightRAGManager.register(
     "KeyedHolderTable", KeyedHolderTable, proxytype=_HolderTableProxy
 )
@@ -4120,7 +4154,7 @@ async def get_namespace_data(
 
             # For other namespaces or when allow_create=True, create them dynamically
             if _is_multiprocess and _manager is not None:
-                _shared_dicts[final_namespace] = _manager.dict()
+                _shared_dicts[final_namespace] = _manager.NamespaceDict()
             else:
                 _shared_dicts[final_namespace] = {}
 

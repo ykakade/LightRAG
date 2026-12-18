@@ -53,6 +53,7 @@ from .shared_storage import (
     clear_all_update_flags,
     leave_namespace_init,
     namespace_init_claim,
+    namespace_missing_keys,
 )
 
 
@@ -188,11 +189,11 @@ class JsonDocStatusStorage(DocStatusStorage):
             self._holds_namespace = True
 
     async def filter_keys(self, keys: set[str]) -> set[str]:
-        """Return keys that should be processed (not in storage or not successfully processed)"""
+        """Return requested keys absent from storage, regardless of document status."""
         if self._storage_lock is None:
             raise StorageNotInitializedError("JsonDocStatusStorage")
         async with self._storage_lock:
-            return set(keys) - set(self._data.keys())
+            return namespace_missing_keys(self._data, keys)
 
     def _as_row(self, key: str, value: Any) -> Any:
         """Refuse a stored payload that is not a row, naming it.
