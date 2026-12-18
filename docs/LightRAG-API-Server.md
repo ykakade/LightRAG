@@ -709,6 +709,14 @@ Open WebUI uses an LLM to do the session title and session keyword generation ta
 
 ![image-20250323194750379](./LightRAG-API-Server.assets/image-20250323194750379.png)
 
+### Model metadata (`/api/show`)
+
+Some Ollama clients, such as Continue, Zed and VS Code's Ollama provider, call `POST /api/show` before they chat, to read a model's capabilities and context length. LightRAG answers it for the emulated model (`{"model": "lightrag:latest"}`; older clients send `name`, and a name without a tag means `:latest`). Any other model name answers 404. The response reports:
+
+- `capabilities`: `["completion"]` only. The chat route drops message images and takes no tool definitions, so `vision` and `tools` are not advertised.
+- `model_info["lightrag.context_length"]` and `parameters` (`num_ctx`): the query token budget, `MAX_TOTAL_TOKENS`, within which LightRAG assembles each RAG prompt.
+- `details`: the same block `GET /api/tags` returns.
+
 ### Choose Query mode in chat
 
 The default query mode is `mix` if you send a message (query) from the Ollama interface of LightRAG. You can select query mode by sending a message with a query prefix.

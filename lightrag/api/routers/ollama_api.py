@@ -229,6 +229,33 @@ class OllamaTagResponse(BaseModel):
     models: List[OllamaModel]
 
 
+class OllamaShowRequest(BaseModel):
+    """Body of ``POST /api/show``.
+
+    Ollama clients send the model as ``model``; older clients send ``name``.
+    ``verbose`` is accepted and ignored: there are no tokenizer arrays to add.
+    """
+
+    model: Optional[str] = Field(default=None, max_length=MAX_MODEL_NAME_CHARS)
+    name: Optional[str] = Field(default=None, max_length=MAX_MODEL_NAME_CHARS)
+    verbose: bool = False
+
+
+class OllamaShowResponse(BaseModel):
+    modelfile: str
+    parameters: str
+    template: str
+    details: OllamaModelDetails
+    model_info: Dict[str, Any]
+    capabilities: List[str]
+    modified_at: str
+
+
+# ``model_info`` keys follow Ollama's GGUF naming: clients read
+# ``general.architecture`` and then ``<architecture>.context_length``.
+OLLAMA_SHOW_ARCHITECTURE = "lightrag"
+
+
 class OllamaRunningModelDetails(BaseModel):
     parent_model: str
     format: str
@@ -439,6 +466,29 @@ class OllamaAPI:
         self.router = APIRouter(tags=["ollama"])
         self.setup_routes()
 
+    def _model_details(self) -> dict[str, Any]:
+        """The ``details`` block shared by ``/api/tags`` and ``/api/show``."""
+        name = self.ollama_server_infos.LIGHTRAG_NAME
+        return {
+            "parent_model": "",
+            "format": "gguf",
+            "family": name,
+            "families": [name],
+            "parameter_size": "13B",
+            "quantization_level": "Q4_0",
+        }
+
+    def _is_served_model(self, requested: str) -> bool:
+        """Whether ``requested`` names the emulated model.
+
+        Ollama resolves a name without a tag to ``:latest``, so the bare name
+        matches only when the configured tag is ``latest``.
+        """
+        infos = self.ollama_server_infos
+        if requested == infos.LIGHTRAG_MODEL:
+            return True
+        return ":" not in requested and f"{requested}:latest" == infos.LIGHTRAG_MODEL
+
     def setup_routes(self):
         # Ollama clients send the API key as a bearer token, so accept it there.
         # Whether these routes need credentials at all is WHITELIST_PATHS'
@@ -463,16 +513,51 @@ class OllamaAPI:
                         "modified_at": self.ollama_server_infos.LIGHTRAG_CREATED_AT,
                         "size": self.ollama_server_infos.LIGHTRAG_SIZE,
                         "digest": self.ollama_server_infos.LIGHTRAG_DIGEST,
-                        "details": {
-                            "parent_model": "",
-                            "format": "gguf",
-                            "family": self.ollama_server_infos.LIGHTRAG_NAME,
-                            "families": [self.ollama_server_infos.LIGHTRAG_NAME],
-                            "parameter_size": "13B",
-                            "quantization_level": "Q4_0",
-                        },
+                        "details": self._model_details(),
                     }
                 ]
+            )
+
+        @self.router.post("/show", dependencies=[Depends(combined_auth)])
+        async def show_model(raw_request: Request):
+            """Describe the emulated model, as Ollama's ``POST /api/show`` does.
+
+            Clients such as Continue, Zed and VS Code's Ollama provider call it
+            before chatting to read the model's capabilities and context
+            length. Only the name ``/api/tags`` lists is known; any other name
+            answers 404, as Ollama does for a model it has not pulled.
+            """
+            request = await parse_request_body(raw_request, OllamaShowRequest)
+            requested = request.model or request.name
+            if not requested:
+                raise HTTPException(status_code=400, detail="model is required")
+            if not self._is_served_model(requested):
+                raise HTTPException(
+                    status_code=404, detail=f"model '{requested}' not found"
+                )
+
+            infos = self.ollama_server_infos
+            # The chat route builds its QueryParam from these defaults, so this
+            # is the prompt budget a RAG answer is actually assembled within.
+            context_length = QueryParam().max_total_tokens
+            return OllamaShowResponse(
+                modelfile=(
+                    "# LightRAG emulated model; it has no Modelfile.\n"
+                    f"FROM {infos.LIGHTRAG_MODEL}\n"
+                ),
+                parameters=f"num_ctx {context_length}",
+                template="{{ .Prompt }}",
+                details=self._model_details(),
+                model_info={
+                    "general.architecture": OLLAMA_SHOW_ARCHITECTURE,
+                    "general.basename": infos.LIGHTRAG_NAME,
+                    f"{OLLAMA_SHOW_ARCHITECTURE}.context_length": context_length,
+                },
+                # Text in, text out. The chat route drops message images and
+                # takes no tool definitions, so neither "vision" nor "tools"
+                # may be advertised: a client would send them and lose them.
+                capabilities=["completion"],
+                modified_at=infos.LIGHTRAG_CREATED_AT,
             )
 
         @self.router.get("/ps", dependencies=[Depends(combined_auth)])

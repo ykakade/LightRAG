@@ -709,6 +709,14 @@ Open WebUI 使用 LLM 来执行会话标题和会话关键词生成任务。因�
 
 ![image-20250323194750379](./LightRAG-API-Server.assets/image-20250323194750379.png)
 
+### 模型元数据（`/api/show`）
+
+部分 Ollama 客户端（如 Continue、Zed 和 VS Code 的 Ollama provider）会在对话前调用 `POST /api/show`，读取模型的能力和上下文长度。LightRAG 会为模拟模型响应该请求（`{"model": "lightrag:latest"}`；旧客户端发送 `name`，不带标签的名称表示 `:latest`）。其他模型名称返回 404。响应包含：
+
+- `capabilities`：仅 `["completion"]`。聊天路由会丢弃消息中的图片，也不接受工具定义，因此不会声明 `vision` 和 `tools`。
+- `model_info["lightrag.context_length"]` 和 `parameters`（`num_ctx`）：查询 token 预算 `MAX_TOTAL_TOKENS`，LightRAG 在此预算内组装每个 RAG 提示词。
+- `details`：与 `GET /api/tags` 返回的相同。
+
 ### 在聊天中选择查询模式
 
 如果您从 LightRAG 的 Ollama 接口发送消息（查询），默认查询模式是 `mix`。您可以通过发送带有查询前缀的消息来选择查询模式。
