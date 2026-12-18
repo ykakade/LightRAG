@@ -126,6 +126,10 @@ _NODE_DEGREES_BATCH_CHUNK_SIZE = 8192
 # guards on round-trip volume.
 _GRAPH_BATCH_QUERY_MAX_PAYLOAD_BYTES = 15 * 1024 * 1024  # 15 MiB + 1 MiB headroom
 
+# Leave 1 MiB for the find command and driver metadata.
+_ID_QUERY_MAX_BYTES = 15 * 1024 * 1024
+_ID_QUERY_MAX_RECORDS = 10_000
+
 # MongoDB duplicate-key error code, raised when an upsert insert races the
 # unique edge-endpoint index (another writer inserted the same edge first).
 _DUPLICATE_KEY_CODE = 11000
@@ -279,6 +283,28 @@ def _chunk_by_budget(
         batches.append((current, current_bytes))
 
     return batches
+
+
+async def _find_by_ids(
+    collection: AsyncCollection, ids: Collection[str], *, keys_only: bool = False
+) -> AsyncIterator[dict[str, Any]]:
+    """Bound KV and status filters before sending each find to MongoDB.
+
+    Cursor batch_size only limits replies. Each BSON array string adds a type
+    byte, a decimal index (at most four digits here) and NUL, a four-byte
+    length and a trailing NUL. As with writes, a single oversized item goes
+    to MongoDB on its own so a rejected ID can never look like a miss.
+    """
+    unique = list(ids) if keys_only else list(dict.fromkeys(ids))
+    for batch, _ in _chunk_by_budget(
+        unique,
+        lambda key: len(key.encode("utf-8")) + 11,
+        _ID_QUERY_MAX_BYTES,
+        _ID_QUERY_MAX_RECORDS,
+    ):
+        projection = {"_id": 1} if keys_only else None
+        async for doc in collection.find({"_id": {"$in": batch}}, projection):
+            yield doc
 
 
 def _resolve_upsert_batch_limits() -> tuple[int, int]:
@@ -533,11 +559,8 @@ class MongoKVStorage(BaseKVStorage):
         return await self.get_by_id(id)
 
     async def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
-        cursor = self._data.find({"_id": {"$in": ids}})
-        docs = await cursor.to_list(length=None)
-
         doc_map: dict[str, dict[str, Any]] = {}
-        for doc in docs:
+        async for doc in _find_by_ids(self._data, ids):
             if not doc:
                 continue
             doc.setdefault("create_time", 0)
@@ -550,8 +573,10 @@ class MongoKVStorage(BaseKVStorage):
         return ordered_results
 
     async def filter_keys(self, keys: set[str]) -> set[str]:
-        cursor = self._data.find({"_id": {"$in": list(keys)}}, {"_id": 1})
-        existing_ids = {str(x["_id"]) async for x in cursor}
+        existing_ids = {
+            str(doc["_id"])
+            async for doc in _find_by_ids(self._data, keys, keys_only=True)
+        }
         return keys - existing_ids
 
     async def upsert(self, data: dict[str, dict[str, Any]]) -> None:
@@ -850,11 +875,8 @@ class MongoDocStatusStorage(DocStatusStorage):
         return await self._data.find_one({"_id": id})
 
     async def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
-        cursor = self._data.find({"_id": {"$in": ids}})
-        docs = await cursor.to_list(length=None)
-
         doc_map: dict[str, dict[str, Any]] = {}
-        for doc in docs:
+        async for doc in _find_by_ids(self._data, ids):
             if not doc:
                 continue
             doc_map[str(doc.get("_id"))] = doc
@@ -865,8 +887,10 @@ class MongoDocStatusStorage(DocStatusStorage):
         return ordered_results
 
     async def filter_keys(self, data: set[str]) -> set[str]:
-        cursor = self._data.find({"_id": {"$in": list(data)}}, {"_id": 1})
-        existing_ids = {str(x["_id"]) async for x in cursor}
+        existing_ids = {
+            str(doc["_id"])
+            async for doc in _find_by_ids(self._data, data, keys_only=True)
+        }
         return data - existing_ids
 
     async def upsert(self, data: dict[str, dict[str, Any]]) -> None:
