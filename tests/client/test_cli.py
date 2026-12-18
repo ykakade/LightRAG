@@ -45,6 +45,11 @@ class _RecordingClient:
         self.track_states: list[dict[str, Any]] = []
         self.delete_response: dict[str, Any] = {"status": "deletion_started"}
         self.clear_response: dict[str, Any] = {"status": "success"}
+        self.entity_found = True
+        self.edit_entity_response: dict[str, Any] = {
+            "status": "success",
+            "operation_summary": {"operation_status": "success"},
+        }
 
     async def status(self) -> dict[str, Any]:
         self.calls.append(("status", (), {}))
@@ -110,6 +115,44 @@ class _RecordingClient:
     async def clear_documents(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("clear_documents", (), kwargs))
         return self.clear_response
+
+    async def entity_exists(self, name: str) -> dict[str, Any]:
+        self.calls.append(("entity_exists", (name,), {}))
+        return {"exists": self.entity_found}
+
+    async def create_entity(self, name: str, data: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append(("create_entity", (name, data), {}))
+        return {"status": "success", "data": {"entity_name": name, **data}}
+
+    async def edit_entity(
+        self, name: str, data: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        self.calls.append(("edit_entity", (name, data), kwargs))
+        return self.edit_entity_response
+
+    async def delete_entity(self, name: str) -> dict[str, Any]:
+        self.calls.append(("delete_entity", (name,), {}))
+        return {"status": "success", "doc_id": ""}
+
+    async def merge_entities(self, sources: list[str], target: str) -> dict[str, Any]:
+        self.calls.append(("merge_entities", (list(sources), target), {}))
+        return {"status": "success", "data": {"entity_name": target}}
+
+    async def create_relation(
+        self, source: str, target: str, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        self.calls.append(("create_relation", (source, target, data), {}))
+        return {"status": "success", "data": data}
+
+    async def edit_relation(
+        self, source: str, target: str, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        self.calls.append(("edit_relation", (source, target, data), {}))
+        return {"status": "success", "data": data}
+
+    async def delete_relation(self, source: str, target: str) -> dict[str, Any]:
+        self.calls.append(("delete_relation", (source, target), {}))
+        return {"status": "success", "doc_id": ""}
 
     async def upload_file(self, path: Path) -> dict[str, Any]:
         self.calls.append(("upload_file", (path,), {}))
@@ -199,6 +242,100 @@ class _RecordingClient:
             "get_knowledge_graph",
             ("LightRAG",),
             {"max_depth": 3, "max_nodes": 50},
+        ),
+        (["graph", "entity", "exists", "Tesla"], "entity_exists", ("Tesla",), {}),
+        # Only the flags given become properties: an omitted one must not
+        # reach the server as null and overwrite the stored value.
+        (
+            ["graph", "entity", "create", "Tesla", "--type", "ORG"],
+            "create_entity",
+            ("Tesla", {"entity_type": "ORG"}),
+            {},
+        ),
+        (
+            [
+                "graph",
+                "entity",
+                "edit",
+                "Tesla",
+                "--description",
+                "EV maker",
+                "--source-id",
+                "",
+                "--file-path",
+                "cars.md",
+            ],
+            "edit_entity",
+            (
+                "Tesla",
+                {"description": "EV maker", "source_id": "", "file_path": "cars.md"},
+            ),
+            {"allow_rename": False, "allow_merge": False},
+        ),
+        (
+            ["graph", "entity", "edit", "Tesla", "--rename", "Tesla Inc", "--merge"],
+            "edit_entity",
+            ("Tesla", {"entity_name": "Tesla Inc"}),
+            {"allow_rename": True, "allow_merge": True},
+        ),
+        (
+            ["graph", "entity", "delete", "Tesla", "--yes"],
+            "delete_entity",
+            ("Tesla",),
+            {},
+        ),
+        (
+            [
+                "graph",
+                "entity",
+                "merge",
+                "Elon Msk",
+                "E. Musk",
+                "--into",
+                "Elon Musk",
+                "--yes",
+            ],
+            "merge_entities",
+            (["Elon Msk", "E. Musk"], "Elon Musk"),
+            {},
+        ),
+        (
+            [
+                "graph",
+                "relation",
+                "create",
+                "Elon Musk",
+                "Tesla",
+                "--keywords",
+                "CEO",
+                "--weight",
+                "2",
+            ],
+            "create_relation",
+            ("Elon Musk", "Tesla", {"keywords": "CEO", "weight": 2.0}),
+            {},
+        ),
+        (
+            [
+                "graph",
+                "relation",
+                "edit",
+                "Elon Musk",
+                "Tesla",
+                "--weight",
+                "0.5",
+                "--source-id",
+                "",
+            ],
+            "edit_relation",
+            ("Elon Musk", "Tesla", {"weight": 0.5, "source_id": ""}),
+            {},
+        ),
+        (
+            ["graph", "relation", "delete", "Elon Musk", "Tesla", "--yes"],
+            "delete_relation",
+            ("Elon Musk", "Tesla"),
+            {},
         ),
         (["documents", "list"], "list_documents", (), {}),
         (
@@ -461,6 +598,37 @@ async def test_cli_wait_timeout_bounds_a_hanging_poll(argv, states, expected):
 
 
 @pytest.mark.parametrize(
+    "found,operation_status,argv,expected_exit",
+    [
+        (True, "success", ["graph", "entity", "exists", "Tesla"], 0),
+        # A missing entity exits 1, like test(1), so a script can branch on it.
+        (False, "success", ["graph", "entity", "exists", "Tesla"], 1),
+        (True, "success", ["graph", "entity", "edit", "T", "--rename", "U"], 0),
+        # HTTP 200 also carries a merge that failed after the other fields
+        # were written: the edit did not fully happen.
+        (
+            True,
+            "partial_success",
+            ["graph", "entity", "edit", "T", "--type", "X", "--rename", "U", "--merge"],
+            1,
+        ),
+    ],
+)
+async def test_cli_graph_entity_exit_code_follows_the_answer(
+    found, operation_status, argv, expected_exit
+):
+    fake = _RecordingClient()
+    fake.entity_found = found
+    fake.edit_entity_response = {
+        "status": "success",
+        "operation_summary": {"operation_status": operation_status},
+    }
+    outcome = await dispatch_command(fake, build_parser().parse_args(argv))  # type: ignore[arg-type]
+    assert outcome.exit_code == expected_exit
+    assert len(fake.calls) == 1
+
+
+@pytest.mark.parametrize(
     "argv,attr,status",
     [
         (["documents", "delete", "d1", "--yes"], "delete_response", "busy"),
@@ -498,6 +666,13 @@ async def test_cli_destructive_refusal_in_http_200_exits_1(argv, attr, status):
         (["pipeline", "--history", "0"], "--history"),
         (["documents", "delete", "d1", "--delete-file"], "needs --yes"),
         (["documents", "clear"], "needs --yes"),
+        (["graph", "entity", "delete", "Tesla"], "graph entity delete .*needs --yes"),
+        (["graph", "entity", "merge", "A", "--into", "B"], "needs --yes"),
+        (["graph", "relation", "delete", "A", "B"], "needs --yes"),
+        (["graph", "entity", "edit", "Tesla"], "at least one property"),
+        (["graph", "entity", "edit", "Tesla", "--merge"], "--merge needs --rename"),
+        (["graph", "entity", "edit", "Tesla", "--rename", "  "], "--rename"),
+        (["graph", "relation", "edit", "A", "B"], "at least one property"),
     ],
 )
 async def test_cli_wait_and_history_flags_are_checked_before_sending(argv, match):

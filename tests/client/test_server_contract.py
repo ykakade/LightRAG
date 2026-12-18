@@ -117,3 +117,55 @@ def test_client_runtime_does_not_import_lightrag_or_fastapi():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+async def test_graph_write_bodies_validate_against_server_request_models(monkeypatch):
+    """Each graph-write body the client sends is one the server's model accepts.
+
+    The edit-relation route names its endpoints ``source_id`` / ``target_id``
+    while create and delete use ``source_entity`` / ``target_entity``; a client
+    that mixed them up would fail with HTTP 422 on a live server only.
+    """
+    monkeypatch.setattr(sys, "argv", ["lightrag-server"])
+    from lightrag.api.routers import graph_routes
+    from lightrag_cli.client import LightRAGClient, LightRAGClientConfig
+
+    sent: list[tuple[str, str, dict]] = []
+
+    async def record(method, path, *, json_body=None, **_kwargs):
+        sent.append((method, path, json_body))
+        return {}
+
+    client = LightRAGClient(LightRAGClientConfig())
+    monkeypatch.setattr(client, "_request", record)
+    await client.create_entity("Tesla", {"entity_type": "ORG"})
+    await client.edit_entity(
+        "Tesla", {"entity_name": "Tesla Inc"}, allow_rename=True, allow_merge=True
+    )
+    await client.delete_entity("Tesla")
+    await client.merge_entities(["Elon Msk"], "Elon Musk")
+    await client.create_relation("Elon Musk", "Tesla", {"weight": 1.0})
+    await client.edit_relation("Elon Musk", "Tesla", {"weight": 0.5, "source_id": ""})
+    await client.delete_relation("Elon Musk", "Tesla")
+
+    models = {
+        ("POST", "/graph/entity/create"): graph_routes.EntityCreateRequest,
+        ("POST", "/graph/entity/edit"): graph_routes.EntityUpdateRequest,
+        ("DELETE", "/graph/entity/delete"): graph_routes.DeleteEntityRequest,
+        ("POST", "/graph/entities/merge"): graph_routes.EntityMergeRequest,
+        ("POST", "/graph/relation/create"): graph_routes.RelationCreateRequest,
+        ("POST", "/graph/relation/edit"): graph_routes.RelationUpdateRequest,
+        ("DELETE", "/graph/relation/delete"): graph_routes.DeleteRelationRequest,
+    }
+    assert [(m, p) for m, p, _ in sent] == list(models)
+    served = {
+        (method, route.path)
+        for route in graph_routes.create_graph_routes(rag=None).routes
+        for method in route.methods
+    }
+    assert set(models) <= served
+    for method, path, body in sent:
+        model = models[(method, path)]
+        # extra="forbid" so a field the server would silently drop fails too.
+        strict = type("Strict", (model,), {"model_config": {"extra": "forbid"}})
+        assert strict.model_validate(body).model_dump() == body, path

@@ -196,7 +196,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ret.add_argument("--max-total-tokens", type=int, default=None)
 
     # graph
-    p_graph = subparsers.add_parser("graph", help="Inspect the knowledge graph")
+    p_graph = subparsers.add_parser(
+        "graph", help="Inspect and curate the knowledge graph"
+    )
     graph_sub = p_graph.add_subparsers(dest="graph_command", required=True)
 
     p_gsearch = graph_sub.add_parser(
@@ -211,6 +213,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_gsub.add_argument("label", help="Starting entity label")
     p_gsub.add_argument("--max-depth", type=int, default=None)
     p_gsub.add_argument("--max-nodes", type=int, default=None)
+
+    _add_graph_entity_commands(graph_sub)
+    _add_graph_relation_commands(graph_sub)
 
     # documents
     p_docs = subparsers.add_parser(
@@ -318,12 +323,209 @@ def _add_yes_flag(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _require_yes(args: argparse.Namespace) -> None:
+def _add_graph_entity_commands(graph_sub: Any) -> None:
+    p_entity = graph_sub.add_parser(
+        "entity", help="Check, create, edit, delete or merge entities"
+    )
+    entity_sub = p_entity.add_subparsers(dest="entity_command", required=True)
+
+    p_exists = entity_sub.add_parser("exists", help="Check whether an entity exists")
+    p_exists.add_argument("name", help="Entity name")
+
+    p_create = entity_sub.add_parser("create", help="Create an entity")
+    p_create.add_argument("name", help="Name of the new entity")
+    _add_entity_property_flags(p_create)
+
+    p_edit = entity_sub.add_parser(
+        "edit", help="Update an entity's properties, or rename it"
+    )
+    p_edit.add_argument("name", help="Name of the entity to update")
+    _add_entity_property_flags(p_edit)
+    p_edit.add_argument(
+        "--rename", default=None, metavar="NEW_NAME", help="Rename the entity"
+    )
+    p_edit.add_argument(
+        "--merge",
+        action="store_true",
+        help="With --rename: merge into NEW_NAME when that entity already exists",
+    )
+
+    p_delete = entity_sub.add_parser(
+        "delete", help="Delete an entity and all of its relations"
+    )
+    p_delete.add_argument("name", help="Name of the entity to delete")
+    _add_yes_flag(p_delete)
+
+    p_merge = entity_sub.add_parser(
+        "merge",
+        help=(
+            "Merge entities into one: their relations move to the target and "
+            "the merged entities are deleted"
+        ),
+    )
+    p_merge.add_argument(
+        "sources", nargs="+", metavar="source", help="Entities to merge and delete"
+    )
+    p_merge.add_argument(
+        "--into",
+        required=True,
+        metavar="TARGET",
+        help="Entity that receives them (created when it does not exist)",
+    )
+    _add_yes_flag(p_merge)
+
+
+def _add_graph_relation_commands(graph_sub: Any) -> None:
+    p_relation = graph_sub.add_parser(
+        "relation", help="Create, edit or delete relations"
+    )
+    relation_sub = p_relation.add_subparsers(dest="relation_command", required=True)
+
+    p_create = relation_sub.add_parser(
+        "create", help="Create a relation between two existing entities"
+    )
+    _add_relation_endpoints(p_create)
+    _add_relation_property_flags(p_create)
+
+    p_edit = relation_sub.add_parser("edit", help="Update a relation's properties")
+    _add_relation_endpoints(p_edit)
+    _add_relation_property_flags(p_edit)
+
+    p_delete = relation_sub.add_parser("delete", help="Delete a relation")
+    _add_relation_endpoints(p_delete)
+    _add_yes_flag(p_delete)
+
+
+def _add_relation_endpoints(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("source", help="Source entity name")
+    parser.add_argument("target", help="Target entity name")
+
+
+# (flag, property) pairs; the argparse dest is the property name.
+_ENTITY_PROPERTY_FLAGS = (
+    ("--type", "entity_type"),
+    ("--description", "description"),
+    ("--source-id", "source_id"),
+    ("--file-path", "file_path"),
+)
+_RELATION_PROPERTY_FLAGS = (
+    ("--description", "description"),
+    ("--keywords", "keywords"),
+    ("--weight", "weight"),
+    ("--source-id", "source_id"),
+    ("--file-path", "file_path"),
+)
+_PROPERTY_HELP = {
+    "entity_type": "Entity type, e.g. ORGANIZATION",
+    "description": "Description text",
+    "keywords": "Relation keywords, comma-separated",
+    "weight": (
+        "Relation weight: at least the number of distinct source IDs; pass "
+        "--source-id '' to set a smaller one"
+    ),
+    "source_id": "Source chunk IDs joined by <SEP> ('' clears them)",
+    "file_path": "Source file paths joined by <SEP>",
+}
+
+
+def _add_entity_property_flags(parser: argparse.ArgumentParser) -> None:
+    for flag, prop in _ENTITY_PROPERTY_FLAGS:
+        parser.add_argument(flag, dest=prop, default=None, help=_PROPERTY_HELP[prop])
+
+
+def _add_relation_property_flags(parser: argparse.ArgumentParser) -> None:
+    for flag, prop in _RELATION_PROPERTY_FLAGS:
+        parser.add_argument(
+            flag,
+            dest=prop,
+            type=float if prop == "weight" else str,
+            default=None,
+            help=_PROPERTY_HELP[prop],
+        )
+
+
+def _property_args(
+    args: argparse.Namespace, flags: Sequence[tuple[str, str]]
+) -> dict[str, Any]:
+    """Collect the property flags given on the command line, in flag order."""
+    return _omit_none(**{prop: getattr(args, prop) for _flag, prop in flags})
+
+
+def _require_non_blank(value: str, flag: str) -> str:
+    if not value.strip():
+        raise LightRAGValidationError(f"{flag} must not be blank; nothing was sent")
+    return value
+
+
+def _require_yes(args: argparse.Namespace, command: str) -> None:
     if not args.yes:
         raise LightRAGValidationError(
-            f"documents {args.documents_command} deletes data and needs --yes; "
-            "nothing was sent"
+            f"{command} deletes data and needs --yes; nothing was sent"
         )
+
+
+async def _graph_entity_command(
+    client: LightRAGClient, args: argparse.Namespace
+) -> DispatchOutcome:
+    sub = args.entity_command
+    if sub == "exists":
+        raw = await client.entity_exists(args.name)
+        # Exit 1 for a missing entity, like test(1), so scripts can branch.
+        return DispatchOutcome(raw, exit_code=0 if raw.get("exists") else 1)
+    if sub == "create":
+        data = _property_args(args, _ENTITY_PROPERTY_FLAGS)
+        return DispatchOutcome(await client.create_entity(args.name, data))
+    if sub == "edit":
+        if args.merge and args.rename is None:
+            raise LightRAGValidationError("--merge needs --rename; nothing was sent")
+        data = _property_args(args, _ENTITY_PROPERTY_FLAGS)
+        if args.rename is not None:
+            data["entity_name"] = _require_non_blank(args.rename, "--rename")
+        if not data:
+            raise LightRAGValidationError(
+                "graph entity edit needs at least one property flag or --rename; "
+                "nothing was sent"
+            )
+        raw = await client.edit_entity(
+            args.name,
+            data,
+            allow_rename=args.rename is not None,
+            allow_merge=args.merge,
+        )
+        # HTTP 200 also carries a merge that failed after the other fields
+        # were written (partial_success): the edit did not fully happen.
+        summary = raw.get("operation_summary") or {}
+        done = summary.get("operation_status", "success") == "success"
+        return DispatchOutcome(raw, exit_code=0 if done else 1)
+    if sub == "delete":
+        _require_yes(args, "graph entity delete")
+        return DispatchOutcome(await client.delete_entity(args.name))
+    if sub == "merge":
+        _require_yes(args, "graph entity merge")
+        return DispatchOutcome(await client.merge_entities(args.sources, args.into))
+    raise LightRAGValidationError(f"Unsupported command: graph entity {sub}")
+
+
+async def _graph_relation_command(
+    client: LightRAGClient, args: argparse.Namespace
+) -> DispatchOutcome:
+    sub = args.relation_command
+    if sub in ("create", "edit"):
+        data = _property_args(args, _RELATION_PROPERTY_FLAGS)
+        if sub == "create":
+            raw = await client.create_relation(args.source, args.target, data)
+            return DispatchOutcome(raw)
+        if not data:
+            raise LightRAGValidationError(
+                "graph relation edit needs at least one property flag; nothing was sent"
+            )
+        return DispatchOutcome(
+            await client.edit_relation(args.source, args.target, data)
+        )
+    if sub == "delete":
+        _require_yes(args, "graph relation delete")
+        return DispatchOutcome(await client.delete_relation(args.source, args.target))
+    raise LightRAGValidationError(f"Unsupported command: graph relation {sub}")
 
 
 def _add_full_flag(parser: argparse.ArgumentParser) -> None:
@@ -616,6 +818,10 @@ async def dispatch_command(
             return DispatchOutcome(
                 await client.get_knowledge_graph(args.label, **kwargs)
             )
+        if args.graph_command == "entity":
+            return await _graph_entity_command(client, args)
+        if args.graph_command == "relation":
+            return await _graph_relation_command(client, args)
 
     if cmd == "documents":
         sub = args.documents_command
@@ -674,7 +880,7 @@ async def dispatch_command(
                 exit_code=1 if had_error else 0,
             )
         if sub == "delete":
-            _require_yes(args)
+            _require_yes(args, f"documents {sub}")
             raw = await client.delete_documents(
                 args.doc_ids,
                 delete_file=args.delete_file,
@@ -684,7 +890,7 @@ async def dispatch_command(
             started = raw.get("status") == "deletion_started"
             return DispatchOutcome(raw, exit_code=0 if started else 1)
         if sub == "clear":
-            _require_yes(args)
+            _require_yes(args, f"documents {sub}")
             raw = await client.clear_documents(
                 delete_parsed_files=args.delete_parsed_files,
                 clear_llm_cache=args.clear_llm_cache,

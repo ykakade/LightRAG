@@ -8,10 +8,10 @@
 - **Authentication:** Pass the server's API key via `--api-key` or `LIGHTRAG_API_KEY` (sent as `X-API-Key`). Static JWTs expire after `TOKEN_EXPIRE_HOURS` and are intentionally not used as long-lived client credentials. Note that `lightrag-server` accepts `X-API-Key` only when `LIGHTRAG_API_KEY` is configured on the server; an instance protected solely by `AUTH_ACCOUNTS` cannot be used from the CLI until `LIGHTRAG_API_KEY` is also set (a client-side login flow is not planned).
 - **Client-only isolation:** `lightrag_cli` depends only on the Python standard library and `aiohttp` and never imports the `lightrag` package or FastAPI. It is published on its own as `lightrag-cli` (source: `lightrag-cli/` in this repository), so the CLI installs without the server stack. `lightrag-hku` depends on the `lightrag-cli` release with its own version number, so a server installation also has the `lightrag` command (see RFC [#4947](https://github.com/HKUDS/LightRAG/issues/4947)).
 - **MCP hosts without a shell** (such as Claude Desktop) use the optional stdio adapter `lightrag-mcp` from the `lightrag-cli[mcp]` extra, a thin layer over this client: see [MCPServer.md](MCPServer.md).
-- **Composable JSON output and exit codes:** Every command writes one JSON document to `stdout` and errors to `stderr`, making it easy to pipe into `jq`, scripts, CI jobs, or shell-capable coding agents. The destructive commands `documents delete` and `documents clear` require `--yes` (see [Deleting documents](#deleting-documents)).
+- **Composable JSON output and exit codes:** Every command writes one JSON document to `stdout` and errors to `stderr`, making it easy to pipe into `jq`, scripts, CI jobs, or shell-capable coding agents. The destructive commands `documents delete`, `documents clear`, `graph entity delete`, `graph entity merge` and `graph relation delete` require `--yes` (see [Deleting documents](#deleting-documents) and [Curating the knowledge graph](#curating-the-knowledge-graph)).
   - `0` — Success.
   - `1` — Upstream API or connection error, or partial failure during multi-file `documents upload` (for multi-file uploads, every file's outcome—including `track_id`s of succeeded uploads and `error` messages of failed ones—is printed to `stdout` so callers know which files to retry).
-  - `1` is also returned when the server answers HTTP 200 but refuses or only partly performs a deletion (`documents delete` / `documents clear`, see below), and when a `--wait` ends on a failure: `documents status --wait` when any tracked document failed, `pipeline --wait` when the pipeline reports a recovery fence (`recovery.required`).
+  - `1` is also returned when the server answers HTTP 200 but refuses or only partly performs a deletion (`documents delete` / `documents clear`, see below), when `graph entity edit` reports a merge that failed after the other fields were written (`operation_status` other than `success`), when `graph entity exists` finds no entity, and when a `--wait` ends on a failure: `documents status --wait` when any tracked document failed, `pipeline --wait` when the pipeline reports a recovery fence (`recovery.required`).
   - `2` — Local configuration or input validation error rejected before any request is sent (for multi-file uploads, each path must be a regular file that can be opened for reading before the first upload begins).
   - `3` — A `--wait` gave up at `--wait-timeout`. The last state is still printed on `stdout`, so a caller can tell how far it got.
 
@@ -48,6 +48,9 @@ lightrag retrieve "graph indexing" --mode hybrid --chunk-top-k 8
 # Knowledge graph exploration
 lightrag graph search "LightRAG" --limit 10
 lightrag graph subgraph "LightRAG" --max-depth 2 --max-nodes 50
+
+# Knowledge graph curation (see "Curating the knowledge graph" below)
+lightrag graph entity merge "Elon Msk" "E. Musk" --into "Elon Musk" --yes
 
 # Document listing, tracking, text insertion, and local file uploads
 lightrag documents list --page 1 --page-size 20 --status processed --status failed
@@ -121,6 +124,48 @@ lightrag documents clear --yes
 - **A refusal exits `1`.** Both endpoints answer HTTP 200 with a `status`. Only `deletion_started` (delete) and `success` (clear) exit `0`; `busy`, `not_allowed`, `partial_success` and `fail` exit `1`. The whole response is printed either way, and its `message` says what happened.
 - **A deletion is asynchronous.** `deletion_started` means a background job started, not that it finished. It holds the pipeline from the moment it is accepted, so `lightrag pipeline --wait` returns once it is over; its outcome per document is in the pipeline history (`lightrag pipeline --history N`), and a deleted document no longer appears in `documents list`. It can still fail, retryably, while it rebuilds the entities and relations other documents also support.
 - **A clear is synchronous and has no time limit.** It can take long on a large workspace, so neither the default timeout nor `LIGHTRAG_TIMEOUT` applies to it; only an explicit `--timeout` does. If that limit expires, or a write is cut off by any timeout, the error says that the outcome is unknown: the server keeps going after the client gives up, so check with `lightrag status`.
+
+### Curating the knowledge graph
+
+The `graph entity` and `graph relation` commands fix what extraction got wrong — a duplicate entity, a wrong type, a stale description, a relation that should not exist — without the WebUI or hand-written REST calls. They call the same admin routes as the WebUI graph editor, so the server applies the same validation, locking and vector-index updates.
+
+```bash
+# Does an entity exist? (exit 0 when it does, 1 when it does not)
+lightrag graph entity exists "Tesla"
+
+# Create, update or rename an entity; only the flags given are sent
+lightrag graph entity create "Tesla" --type ORGANIZATION --description "Electric vehicle maker"
+lightrag graph entity edit "Tesla" --description "EV and battery maker"
+lightrag graph entity edit "Tesla" --rename "Tesla, Inc." --merge
+
+# Fold duplicates into one entity: their relations move to the target, they are deleted
+lightrag graph entity merge "Elon Msk" "E. Musk" --into "Elon Musk" --yes
+
+# Relations between two existing entities
+lightrag graph relation create "Elon Musk" "Tesla, Inc." --keywords "CEO" --description "Leads the company"
+lightrag graph relation edit "Elon Musk" "Tesla, Inc." --weight 0.5 --source-id ""
+lightrag graph relation delete "Elon Musk" "Tesla, Inc." --yes
+
+# Delete an entity and every relation it has
+lightrag graph entity delete "Tesla, Inc." --yes
+```
+
+| Command | Route | Notes |
+| --- | --- | --- |
+| `graph entity exists NAME` | `GET /graph/entity/exists` | Prints `{"exists": …}`; exit `1` when the entity is missing. |
+| `graph entity create NAME` | `POST /graph/entity/create` | `--type`, `--description`, `--source-id`, `--file-path`. An existing name is refused (HTTP 400). |
+| `graph entity edit NAME` | `POST /graph/entity/edit` | The same property flags, plus `--rename NEW_NAME`. `--merge` (with `--rename`) merges into `NEW_NAME` when it already exists instead of failing. At least one flag is required. |
+| `graph entity delete NAME --yes` | `DELETE /graph/entity/delete` | Also deletes the entity's relations. |
+| `graph entity merge SOURCE... --into TARGET --yes` | `POST /graph/entities/merge` | The target is created when it does not exist. |
+| `graph relation create SOURCE TARGET` | `POST /graph/relation/create` | `--description`, `--keywords`, `--weight`, `--source-id`, `--file-path`. Both entities must exist. |
+| `graph relation edit SOURCE TARGET` | `POST /graph/relation/edit` | The same property flags; at least one is required. |
+| `graph relation delete SOURCE TARGET --yes` | `DELETE /graph/relation/delete` | |
+
+- **Only the flags given are sent.** An omitted flag leaves the stored value as it is; an empty string (`--source-id ""`) is sent and sets the property to empty.
+- **Relation weight.** The server keeps a relation's weight at or above the number of its distinct source chunk IDs. To set a smaller, fractional weight, clear the sources in the same command: `--weight 0.5 --source-id ""`. A weight that is not a finite number exits `2` before anything is sent.
+- **Edges are undirected.** `SOURCE TARGET` and `TARGET SOURCE` name the same relation, and the server may answer with the endpoints swapped.
+- **Errors.** A missing entity or relation on `delete` is HTTP 404 and exits `1`. While the pipeline is indexing, or another graph edit holds the workspace, the server answers HTTP 409: retry after `lightrag pipeline --wait`.
+- **Python:** `LightRAGClient` has `entity_exists`, `create_entity`, `edit_entity`, `delete_entity`, `merge_entities`, `create_relation`, `edit_relation` and `delete_relation`, which take the property dictionaries the REST routes take. `edit_entity` returns HTTP 200 for a partly failed merge too: check `operation_summary["operation_status"]`.
 
 ## Python Client Usage
 

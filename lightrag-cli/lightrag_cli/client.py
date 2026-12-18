@@ -14,7 +14,7 @@ import math
 import mimetypes
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Sequence
+from typing import Any, BinaryIO, Mapping, Sequence
 from urllib.parse import quote, urlparse
 
 import aiohttp
@@ -234,6 +234,29 @@ def _optional_str_list(
             )
         items.append(cleaned)
     return items
+
+
+def _validate_properties(
+    value: Any, name: str, *, require_non_empty: bool = False
+) -> dict[str, Any]:
+    """Validate a graph property mapping before it is sent.
+
+    Keys must be non-blank strings. A number must be finite: ``json.dumps``
+    writes NaN and Infinity as bare tokens that are not JSON. Which keys and
+    value types are allowed is the server's to decide.
+    """
+    if not isinstance(value, Mapping):
+        raise LightRAGValidationError(f"'{name}' must be a mapping")
+    if require_non_empty and not value:
+        raise LightRAGValidationError(f"'{name}' must name at least one property")
+    properties: dict[str, Any] = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not key.strip():
+            raise LightRAGValidationError(f"'{name}' keys must be non-empty strings")
+        if isinstance(item, float) and not math.isfinite(item):
+            raise LightRAGValidationError(f"'{name}.{key}' must be a finite number")
+        properties[key] = item
+    return properties
 
 
 def _extract_error_detail(payload: Any, fallback_text: str) -> str:
@@ -629,3 +652,143 @@ class LightRAGClient:
                 content_type=content_type,
             )
             return await self._request("POST", "/documents/upload", data=form)
+
+    # -- knowledge graph curation -------------------------------------------
+    #
+    # Thin wrappers over the server's admin graph-write routes. The server
+    # validates the property keys and values and the relation weight contract,
+    # so the client checks only what it must send: non-blank names, a mapping
+    # of properties with string keys, and numbers that encode as JSON. Every
+    # write may answer HTTP 409 while the pipeline or another admin write holds
+    # the workspace: that is LightRAGAPIError with status 409, and the request
+    # can be retried once the pipeline is idle.
+
+    async def entity_exists(self, name: str) -> dict[str, Any]:
+        """Return ``{"exists": bool}`` via ``GET /graph/entity/exists``."""
+        cleaned = _require_non_empty_str(name, "name")
+        return await self._request(
+            "GET", "/graph/entity/exists", params={"name": cleaned}
+        )
+
+    async def create_entity(
+        self, entity_name: str, entity_data: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Create an entity via ``POST /graph/entity/create``.
+
+        ``entity_data`` holds its properties (``entity_type``, ``description``,
+        ``source_id``, ``file_path``); the server rejects a name that exists.
+        """
+        body = {
+            "entity_name": _require_non_empty_str(entity_name, "entity_name"),
+            "entity_data": _validate_properties(entity_data, "entity_data"),
+        }
+        return await self._request("POST", "/graph/entity/create", json_body=body)
+
+    async def edit_entity(
+        self,
+        entity_name: str,
+        updated_data: Mapping[str, Any],
+        *,
+        allow_rename: bool = False,
+        allow_merge: bool = False,
+    ) -> dict[str, Any]:
+        """Update an entity via ``POST /graph/entity/edit``.
+
+        A rename puts the new name in ``updated_data["entity_name"]`` and needs
+        ``allow_rename``. ``allow_merge`` lets a rename onto an existing name
+        merge into it. HTTP 200 also carries a merge that failed after the
+        other fields were updated: read
+        ``operation_summary["operation_status"]`` (``success``,
+        ``partial_success`` or ``failure``).
+        """
+        body = {
+            "entity_name": _require_non_empty_str(entity_name, "entity_name"),
+            "updated_data": _validate_properties(
+                updated_data, "updated_data", require_non_empty=True
+            ),
+            "allow_rename": _validate_bool(allow_rename, "allow_rename"),
+            "allow_merge": _validate_bool(allow_merge, "allow_merge"),
+        }
+        return await self._request("POST", "/graph/entity/edit", json_body=body)
+
+    async def delete_entity(self, entity_name: str) -> dict[str, Any]:
+        """Delete an entity and all its relations via ``DELETE /graph/entity/delete``.
+
+        An entity that does not exist answers HTTP 404 (``LightRAGAPIError``).
+        """
+        body = {"entity_name": _require_non_empty_str(entity_name, "entity_name")}
+        return await self._request("DELETE", "/graph/entity/delete", json_body=body)
+
+    async def merge_entities(
+        self, entities_to_change: Sequence[str], entity_to_change_into: str
+    ) -> dict[str, Any]:
+        """Merge entities into one via ``POST /graph/entities/merge``.
+
+        The source entities are deleted and their relations move to the
+        target, which is created when it does not exist.
+        """
+        sources = _optional_str_list(entities_to_change, "entities_to_change")
+        if not sources:
+            raise LightRAGValidationError(
+                "'entities_to_change' must be a non-empty list"
+            )
+        body = {
+            "entities_to_change": sources,
+            "entity_to_change_into": _require_non_empty_str(
+                entity_to_change_into, "entity_to_change_into"
+            ),
+        }
+        return await self._request("POST", "/graph/entities/merge", json_body=body)
+
+    async def create_relation(
+        self,
+        source_entity: str,
+        target_entity: str,
+        relation_data: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Create a relation between two existing entities via ``POST /graph/relation/create``.
+
+        ``relation_data`` holds ``description``, ``keywords``, ``weight``,
+        ``source_id`` and ``file_path``. The weight must stay at or above the
+        number of distinct source IDs; omit ``source_id`` for a smaller,
+        fractional weight.
+        """
+        body = {
+            "source_entity": _require_non_empty_str(source_entity, "source_entity"),
+            "target_entity": _require_non_empty_str(target_entity, "target_entity"),
+            "relation_data": _validate_properties(relation_data, "relation_data"),
+        }
+        return await self._request("POST", "/graph/relation/create", json_body=body)
+
+    async def edit_relation(
+        self,
+        source_entity: str,
+        target_entity: str,
+        updated_data: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Update a relation via ``POST /graph/relation/edit``.
+
+        To lower the weight below the current evidence count, set
+        ``source_id`` to an empty string in the same edit.
+        """
+        body = {
+            "source_id": _require_non_empty_str(source_entity, "source_entity"),
+            "target_id": _require_non_empty_str(target_entity, "target_entity"),
+            "updated_data": _validate_properties(
+                updated_data, "updated_data", require_non_empty=True
+            ),
+        }
+        return await self._request("POST", "/graph/relation/edit", json_body=body)
+
+    async def delete_relation(
+        self, source_entity: str, target_entity: str
+    ) -> dict[str, Any]:
+        """Delete a relation via ``DELETE /graph/relation/delete``.
+
+        A relation that does not exist answers HTTP 404 (``LightRAGAPIError``).
+        """
+        body = {
+            "source_entity": _require_non_empty_str(source_entity, "source_entity"),
+            "target_entity": _require_non_empty_str(target_entity, "target_entity"),
+        }
+        return await self._request("DELETE", "/graph/relation/delete", json_body=body)
