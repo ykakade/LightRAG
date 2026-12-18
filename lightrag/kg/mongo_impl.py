@@ -2764,36 +2764,47 @@ class MongoGraphStorage(BaseGraphStorage):
             - Outgoing edges: (queried_node, connected_node)
             - Incoming edges: (connected_node, queried_node)
 
-        A self-loop appears ONCE: it matches both the outbound and the inbound
-        query, and listing it from each would report one edge as two
-        (``BaseGraphStorage.get_node_edges``, and this class's own
-        ``get_node_edges``, which returns it once).
+        A self-loop appears once. Outgoing edges precede incoming edges.
         """
         result = {node_id: [] for node_id in node_ids}
-
-        # Query outgoing edges (where node is the source)
-        outgoing_cursor = self.edge_collection.find(
-            {"source_node_id": {"$in": node_ids}},
-            {"source_node_id": 1, "target_node_id": 1},
+        # Each id occurs in both $in arrays. Use the same count guard as
+        # degree lookups, with the byte budget accounting for both copies.
+        batches = _chunk_by_budget(
+            list(result),
+            lambda node: 2 * _estimate_doc_bytes(node),
+            _GRAPH_BATCH_QUERY_MAX_PAYLOAD_BYTES,
+            _NODE_DEGREES_BATCH_CHUNK_SIZE,
         )
-        async for edge in outgoing_cursor:
-            source = edge["source_node_id"]
-            target = edge["target_node_id"]
-            result[source].append((source, target))
+        for chunk, size in batches:
+            incoming = {node: [] for node in chunk}
+            clauses = [
+                {"source_node_id": {"$in": chunk}},
+                {"target_node_id": {"$in": chunk}},
+            ]
+            # MongoDB returns a document matching both arms of $or once.
+            # If doubling a single large id exceeds the budget, keep the
+            # directional reads so an otherwise valid lookup still fits.
+            queries = (
+                clauses
+                if size > _GRAPH_BATCH_QUERY_MAX_PAYLOAD_BYTES
+                else [{"$or": clauses}]
+            )
+            for index, query in enumerate(queries):
+                cursor = self.edge_collection.find(
+                    query, {"_id": 0, "source_node_id": 1, "target_node_id": 1}
+                )
+                async for edge in cursor:
+                    source, target = edge["source_node_id"], edge["target_node_id"]
+                    pair = (source, target)
+                    # Only fill endpoints in this chunk. A crossing edge
+                    # will also be returned in the other endpoint's chunk.
+                    if index == 0 and source in incoming:
+                        result[source].append(pair)
+                    if target in incoming and source != target:
+                        incoming[target].append(pair)
 
-        # Query incoming edges (where node is the target)
-        incoming_cursor = self.edge_collection.find(
-            {"target_node_id": {"$in": node_ids}},
-            {"source_node_id": 1, "target_node_id": 1},
-        )
-        async for edge in incoming_cursor:
-            source = edge["source_node_id"]
-            target = edge["target_node_id"]
-            # A self-loop was already listed by the outbound pass above (its
-            # source is the same requested id), so skip it here -- one edge,
-            # one tuple. Same guard as pgtable_impl.get_nodes_edges_batch.
-            if target != source:
-                result[target].append((source, target))
+            for node, edges in incoming.items():
+                result[node].extend(edges)
 
         return result
 

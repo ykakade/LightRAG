@@ -1,10 +1,8 @@
 """Self-loop LISTING contract for ``MongoGraphStorage``.
 
 ``BaseGraphStorage.get_node_edges``: a self-loop appears ONCE and is never
-hidden. This backend walks its outbound and inbound matches separately, so
-without a guard it reports one edge as two -- the same guard
-``pgtable_impl.get_nodes_edges_batch`` carries
-(``test_get_nodes_edges_batch_self_loop_counted_once``).
+hidden. A match on
+both endpoints must produce just one listing for the node.
 
 Listing it at all is deliberate even though ``BaseGraphStorage.node_degree``
 says a graph must not CONTAIN a self-loop: entity deletion, rename, merge and
@@ -49,24 +47,19 @@ class _AsyncCursor:
 
 
 def _make_find_side_effect(edges: list[dict]):
-    """Mock ``find`` for both read shapes: ``get_nodes_edges_batch``'s separate
-    outbound and inbound ``$in`` queries, and ``get_node_edges``'s single
-    bidirectional ``$or`` -- each returning only its own matches, so the two
-    methods are compared on what MongoDB would really hand them."""
+    """Match each document once even if both branches of an $or match."""
 
     def _find(query, projection=None, **kwargs):
-        if "$or" in query:
-            node_id = query["$or"][0]["source_node_id"]
-            return _AsyncCursor(
-                [
-                    e
-                    for e in edges
-                    if node_id in (e["source_node_id"], e["target_node_id"])
-                ]
-            )
-        field = "source_node_id" if "source_node_id" in query else "target_node_id"
-        ids = set(query[field]["$in"])
-        return _AsyncCursor([e for e in edges if e[field] in ids])
+        def matches(edge, clause):
+            field, value = next(iter(clause.items()))
+            if isinstance(value, dict):
+                return edge[field] in value["$in"]
+            return edge[field] == value
+
+        clauses = query.get("$or", [query])
+        return _AsyncCursor(
+            e for e in edges if any(matches(e, clause) for clause in clauses)
+        )
 
     return _find
 
@@ -125,3 +118,68 @@ class TestGetNodesEdgesBatchSelfLoop:
 
         assert result["A"].count(("A", "A")) == 1
         assert len(result["A"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_batch_reads_shared_edges_once_and_projects_only_endpoints():
+    s = _make_storage(list(reversed(_PLAIN)))
+    result = await s.get_nodes_edges_batch(["A", "B", "A", "isolated"])
+    assert result == {
+        "A": [("A", "B"), ("C", "A")],
+        "B": [("A", "B")],
+        "isolated": [],
+    }
+    ids = ["A", "B", "isolated"]
+    s.edge_collection.find.assert_called_once_with(
+        {"$or": [{"source_node_id": {"$in": ids}}, {"target_node_id": {"$in": ids}}]},
+        {"_id": 0, "source_node_id": 1, "target_node_id": 1},
+    )
+
+
+@pytest.mark.asyncio
+async def test_empty_batch_skips_database():
+    s = _make_storage(_PLAIN)
+    assert await s.get_nodes_edges_batch([]) == {}
+    s.edge_collection.find.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["count", "bytes"])
+async def test_cross_batch_edges_are_listed_once_per_endpoint(monkeypatch, limit):
+    from lightrag.kg import mongo_impl
+
+    a, b = "甲" * 20, "乙" * 20
+    if limit == "count":
+        monkeypatch.setattr(mongo_impl, "_NODE_DEGREES_BATCH_CHUNK_SIZE", 1)
+    else:
+        # One UTF-8 id fits twice, but two ids in both branches do not.
+        monkeypatch.setattr(mongo_impl, "_GRAPH_BATCH_QUERY_MAX_PAYLOAD_BYTES", 160)
+    s = _make_storage([{"source_node_id": a, "target_node_id": b}])
+    assert await s.get_nodes_edges_batch([a, b, a]) == {a: [(a, b)], b: [(a, b)]}
+    assert s.edge_collection.find.call_count == 2
+    for call, node in zip(s.edge_collection.find.call_args_list, [a, b]):
+        assert call.args[0]["$or"] == [
+            {"source_node_id": {"$in": [node]}},
+            {"target_node_id": {"$in": [node]}},
+        ]
+
+
+@pytest.mark.asyncio
+async def test_large_single_id_can_still_use_directional_reads(monkeypatch):
+    from lightrag.kg import mongo_impl
+
+    monkeypatch.setattr(mongo_impl, "_GRAPH_BATCH_QUERY_MAX_PAYLOAD_BYTES", 100)
+    node = "x" * 80
+    s = _make_storage(
+        [
+            {"source_node_id": src, "target_node_id": tgt}
+            for src, tgt in [(node, node), ("B", node), (node, "C")]
+        ]
+    )
+    assert await s.get_nodes_edges_batch([node]) == {
+        node: [(node, node), (node, "C"), ("B", node)]
+    }
+    assert [call.args[0] for call in s.edge_collection.find.call_args_list] == [
+        {"source_node_id": {"$in": [node]}},
+        {"target_node_id": {"$in": [node]}},
+    ]
