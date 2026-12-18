@@ -10,6 +10,7 @@ pytest.importorskip(
     reason="pymongo is required for Mongo storage tests",
 )
 
+from pymongo import UpdateOne
 from pymongo.errors import PyMongoError, BulkWriteError, DuplicateKeyError
 
 from lightrag.kg.mongo_impl import (
@@ -1262,6 +1263,68 @@ class _FakeFindCursor:
         if self._error is not None:
             raise self._error
         return self._docs
+
+
+class TestMongoDocStatusUpsert:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "record_limit, byte_limit, sizes",
+        [(2, 0, [2, 1]), (0, 100, [1, 1, 1]), (0, 0, [3])],
+    )
+    async def test_bulk_limits_and_status_fields(
+        self, monkeypatch, record_limit, byte_limit, sizes
+    ):
+        monkeypatch.setenv("MONGO_UPSERT_MAX_RECORDS_PER_BATCH", str(record_limit))
+        monkeypatch.setenv("MONGO_UPSERT_MAX_PAYLOAD_BYTES", str(byte_limit))
+        storage = MongoDocStatusStorage("doc_status", {}, None)
+        storage._data = AsyncMock()
+        await storage.upsert(
+            {
+                "a": {"status": "pending"},
+                "b": {"status": "processed", "chunks_list": ["chunk-42"]},
+                "c": {"status": "failed", "error_msg": "x" * 150},
+            }
+        )
+
+        calls = storage._data.bulk_write.await_args_list
+        assert [len(call.args[0]) for call in calls] == sizes
+        assert all(call.kwargs == {"ordered": False} for call in calls)
+        assert [op for call in calls for op in call.args[0]] == [
+            UpdateOne({"_id": row["_id"]}, {"$set": row}, upsert=True)
+            for row in [
+                {"_id": "a", "status": "pending", "chunks_list": []},
+                {"_id": "b", "status": "processed", "chunks_list": ["chunk-42"]},
+                {
+                    "_id": "c",
+                    "status": "failed",
+                    "error_msg": "x" * 150,
+                    "chunks_list": [],
+                },
+            ]
+        ]
+        storage._data.update_one.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_single_status_transition(self):
+        storage = MongoDocStatusStorage("doc_status", {}, None)
+        storage._data = AsyncMock()
+        await storage.upsert({"doc-7": {"status": "processing"}})
+        storage._data.update_one.assert_awaited_once_with(
+            {"_id": "doc-7"},
+            {"$set": {"_id": "doc-7", "status": "processing", "chunks_list": []}},
+            upsert=True,
+        )
+        storage._data.bulk_write.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_bulk_failure_stops_later_batches(self, monkeypatch):
+        monkeypatch.setenv("MONGO_UPSERT_MAX_RECORDS_PER_BATCH", "2")
+        storage = MongoDocStatusStorage("doc_status", {}, None)
+        storage._data = AsyncMock()
+        storage._data.bulk_write.side_effect = [None, PyMongoError("second bulk"), None]
+        with pytest.raises(PyMongoError, match="second bulk"):
+            await storage.upsert({str(i): {"status": "pending"} for i in range(5)})
+        assert storage._data.bulk_write.await_count == 2
 
 
 class TestMongoDocStatusLookup:

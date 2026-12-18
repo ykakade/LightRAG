@@ -817,6 +817,11 @@ class MongoDocStatusStorage(DocStatusStorage):
 
         self._collection_name = self.final_namespace
 
+        (
+            self._max_upsert_payload_bytes,
+            self._max_upsert_records_per_batch,
+        ) = _resolve_upsert_batch_limits()
+
     async def initialize(self):
         async with get_data_init_lock():
             if self.db is None:
@@ -873,17 +878,41 @@ class MongoDocStatusStorage(DocStatusStorage):
         logger.debug(f"[{self.workspace}] Inserting {len(data)} to {self.namespace}")
         if not data:
             return
-        update_tasks: list[Any] = []
-        for i, (k, v) in enumerate(data.items(), start=1):
-            # Ensure chunks_list field exists and is an array
-            if "chunks_list" not in v:
-                v["chunks_list"] = []
-            data[k]["_id"] = k
-            update_tasks.append(
-                self._data.update_one({"_id": k}, {"$set": v}, upsert=True)
+        # Bound the number of pending UpdateOne objects as well as the size
+        # of each command. Status rows can carry large chunk lists.
+        operations: list[tuple[Any, int, str]] = []
+        limit = self._max_upsert_records_per_batch
+        for i, (doc_id, row) in enumerate(data.items(), start=1):
+            row.setdefault("chunks_list", [])
+            row["_id"] = doc_id
+            selector = {"_id": doc_id}
+            update = {"$set": row}
+            if len(data) == 1:
+                # Keep the common pipeline state transition on update_one.
+                await self._data.update_one(selector, update, upsert=True)
+                return
+
+            operations.append(
+                (
+                    UpdateOne(selector, update, upsert=True),
+                    _estimate_doc_bytes(row),
+                    doc_id,
+                )
             )
             await _cooperative_yield(i)
-        await asyncio.gather(*update_tasks)
+            if len(operations) == limit or i == len(data):
+                # Distinct ids are independent. A failed bulk may have applied
+                # some updates, so propagate the error and stop submitting work.
+                await _run_batched_bulk_write(
+                    self._data,
+                    operations,
+                    max_payload_bytes=self._max_upsert_payload_bytes,
+                    max_records_per_batch=limit,
+                    ordered=False,
+                    log_prefix=f"[{self.workspace}] {self.namespace}",
+                    what="upsert",
+                )
+                operations.clear()
 
     async def get_status_counts(self) -> dict[str, int]:
         """Get counts of documents in each status"""
