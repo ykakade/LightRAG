@@ -5211,6 +5211,28 @@ class OpenSearchGraphStorage(BaseGraphStorage):
 
     # --- Batch operations ---
 
+    async def _read_node_docs(
+        self, node_ids: list[str], *, source: bool = True
+    ) -> list[dict]:
+        """Return confirmed hits in request order, propagating shard failures."""
+        if not node_ids:
+            return []
+        response = await self.client.mget(
+            index=self._nodes_index, body={"ids": node_ids}, _source=source
+        )
+        docs = response.get("docs")
+        if not isinstance(docs, list) or len(docs) != len(node_ids):
+            raise RuntimeError(
+                f"OpenSearch mget for {len(node_ids)} node ids returned "
+                f"{len(docs) if isinstance(docs, list) else 'no'} items, "
+                f"expected exactly {len(node_ids)}"
+            )
+        return [
+            item
+            for node_id, item in zip(node_ids, docs)
+            if _interpret_mget_item(item, node_id, require_source=source) is not None
+        ]
+
     async def get_nodes_batch(self, node_ids: list[str]) -> dict[str, dict]:
         """Batch-fetch multiple nodes by ID.
 
@@ -5223,23 +5245,11 @@ class OpenSearchGraphStorage(BaseGraphStorage):
             return {}
         requested = list(dict.fromkeys(node_ids))
         try:
-            response = await self.client.mget(
-                index=self._nodes_index, body={"ids": requested}
-            )
-            docs = response.get("docs")
-            if not isinstance(docs, list) or len(docs) != len(requested):
-                raise RuntimeError(
-                    f"OpenSearch mget for {len(requested)} node ids returned "
-                    f"{len(docs) if isinstance(docs, list) else 'no'} items, "
-                    f"expected exactly {len(requested)}"
-                )
             result = {}
-            for node_id, item in zip(requested, docs):
-                interpreted = _interpret_mget_item(item, node_id)
-                if interpreted is not None:
-                    data = interpreted["_source"]
-                    data["_id"] = interpreted["_id"]
-                    result[node_id] = data
+            for doc in await self._read_node_docs(requested):
+                data = doc["_source"]
+                data["_id"] = doc["_id"]
+                result[doc["_id"]] = data
             return result
         except OpenSearchException as e:
             if _is_missing_index_error(e):
@@ -5639,21 +5649,8 @@ class OpenSearchGraphStorage(BaseGraphStorage):
         if not self._indices_ready:
             return set()
         try:
-            response = await self.client.mget(
-                index=self._nodes_index, body={"ids": node_ids}
-            )
-            docs = response.get("docs")
-            if not isinstance(docs, list) or len(docs) != len(node_ids):
-                raise RuntimeError(
-                    f"OpenSearch mget for {len(node_ids)} node ids returned "
-                    f"{len(docs) if isinstance(docs, list) else 'no'} items, "
-                    f"expected exactly {len(node_ids)}"
-                )
-            return {
-                node_id
-                for node_id, item in zip(node_ids, docs)
-                if _interpret_mget_item(item, node_id, require_source=False) is not None
-            }
+            docs = await self._read_node_docs(node_ids, source=False)
+            return {doc["_id"] for doc in docs}
         except OpenSearchException as e:
             if _is_missing_index_error(e):
                 self._mark_indices_missing()
@@ -6536,6 +6533,43 @@ class OpenSearchGraphStorage(BaseGraphStorage):
         # Escape backslash first, then wildcard metacharacters
         return value.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?")
 
+    async def _read_bfs_level(
+        self, candidates: list[str], remaining: int
+    ) -> tuple[list[dict], bool]:
+        """Return admitted node documents and whether a real node was cut."""
+        # Resolve dangling endpoints BEFORE ranking: they must neither
+        # consume the degree budget nor prove truncation. Pay an extra
+        # round trip only when we can skip more than half the candidate
+        # sources. At an exact fill the existence probe alone suffices.
+        defer_sources = len(candidates) > 2 * remaining
+        real_docs = await self._read_node_docs(candidates, source=not defer_sources)
+        if 0 < remaining < len(real_docs):
+            level_degrees = await self.node_degrees_batch(
+                [doc["_id"] for doc in real_docs[:_GRAPH_DEGREE_RANK_MAX_CANDIDATES]]
+            )
+            real_docs.sort(
+                key=lambda doc: (-level_degrees.get(doc["_id"], 0), doc["_id"])
+            )
+
+        if not defer_sources or not remaining:
+            return real_docs[:remaining], len(real_docs) > remaining
+
+        # A node can disappear between the probe and the source read.
+        # Backfill in rank order, doubling the batch on retries so even
+        # a concurrent bulk deletion cannot force one request per id.
+        admitted = []
+        offset = 0
+        batch_size = remaining
+        while offset < len(real_docs):
+            batch = real_docs[offset : offset + batch_size]
+            offset += len(batch)
+            admitted.extend(await self._read_node_docs([doc["_id"] for doc in batch]))
+            if len(admitted) >= remaining:
+                truncated = offset < len(real_docs) or len(admitted) > remaining
+                return admitted[:remaining], truncated
+            batch_size *= 2
+        return admitted, False
+
     async def _bfs_subgraph(
         self, start_label: str, max_depth: int, max_nodes: int
     ) -> KnowledgeGraph:
@@ -6590,56 +6624,9 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                         next_level_seen.add(candidate)
                         next_level_candidates.append(candidate)
 
-            # Resolve which candidates are real nodes before making any
-            # capacity decision: an edge only guarantees its source node
-            # exists (see upsert_edge), so a candidate may be a dangling
-            # target with no node document. Deciding truncation/capacity from
-            # raw edge endpoints would let a dangling id steal a real node's
-            # slot, or falsely report truncation when nothing real was cut.
-            real_docs = []
-            if next_level_candidates:
-                node_resp = await self.client.mget(
-                    index=self._nodes_index, body={"ids": next_level_candidates}
-                )
-                real_docs = [
-                    doc
-                    for doc in node_resp["docs"]
-                    if doc.get("found") and doc["_id"] not in seen_nodes
-                ]
-
-            # mget answers in request order, so an overflowing level needs the
-            # contract's ranking before the cap reads it. Only an overflowing
-            # level pays: a level that fits is admitted whole, and the contract
-            # binds which nodes survive, not their order.
-            # The candidate cap matters more here than on the PPL path: the
-            # level edge query asks for `size: 10000`, so a level can carry up
-            # to ~20k endpoints, past both `index.max_terms_count` and the
-            # bucket budget the degree aggregations request.
-            # Gate on the slots actually left rather than on level overflow
-            # alone: once the cap is full nothing here can be admitted, so the
-            # ranking would buy an aggregation over up to
-            # _GRAPH_DEGREE_RANK_MAX_CANDIDATES ids and change no output. The
-            # mget above stays unconditional -- a full-cap level still has to
-            # resolve real nodes to report truncation honestly.
-            remaining = max_nodes - len(seen_nodes)
-            if 0 < remaining < len(real_docs):
-                level_degrees = await self.node_degrees_batch(
-                    [
-                        doc["_id"]
-                        for doc in real_docs[:_GRAPH_DEGREE_RANK_MAX_CANDIDATES]
-                    ]
-                )
-                real_docs.sort(
-                    key=lambda doc: (-level_degrees.get(doc["_id"], 0), doc["_id"])
-                )
-
-            new_docs = []
-            for doc in real_docs:
-                if len(seen_nodes) + len(new_docs) >= max_nodes:
-                    truncated_by_cap = True
-                    break
-                new_docs.append(doc)
-
+            new_docs, truncated_by_cap = await self._read_bfs_level(
+                next_level_candidates, max(max_nodes - len(seen_nodes), 0)
+            )
             for doc in new_docs:
                 seen_nodes.add(doc["_id"])
                 result.nodes.append(

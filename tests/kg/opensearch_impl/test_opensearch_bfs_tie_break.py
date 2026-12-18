@@ -105,10 +105,14 @@ def _search_side_effect(edges):
 
 
 def _mget_side_effect(real_ids):
-    async def _mget(index=None, body=None, **kwargs):
+    async def _mget(index=None, body=None, _source=True, **kwargs):
         return {
             "docs": [
-                {"_id": nid, "found": True, "_source": {"entity_type": "person"}}
+                {
+                    "_id": nid,
+                    "found": True,
+                    **({"_source": {"entity_type": "person"}} if _source else {}),
+                }
                 if nid in real_ids
                 else {"_id": nid, "found": False}
                 for nid in body["ids"]
@@ -160,6 +164,8 @@ async def test_bfs_level_that_fits_keeps_every_node():
 
     assert sorted(node.id for node in result.nodes) == ["A", "X", "Y", "Z"]
     assert result.is_truncated is False
+    # Start node and a single full read of the level.
+    assert storage.client.mget.await_count == 2
 
 
 def _ppl_response(edges):
@@ -235,10 +241,40 @@ async def test_bfs_degree_lookup_is_capped_on_a_single_wide_level():
     storage.client.mget = AsyncMock(side_effect=_mget_side_effect({"A", *neighbours}))
     storage.node_degrees_batch = AsyncMock(return_value={})
 
-    await storage.get_knowledge_graph("A", max_depth=1, max_nodes=1000)
+    result = await storage.get_knowledge_graph("A", max_depth=1, max_nodes=1000)
+
+    _, probe, fetch = storage.client.mget.await_args_list
+    assert probe.kwargs["_source"] is False
+    assert probe.kwargs["body"]["ids"] == neighbours
+    assert fetch.kwargs["body"]["ids"] == sorted(neighbours)[:999]
+    assert len(result.nodes) == 1000
+    assert result.nodes[-1].properties["entity_type"] == "person"
+    assert result.is_truncated
 
     ranked = storage.node_degrees_batch.await_args.args[0]
     assert len(ranked) == _GRAPH_DEGREE_RANK_MAX_CANDIDATES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("survivors, truncated", [({"X", "Y"}, True), ({"X"}, False)])
+async def test_bfs_backfills_a_disappearing_winner(survivors, truncated):
+    storage = _make_storage()
+    real_ids = {"A", "X", "Y", "Z"}
+    read = _mget_side_effect(real_ids)
+
+    async def delete_after_probe(**kwargs):
+        response = await read(**kwargs)
+        if kwargs.get("_source") is False:
+            # Z wins on degree, then disappears before its properties are read.
+            real_ids.intersection_update({"A", *survivors})
+        return response
+
+    storage.client.mget.side_effect = delete_after_probe
+    result = await storage.get_knowledge_graph("A", max_depth=1, max_nodes=2)
+
+    assert storage.client.mget.await_args_list[2].kwargs["body"]["ids"] == ["Z"]
+    assert [node.id for node in result.nodes] == ["A", "X"]
+    assert result.is_truncated is truncated
 
 
 @pytest.mark.asyncio
@@ -287,6 +323,7 @@ async def test_bfs_skips_the_degree_lookup_once_the_cap_is_full():
     result = await storage.get_knowledge_graph("A", max_depth=3, max_nodes=4)
 
     storage.node_degrees_batch.assert_not_awaited()
+    assert storage.client.mget.await_args.kwargs["_source"] is False
     assert sorted(node.id for node in result.nodes) == ["A", "X", "Y", "Z"]
     assert result.is_truncated is True
 
