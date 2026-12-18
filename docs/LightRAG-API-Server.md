@@ -347,6 +347,16 @@ Hiding the admin UI from query users is a UX split, **not** a security boundary:
 
 > **`WHITELIST_PATHS` is written without the prefix.** Its entries are internal route paths, exactly as the routes are declared. The mount prefix is removed before matching, in both forwarding styles, so with `LIGHTRAG_API_PREFIX=/site01` the shipped default `WHITELIST_PATHS=/health,/api/*` is already correct and exempts `/site01/health` as the browser sees it. Writing the browser-visible form (`WHITELIST_PATHS=/site01/health`) matches nothing and makes those paths require authentication.
 
+### Exporting the Knowledge Graph View
+
+The **Export Graph** button (download icon) in the graph viewer's bottom-left toolbar saves what the viewer is showing. The export runs in the browser and makes no server request:
+
+- **PNG image (current view)**: the canvas as drawn, at the screen's pixel density, over the theme's background color. It includes the nodes, edges, labels and highlighting on screen.
+- **JSON (displayed nodes and edges)**: a `lightrag-graph-view` document (`version: 1`) with the query that loaded the view (`label`, `max_depth`, `max_nodes`), every displayed node (ID, labels, properties, and its current `x` / `y` / `size` / `color`) and every displayed edge (endpoints and properties).
+- **GraphML (Gephi, yEd, Cytoscape)**: GraphML 1.0 that NetworkX's `read_graphml` also loads. Each node and edge property becomes a typed attribute (`long`, `double`, `boolean` or `string`; a list or object property is written as a JSON string). Each node also carries `label`, `x`, `y`, `size`, a hex `color` and Gephi's `r` / `g` / `b`, so the layout opens as it looked in the viewer. A property whose name collides with one of these is written as `property.<name>`. The query is stored as graph attributes (`query_label`, `query_max_depth`, `query_max_nodes`).
+
+Files are named `lightrag-graph-<label>-<YYYYMMDD-HHMMSS>.<ext>` (`all` for the `*` label). The data exports contain only what the viewer loaded, which the **Max Nodes** and **Max Query Depth** settings bound. To export a whole workspace, use `lightrag-export-graph` instead (see [README_EXPORT_GRAPH.md](../lightrag/tools/README_EXPORT_GRAPH.md)).
+
 ### Launching LightRAG Server with Docker
 
 Using Docker Compose is the most convenient way to deploy and run the LightRAG Server.

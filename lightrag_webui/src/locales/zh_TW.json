@@ -295,6 +295,17 @@
         "fullScreen": "全螢幕",
         "windowed": "視窗"
       },
+      "exportControl": {
+        "exportGraph": "匯出圖譜",
+        "formats": {
+          "png": "PNG 圖片（目前檢視）",
+          "json": "JSON（顯示的節點和邊）",
+          "graphml": "GraphML（Gephi、yEd、Cytoscape）"
+        },
+        "saved": "已儲存 {{fileName}}",
+        "failed": "圖譜匯出失敗：{{error}}",
+        "empty": "沒有可匯出的圖譜"
+      },
       "legendControl": {
         "toggleLegend": "切換圖例顯示"
       }

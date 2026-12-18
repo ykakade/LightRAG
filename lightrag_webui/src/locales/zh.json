@@ -295,6 +295,17 @@
         "fullScreen": "全屏",
         "windowed": "窗口"
       },
+      "exportControl": {
+        "exportGraph": "导出图谱",
+        "formats": {
+          "png": "PNG 图片（当前视图）",
+          "json": "JSON（显示的节点和边）",
+          "graphml": "GraphML（Gephi、yEd、Cytoscape）"
+        },
+        "saved": "已保存 {{fileName}}",
+        "failed": "图谱导出失败：{{error}}",
+        "empty": "没有可导出的图谱"
+      },
       "legendControl": {
         "toggleLegend": "切换图例显示"
       }

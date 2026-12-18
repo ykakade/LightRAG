@@ -295,6 +295,17 @@
         "fullScreen": "Vollbild",
         "windowed": "Fenstermodus"
       },
+      "exportControl": {
+        "exportGraph": "Graph exportieren",
+        "formats": {
+          "png": "PNG-Bild (aktuelle Ansicht)",
+          "json": "JSON (angezeigte Knoten und Kanten)",
+          "graphml": "GraphML (Gephi, yEd, Cytoscape)"
+        },
+        "saved": "{{fileName}} gespeichert",
+        "failed": "Graph-Export fehlgeschlagen: {{error}}",
+        "empty": "Es gibt keinen Graphen zum Exportieren"
+      },
       "legendControl": {
         "toggleLegend": "Legende umschalten"
       }

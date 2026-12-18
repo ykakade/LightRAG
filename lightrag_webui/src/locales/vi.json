@@ -295,6 +295,17 @@
         "fullScreen": "Toàn Màn Hình",
         "windowed": "Chế Độ Cửa Sổ"
       },
+      "exportControl": {
+        "exportGraph": "Xuất đồ thị",
+        "formats": {
+          "png": "Ảnh PNG (chế độ xem hiện tại)",
+          "json": "JSON (các nút và cạnh đang hiển thị)",
+          "graphml": "GraphML (Gephi, yEd, Cytoscape)"
+        },
+        "saved": "Đã lưu {{fileName}}",
+        "failed": "Xuất đồ thị thất bại: {{error}}",
+        "empty": "Không có đồ thị để xuất"
+      },
       "legendControl": {
         "toggleLegend": "Bật/Tắt Chú Thích"
       }

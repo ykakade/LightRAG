@@ -347,6 +347,16 @@ lightrag-server --port 9621
 
 > **`WHITELIST_PATHS` 不带前缀书写。** 它的条目是内部路由路径，与路由声明时完全一致。匹配前会先剥离挂载前缀，两种转发方式下都是如此。因此在 `LIGHTRAG_API_PREFIX=/site01` 下，出厂默认的 `WHITELIST_PATHS=/health,/api/*` 本身就是正确的，会豁免浏览器所见的 `/site01/health`。若按浏览器可见形式书写（`WHITELIST_PATHS=/site01/health`），则匹配不到任何路径，反而会让这些路径要求认证。
 
+### 导出知识图谱视图
+
+图谱视图左下角工具栏中的 **导出图谱** 按钮（下载图标）可以保存当前显示的内容。导出在浏览器中完成，不会向服务器发送请求：
+
+- **PNG 图片（当前视图）**：按屏幕像素密度保存画布，背景为当前主题的背景色，包含屏幕上的节点、边、标签和高亮。
+- **JSON（显示的节点和边）**：`lightrag-graph-view` 格式文档（`version: 1`），包含加载该视图的查询（`label`、`max_depth`、`max_nodes`）、每个显示的节点（ID、标签、属性以及当前的 `x` / `y` / `size` / `color`）和每条显示的边（端点和属性）。
+- **GraphML（Gephi、yEd、Cytoscape）**：GraphML 1.0，也可以用 NetworkX 的 `read_graphml` 读取。每个节点和边的属性都写成带类型的属性（`long`、`double`、`boolean` 或 `string`；列表或对象属性写成 JSON 字符串）。每个节点还带有 `label`、`x`、`y`、`size`、十六进制 `color` 以及 Gephi 使用的 `r` / `g` / `b`，因此打开后的布局与视图中一致。与这些名称冲突的属性写成 `property.<name>`。查询信息保存为图属性（`query_label`、`query_max_depth`、`query_max_nodes`）。
+
+文件名为 `lightrag-graph-<label>-<YYYYMMDD-HHMMSS>.<ext>`（标签为 `*` 时使用 `all`）。数据导出只包含视图已加载的内容，其范围受 **最大返回节点数** 和 **最大查询深度** 设置限制。如需导出整个工作区，请使用 `lightrag-export-graph`（参见 [README_EXPORT_GRAPH.md](../lightrag/tools/README_EXPORT_GRAPH.md)）。
+
 ### 使用 Docker 启动 LightRAG 服务器
 
 使用 Docker Compose 是部署和运行 LightRAG Server 最便捷的方式。

@@ -295,6 +295,17 @@
         "fullScreen": "フルスクリーン",
         "windowed": "ウィンドウ"
       },
+      "exportControl": {
+        "exportGraph": "グラフをエクスポート",
+        "formats": {
+          "png": "PNG 画像（現在の表示）",
+          "json": "JSON（表示中のノードとエッジ）",
+          "graphml": "GraphML（Gephi、yEd、Cytoscape）"
+        },
+        "saved": "{{fileName}} を保存しました",
+        "failed": "グラフのエクスポートに失敗しました：{{error}}",
+        "empty": "エクスポートするグラフがありません"
+      },
       "legendControl": {
         "toggleLegend": "凡例を切り替え"
       }

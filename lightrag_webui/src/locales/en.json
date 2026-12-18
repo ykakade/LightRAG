@@ -295,6 +295,17 @@
         "fullScreen": "Full Screen",
         "windowed": "Windowed"
       },
+      "exportControl": {
+        "exportGraph": "Export Graph",
+        "formats": {
+          "png": "PNG image (current view)",
+          "json": "JSON (displayed nodes and edges)",
+          "graphml": "GraphML (Gephi, yEd, Cytoscape)"
+        },
+        "saved": "Saved {{fileName}}",
+        "failed": "Graph export failed: {{error}}",
+        "empty": "There is no graph to export"
+      },
       "legendControl": {
         "toggleLegend": "Toggle Legend"
       }

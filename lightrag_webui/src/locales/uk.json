@@ -295,6 +295,17 @@
         "fullScreen": "Повноекранний режим",
         "windowed": "Віконний режим"
       },
+      "exportControl": {
+        "exportGraph": "Експорт графа",
+        "formats": {
+          "png": "Зображення PNG (поточний вигляд)",
+          "json": "JSON (показані вузли та ребра)",
+          "graphml": "GraphML (Gephi, yEd, Cytoscape)"
+        },
+        "saved": "Збережено: {{fileName}}",
+        "failed": "Не вдалося експортувати граф: {{error}}",
+        "empty": "Немає графа для експорту"
+      },
       "legendControl": {
         "toggleLegend": "Перемкнути легенду"
       }

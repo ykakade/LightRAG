@@ -295,6 +295,17 @@
         "fullScreen": "Plein écran",
         "windowed": "Fenêtré"
       },
+      "exportControl": {
+        "exportGraph": "Exporter le graphe",
+        "formats": {
+          "png": "Image PNG (vue actuelle)",
+          "json": "JSON (nœuds et arêtes affichés)",
+          "graphml": "GraphML (Gephi, yEd, Cytoscape)"
+        },
+        "saved": "{{fileName}} enregistré",
+        "failed": "Échec de l'export du graphe : {{error}}",
+        "empty": "Aucun graphe à exporter"
+      },
       "legendControl": {
         "toggleLegend": "Basculer la légende"
       }

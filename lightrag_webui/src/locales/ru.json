@@ -295,6 +295,17 @@
         "fullScreen": "Полный экран",
         "windowed": "Оконный режим"
       },
+      "exportControl": {
+        "exportGraph": "Экспорт графа",
+        "formats": {
+          "png": "Изображение PNG (текущий вид)",
+          "json": "JSON (отображаемые узлы и рёбра)",
+          "graphml": "GraphML (Gephi, yEd, Cytoscape)"
+        },
+        "saved": "Сохранено: {{fileName}}",
+        "failed": "Не удалось экспортировать граф: {{error}}",
+        "empty": "Нет графа для экспорта"
+      },
       "legendControl": {
         "toggleLegend": "Переключить легенду"
       }

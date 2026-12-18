@@ -295,6 +295,17 @@
         "fullScreen": "전체 화면",
         "windowed": "창 모드"
       },
+      "exportControl": {
+        "exportGraph": "그래프 내보내기",
+        "formats": {
+          "png": "PNG 이미지(현재 보기)",
+          "json": "JSON(표시된 노드와 엣지)",
+          "graphml": "GraphML(Gephi, yEd, Cytoscape)"
+        },
+        "saved": "{{fileName}} 저장됨",
+        "failed": "그래프 내보내기 실패: {{error}}",
+        "empty": "내보낼 그래프가 없습니다"
+      },
       "legendControl": {
         "toggleLegend": "범례 토글"
       }

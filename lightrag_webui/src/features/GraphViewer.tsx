@@ -19,6 +19,7 @@ import GraphControl from '@/components/graph/GraphControl'
 // import ThemeToggle from '@/components/ThemeToggle'
 import ZoomControl from '@/components/graph/ZoomControl'
 import FullScreenControl from '@/components/graph/FullScreenControl'
+import ExportControl from '@/components/graph/ExportControl'
 import Settings from '@/components/graph/Settings'
 import GraphSearch from '@/components/graph/GraphSearch'
 import GraphLabels from '@/components/graph/GraphLabels'
@@ -279,6 +280,7 @@ const GraphViewer = () => {
           <LayoutsControl />
           <ZoomControl />
           <FullScreenControl />
+          <ExportControl />
           <LegendButton />
           <Settings />
           {/* <ThemeToggle /> */}

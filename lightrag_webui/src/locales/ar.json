@@ -295,6 +295,17 @@
         "fullScreen": "شاشة كاملة",
         "windowed": "نوافذ"
       },
+      "exportControl": {
+        "exportGraph": "تصدير الرسم البياني",
+        "formats": {
+          "png": "صورة PNG (العرض الحالي)",
+          "json": "JSON (العقد والحواف المعروضة)",
+          "graphml": "GraphML (Gephi وyEd وCytoscape)"
+        },
+        "saved": "تم حفظ {{fileName}}",
+        "failed": "فشل تصدير الرسم البياني: {{error}}",
+        "empty": "لا يوجد رسم بياني للتصدير"
+      },
       "legendControl": {
         "toggleLegend": "تبديل المفتاح"
       }

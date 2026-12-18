@@ -295,6 +295,17 @@
         "fullScreen": "Layar Penuh",
         "windowed": "Mode Jendela"
       },
+      "exportControl": {
+        "exportGraph": "Ekspor Graf",
+        "formats": {
+          "png": "Gambar PNG (tampilan saat ini)",
+          "json": "JSON (node dan edge yang ditampilkan)",
+          "graphml": "GraphML (Gephi, yEd, Cytoscape)"
+        },
+        "saved": "{{fileName}} disimpan",
+        "failed": "Ekspor graf gagal: {{error}}",
+        "empty": "Tidak ada graf untuk diekspor"
+      },
       "legendControl": {
         "toggleLegend": "Tampilkan/Sembunyikan Legenda"
       }
