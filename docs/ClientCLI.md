@@ -45,6 +45,9 @@ lightrag query "How does LightRAG build the knowledge graph?" --mode mix --top-k
 # Raw entities, relationships, chunks, and references (/query/data)
 lightrag retrieve "graph indexing" --mode hybrid --chunk-top-k 8
 
+# Answer every question of a JSONL file, resumably (see "Running a file of questions")
+lightrag batch query questions.jsonl -o answers.jsonl --concurrency 4
+
 # Knowledge graph exploration
 lightrag graph search "LightRAG" --limit 10
 lightrag graph subgraph "LightRAG" --max-depth 2 --max-nodes 50
@@ -103,6 +106,31 @@ REST request.
 `documents insert-text` requires `--file-source`: the server rejects text without a source label, which becomes the document's file path. Text piped through `-` is read as UTF-8 regardless of the locale.
 
 You can also invoke the CLI via `python -m lightrag_cli`. `lightrag --version` prints the client version (`lightrag-cli X.Y.Z`); it is released in lockstep with `lightrag-hku`, so it matches the server's `core_version` (shown by `lightrag status`) when both come from the same release. Every request carries `User-Agent: lightrag-cli/X.Y.Z`.
+
+### Running a file of questions with `batch`
+
+`lightrag batch query` (`/query`) and `lightrag batch retrieve` (`/query/data`) send every question of a JSONL file and append one JSON record per question to `--output` as each answer arrives. Use them to build an evaluation set, compare settings across runs, or warm the answer cache.
+
+```bash
+# questions.jsonl
+{"id": "q1", "query": "What is LightRAG?"}
+{"id": "q2", "query": "How are entities merged?", "params": {"mode": "local", "top_k": 20}}
+"A bare JSON string is a question too"
+
+lightrag batch query questions.jsonl -o answers.jsonl --mode mix --concurrency 4
+lightrag batch retrieve questions.jsonl -o contexts.jsonl --chunk-top-k 10
+
+# Continue an interrupted run, or send the failed questions again
+lightrag batch query questions.jsonl -o answers.jsonl --mode mix --resume
+```
+
+- **Input.** One JSON object per line with the question in `query` (or `question`), an optional `id` (or `question_id`) and an optional `params` object. Blank lines are skipped and other keys (an expected answer, a label) are ignored, so an evaluation file can be used as it is. A line may also be a bare JSON string. Without an `id`, a question is identified by its line number, so do not reorder or insert lines in a file you will `--resume`. `-` reads the file from stdin.
+- **Parameters.** The options of `query` or `retrieve` apply to every question; a question's `params` override them for that question only. `params` accepts the keyword arguments of `LightRAGClient.query()` or `LightRAGClient.retrieve()`; any other key is an error rather than silently dropped.
+- **Checked first.** Malformed lines, duplicate ids, unknown or mistyped `params` and an empty file stop the run with exit code 2 before any request is sent. Without `--resume`, an `--output` that already has records is refused, so two runs are never mixed in one file.
+- **Records.** Each line of `--output` has `id`, `query`, `endpoint`, `params` (only when the question set any), `status` (`ok` or `error`), `elapsed_ms`, and the server's `response`, or `error` and, for an HTTP error, `http_status`. Records are written in completion order and flushed one by one.
+- **`--resume`.** Keeps the successful records of `--output`, drops error records and a last line cut short by an interrupted write, and sends only the questions without a successful record. When it finishes, the file has one record per question. A question in flight when the run was stopped is sent again.
+- **`--concurrency`.** Questions sent at once, 1 to 32 (default 2). Each request still uses the global `--timeout`, so raise it for slow models.
+- **Output.** `stdout` gets one summary (`total`, `skipped`, `succeeded`, `failed`, `concurrency`, `elapsed_seconds` and the first 20 `failures`); `stderr` gets a progress line per question. The exit code is 1 when any question failed.
 
 ### Deleting documents
 

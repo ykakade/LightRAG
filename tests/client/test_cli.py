@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import io
 import json
 from pathlib import Path
@@ -734,3 +735,171 @@ async def test_main_end_to_end_compact_json_and_api_error(capsys):
     assert bad_code == 2
     assert bad_out.out == ""
     assert "lightrag error:" in bad_out.err
+
+
+class _BatchClient:
+    """Stub answering batch questions; tracks how many calls overlap."""
+
+    def __init__(self, failing: set[str]) -> None:
+        self.failing = failing
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    async def _answer(self, method: str, query: str, kwargs: dict[str, Any]) -> Any:
+        self.calls.append((method, query, kwargs))
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            for _ in range(3):  # let the other workers start their calls
+                await asyncio.sleep(0)
+            if query in self.failing:
+                raise LightRAGAPIError(503, "busy", "/query")
+            return {"response": f"answer to {query}"}
+        finally:
+            self.in_flight -= 1
+
+    async def query(self, query: str, **kwargs: Any) -> Any:
+        return await self._answer("query", query, kwargs)
+
+    async def retrieve(self, query: str, **kwargs: Any) -> Any:
+        return await self._answer("retrieve", query, kwargs)
+
+
+def _read_records(path: Path) -> dict[str, dict[str, Any]]:
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    by_id = {record["id"]: record for record in records}
+    assert len(by_id) == len(records), "one record per question"
+    return by_id
+
+
+async def test_cli_batch_writes_records_and_resume_retries_only_failures(
+    tmp_path: Path,
+):
+    questions = tmp_path / "questions.jsonl"
+    questions.write_text(
+        "\n".join(
+            [
+                json.dumps("What is LightRAG?"),
+                "",
+                json.dumps({"id": "q-mix", "query": "Q2", "params": {"top_k": 3}}),
+                json.dumps(
+                    {"question_id": 7, "question": "Q3", "expected_answer": "x"}
+                ),
+                json.dumps({"query": "Q4", "params": {"mode": "naive"}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "answers.jsonl"
+    argv = [
+        "batch",
+        "query",
+        str(questions),
+        "-o",
+        str(output),
+        "--concurrency",
+        "2",
+        "--mode",
+        "local",
+        "--top-k",
+        "40",
+    ]
+    progress = io.StringIO()
+    fake = _BatchClient(failing={"Q3"})
+    outcome = await dispatch_command(
+        fake,
+        build_parser().parse_args(argv),
+        stderr=progress,  # type: ignore[arg-type]
+    )
+
+    assert outcome.exit_code == 1
+    summary = outcome.payload
+    assert (summary["total"], summary["succeeded"], summary["failed"]) == (4, 3, 1)
+    assert summary["failures"] == [
+        {"id": "7", "error": "LightRAG API /query returned HTTP 503: busy"}
+    ]
+    assert fake.max_in_flight == 2
+    # Command-line parameters apply to every question; a question's own
+    # params override them for that question only.
+    assert sorted(fake.calls) == [
+        ("query", "Q2", {"mode": "local", "top_k": 3}),
+        ("query", "Q3", {"mode": "local", "top_k": 40}),
+        ("query", "Q4", {"mode": "naive", "top_k": 40}),
+        ("query", "What is LightRAG?", {"mode": "local", "top_k": 40}),
+    ]
+    records = _read_records(output)
+    assert set(records) == {"1", "q-mix", "7", "5"}  # default id: line number
+    assert records["q-mix"]["status"] == "ok"
+    assert records["q-mix"]["params"] == {"top_k": 3}
+    assert records["q-mix"]["response"] == {"response": "answer to Q2"}
+    assert records["7"]["status"] == "error"
+    assert records["7"]["http_status"] == 503
+    assert "[4/4]" in progress.getvalue()
+
+    # A rerun without --resume must not mix two runs in one file.
+    with pytest.raises(LightRAGValidationError, match="--resume"):
+        await dispatch_command(fake, build_parser().parse_args(argv))  # type: ignore[arg-type]
+
+    # A crash mid-write leaves a torn last line; --resume drops it with the
+    # error record and sends only the question that has no successful record.
+    with output.open("a", encoding="utf-8") as handle:
+        handle.write('{"id": "torn", "sta')
+    fake = _BatchClient(failing=set())
+    outcome = await dispatch_command(
+        fake,
+        build_parser().parse_args(argv + ["--resume"]),  # type: ignore[arg-type]
+        stderr=io.StringIO(),
+    )
+    assert outcome.exit_code == 0
+    assert (outcome.payload["skipped"], outcome.payload["succeeded"]) == (3, 1)
+    assert fake.calls == [("query", "Q3", {"mode": "local", "top_k": 40})]
+    records = _read_records(output)
+    assert set(records) == {"1", "q-mix", "7", "5"}
+    assert all(record["status"] == "ok" for record in records.values())
+
+
+@pytest.mark.parametrize(
+    "lines,extra_argv,match",
+    [
+        (["{not json"], [], "line 1: not valid JSON"),
+        (['{"id": "a", "query": "x"}', '{"id": "a", "query": "y"}'], [], "duplicate"),
+        (['{"query": " "}'], [], "non-empty string"),
+        (['{"query": "x", "question": "y"}'], [], "only one of"),
+        (['{"query": "x", "params": {"top_k": "5"}}'], [], "integer"),
+        (['{"query": "x", "params": {"mode": "bypass"}}'], [], "mode"),
+        # A /query/data budget is not a /query parameter: refused, not dropped.
+        (['{"query": "x", "params": {"max_entity_tokens": 5}}'], ["query"], "unknown"),
+        (['"x"'], ["--concurrency", "0"], "--concurrency"),
+        ([""], [], "no questions"),
+    ],
+)
+async def test_cli_batch_input_errors_are_reported_before_sending(
+    tmp_path: Path, lines: list[str], extra_argv: list[str], match: str
+):
+    questions = tmp_path / "questions.jsonl"
+    questions.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    endpoint = "query" if "query" in extra_argv else "retrieve"
+    extra = [a for a in extra_argv if a != "query"]
+    output = tmp_path / "out.jsonl"
+    argv = ["batch", endpoint, str(questions), "-o", str(output), *extra]
+    fake = _BatchClient(failing=set())
+    with pytest.raises(LightRAGValidationError, match=match):
+        await dispatch_command(fake, build_parser().parse_args(argv))  # type: ignore[arg-type]
+    assert fake.calls == []
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("endpoint", ["query", "retrieve"])
+def test_cli_batch_params_mirror_the_client_method(endpoint: str):
+    from lightrag_cli import batch
+    from lightrag_cli.client import LightRAGClient
+
+    signature = inspect.signature(getattr(LightRAGClient, endpoint))
+    keyword_only = {
+        name
+        for name, p in signature.parameters.items()
+        if p.kind is inspect.Parameter.KEYWORD_ONLY
+    }
+    assert set(batch.ENDPOINT_PARAMS[endpoint]) == keyword_only

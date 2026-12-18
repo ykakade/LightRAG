@@ -37,7 +37,7 @@ from lightrag_cli.client import (
     open_upload_file,
     validate_upload_path,
 )
-from lightrag_cli import views
+from lightrag_cli import batch, views
 
 # A ``--wait`` that ran out of time; the last state observed is still printed.
 EXIT_WAIT_TIMEOUT = 3
@@ -139,37 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Query LightRAG and return a synthesized answer with references",
     )
     p_query.add_argument("query", help="Question to answer")
-    p_query.add_argument(
-        "--mode", choices=QUERY_MODES, default=None, help="Retrieval mode"
-    )
-    p_query.add_argument("--top-k", type=int, default=None)
-    p_query.add_argument("--chunk-top-k", type=int, default=None)
-    p_query.add_argument("--response-type", default=None)
-    p_query.add_argument(
-        "--hl-keyword",
-        dest="hl_keywords",
-        action="append",
-        default=None,
-        help="High-level keyword (repeatable)",
-    )
-    p_query.add_argument(
-        "--ll-keyword",
-        dest="ll_keywords",
-        action="append",
-        default=None,
-        help="Low-level entity keyword (repeatable)",
-    )
-    p_query.add_argument("--user-prompt", default=None)
-    p_query.add_argument(
-        "--enable-rerank", action=argparse.BooleanOptionalAction, default=None
-    )
-    p_query.add_argument(
-        "--include-references", action=argparse.BooleanOptionalAction, default=None
-    )
-    p_query.add_argument(
-        "--include-chunk-content", action=argparse.BooleanOptionalAction, default=None
-    )
-    p_query.add_argument("--max-total-tokens", type=int, default=None)
+    _add_query_options(p_query)
 
     # retrieve (/query/data)
     p_ret = subparsers.add_parser(
@@ -177,23 +147,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Retrieve raw entities, relationships, chunks, and references (/query/data)",
     )
     p_ret.add_argument("query", help="Retrieval query")
-    p_ret.add_argument(
-        "--mode", choices=RETRIEVE_MODES, default=None, help="Retrieval mode"
+    _add_retrieve_options(p_ret)
+
+    # batch
+    p_batch = subparsers.add_parser(
+        "batch",
+        help="Run a JSONL file of questions through query or retrieve, resumably",
     )
-    p_ret.add_argument("--top-k", type=int, default=None)
-    p_ret.add_argument("--chunk-top-k", type=int, default=None)
-    p_ret.add_argument(
-        "--hl-keyword", dest="hl_keywords", action="append", default=None
+    batch_sub = p_batch.add_subparsers(dest="batch_command", required=True)
+    p_bquery = batch_sub.add_parser(
+        "query", help="Answer every question of a JSONL file with /query"
     )
-    p_ret.add_argument(
-        "--ll-keyword", dest="ll_keywords", action="append", default=None
+    _add_batch_io(p_bquery)
+    _add_query_options(p_bquery)
+    p_bret = batch_sub.add_parser(
+        "retrieve", help="Retrieve context for every question with /query/data"
     )
-    p_ret.add_argument(
-        "--enable-rerank", action=argparse.BooleanOptionalAction, default=None
-    )
-    p_ret.add_argument("--max-entity-tokens", type=int, default=None)
-    p_ret.add_argument("--max-relation-tokens", type=int, default=None)
-    p_ret.add_argument("--max-total-tokens", type=int, default=None)
+    _add_batch_io(p_bret)
+    _add_retrieve_options(p_bret)
 
     # graph
     p_graph = subparsers.add_parser("graph", help="Inspect the knowledge graph")
@@ -324,6 +295,86 @@ def _require_yes(args: argparse.Namespace) -> None:
             f"documents {args.documents_command} deletes data and needs --yes; "
             "nothing was sent"
         )
+
+
+def _add_query_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--mode", choices=QUERY_MODES, default=None, help="Retrieval mode"
+    )
+    parser.add_argument("--top-k", type=int, default=None)
+    parser.add_argument("--chunk-top-k", type=int, default=None)
+    parser.add_argument("--response-type", default=None)
+    parser.add_argument(
+        "--hl-keyword",
+        dest="hl_keywords",
+        action="append",
+        default=None,
+        help="High-level keyword (repeatable)",
+    )
+    parser.add_argument(
+        "--ll-keyword",
+        dest="ll_keywords",
+        action="append",
+        default=None,
+        help="Low-level entity keyword (repeatable)",
+    )
+    parser.add_argument("--user-prompt", default=None)
+    parser.add_argument(
+        "--enable-rerank", action=argparse.BooleanOptionalAction, default=None
+    )
+    parser.add_argument(
+        "--include-references", action=argparse.BooleanOptionalAction, default=None
+    )
+    parser.add_argument(
+        "--include-chunk-content", action=argparse.BooleanOptionalAction, default=None
+    )
+    parser.add_argument("--max-total-tokens", type=int, default=None)
+
+
+def _add_retrieve_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--mode", choices=RETRIEVE_MODES, default=None, help="Retrieval mode"
+    )
+    parser.add_argument("--top-k", type=int, default=None)
+    parser.add_argument("--chunk-top-k", type=int, default=None)
+    parser.add_argument(
+        "--hl-keyword", dest="hl_keywords", action="append", default=None
+    )
+    parser.add_argument(
+        "--ll-keyword", dest="ll_keywords", action="append", default=None
+    )
+    parser.add_argument(
+        "--enable-rerank", action=argparse.BooleanOptionalAction, default=None
+    )
+    parser.add_argument("--max-entity-tokens", type=int, default=None)
+    parser.add_argument("--max-relation-tokens", type=int, default=None)
+    parser.add_argument("--max-total-tokens", type=int, default=None)
+
+
+def _add_batch_io(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "input",
+        help="JSONL file of questions, one per line ('-' reads stdin)",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        required=True,
+        help="JSONL file that receives one record per question",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help=f"Questions sent at once (1-{batch.MAX_CONCURRENCY}, "
+        f"default {batch.DEFAULT_CONCURRENCY})",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Continue an earlier run into the same --output: skip questions "
+        "with a successful record, send failed ones again",
+    )
 
 
 def _add_full_flag(parser: argparse.ArgumentParser) -> None:
@@ -538,6 +589,36 @@ async def _track_command(
         raw = latest
 
 
+def _query_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    return _omit_none(
+        mode=args.mode,
+        top_k=args.top_k,
+        chunk_top_k=args.chunk_top_k,
+        response_type=args.response_type,
+        hl_keywords=args.hl_keywords,
+        ll_keywords=args.ll_keywords,
+        user_prompt=args.user_prompt,
+        enable_rerank=args.enable_rerank,
+        include_references=args.include_references,
+        include_chunk_content=args.include_chunk_content,
+        max_total_tokens=args.max_total_tokens,
+    )
+
+
+def _retrieve_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    return _omit_none(
+        mode=args.mode,
+        top_k=args.top_k,
+        chunk_top_k=args.chunk_top_k,
+        hl_keywords=args.hl_keywords,
+        ll_keywords=args.ll_keywords,
+        enable_rerank=args.enable_rerank,
+        max_entity_tokens=args.max_entity_tokens,
+        max_relation_tokens=args.max_relation_tokens,
+        max_total_tokens=args.max_total_tokens,
+    )
+
+
 async def dispatch_command(
     client: LightRAGClient,
     args: argparse.Namespace,
@@ -572,34 +653,31 @@ async def dispatch_command(
         )
 
     if cmd == "query":
-        kwargs = _omit_none(
-            mode=args.mode,
-            top_k=args.top_k,
-            chunk_top_k=args.chunk_top_k,
-            response_type=args.response_type,
-            hl_keywords=args.hl_keywords,
-            ll_keywords=args.ll_keywords,
-            user_prompt=args.user_prompt,
-            enable_rerank=args.enable_rerank,
-            include_references=args.include_references,
-            include_chunk_content=args.include_chunk_content,
-            max_total_tokens=args.max_total_tokens,
-        )
-        return DispatchOutcome(await client.query(args.query, **kwargs))
+        return DispatchOutcome(await client.query(args.query, **_query_kwargs(args)))
 
     if cmd == "retrieve":
-        kwargs = _omit_none(
-            mode=args.mode,
-            top_k=args.top_k,
-            chunk_top_k=args.chunk_top_k,
-            hl_keywords=args.hl_keywords,
-            ll_keywords=args.ll_keywords,
-            enable_rerank=args.enable_rerank,
-            max_entity_tokens=args.max_entity_tokens,
-            max_relation_tokens=args.max_relation_tokens,
-            max_total_tokens=args.max_total_tokens,
+        return DispatchOutcome(
+            await client.retrieve(args.query, **_retrieve_kwargs(args))
         )
-        return DispatchOutcome(await client.retrieve(args.query, **kwargs))
+
+    if cmd == "batch":
+        endpoint = args.batch_command
+        defaults = (
+            _query_kwargs(args) if endpoint == "query" else _retrieve_kwargs(args)
+        )
+        summary, code = await batch.run_batch(
+            client,
+            endpoint=endpoint,
+            input_path=args.input,
+            output_path=args.output,
+            defaults=defaults,
+            concurrency=args.concurrency,
+            resume=args.resume,
+            stdin=stdin or sys.stdin,
+            progress=lambda line: _progress(err, line),
+            clock=clock,
+        )
+        return DispatchOutcome(summary, exit_code=code)
 
     if cmd == "graph":
         if args.graph_command == "search":
