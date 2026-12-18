@@ -166,11 +166,31 @@ class TestMongoGraphStorage:
             max_depth=2, max_nodes=4
         )
 
+        storage.collection.count_documents.assert_awaited_once_with({}, limit=5)
         assert result.is_truncated is True
         assert [node.id for node in result.nodes] == ["A", "B", "C", "D"]
         assert len(result.edges) == 1
         assert result.edges[0].source == "A"
         assert result.edges[0].target == "B"
+
+    @pytest.mark.asyncio
+    async def test_get_knowledge_graph_all_at_node_cap_skips_ranking(self):
+        storage = self._make_storage()
+        storage.collection.count_documents = AsyncMock(return_value=2)
+        storage.collection.find = Mock(
+            return_value=_AsyncCursor([{"_id": "A"}, {"_id": "B"}])
+        )
+        storage.edge_collection.find = Mock(return_value=_AsyncCursor([]))
+        storage.edge_collection.aggregate = AsyncMock()
+
+        result = await storage.get_knowledge_graph_all_by_degree(
+            max_depth=2, max_nodes=2
+        )
+
+        storage.collection.count_documents.assert_awaited_once_with({}, limit=3)
+        assert result.is_truncated is False
+        assert {node.id for node in result.nodes} == {"A", "B"}
+        storage.edge_collection.aggregate.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_get_knowledge_graph_all_breaks_degree_ties_on_the_label(self):
@@ -1622,6 +1642,7 @@ class TestMongoLabelHelpersFailLoud:
         s.collection.count_documents = AsyncMock(return_value=0)
 
         assert await s.search_labels("alpha") == []
+        s.collection.count_documents.assert_awaited_once_with({}, limit=1)
 
 
 def _eval_label_search_pipeline(labels: list[str], pipeline: list[dict]) -> list[dict]:
@@ -1759,6 +1780,7 @@ class TestMongoSearchLabelsAtlas:
 
         assert await s.search_labels("a*b?", limit=7) == expected
 
+        s.collection.count_documents.assert_awaited_once_with({}, limit=1)
         assert s.collection.list_search_indexes.await_count == index_lookups
         ran_regex_scan = any("$match" in p[0] for p in s.pipelines)
         assert ran_regex_scan == (expected == ["from regex scan"])

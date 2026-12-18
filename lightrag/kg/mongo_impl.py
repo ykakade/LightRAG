@@ -3302,11 +3302,15 @@ class MongoGraphStorage(BaseGraphStorage):
         while its neighbor is not.  Then this node might seem like disconnected in UI.
         """
 
-        total_node_count = await self.collection.count_documents({})
+        # One extra node distinguishes an exact fit from a truncated graph.
+        # MongoDB requires a positive limit even for a non-positive cap.
+        node_count = await self.collection.count_documents(
+            {}, limit=max(0, max_nodes) + 1
+        )
         result = KnowledgeGraph()
         seen_edges = set()
 
-        result.is_truncated = total_node_count > max_nodes
+        result.is_truncated = node_count > max_nodes
         if result.is_truncated:
             # The ranked ids are edge ENDPOINTS, and upsert_edge only guarantees
             # the source node exists, so one can be a dangling id with no node
@@ -4092,7 +4096,7 @@ class MongoGraphStorage(BaseGraphStorage):
 
         # First check if we have any nodes at all
         try:
-            node_count = await self.collection.count_documents({})
+            node_count = await self.collection.count_documents({}, limit=1)
             if node_count == 0:
                 logger.debug(
                     f"[{self.workspace}] No nodes found in collection {self._collection_name}"
