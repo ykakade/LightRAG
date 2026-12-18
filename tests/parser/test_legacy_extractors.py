@@ -783,6 +783,79 @@ def test_extract_text_docx_reads_blocks_inside_content_controls_and_custom_xml()
 
 
 @pytest.mark.offline
+def test_extract_text_docx_resolves_visible_notes_once():
+    from docx.opc.constants import CONTENT_TYPE as CT, RELATIONSHIP_TYPE
+    from docx.opc.packuri import PackURI
+    from docx.opc.part import Part
+
+    document = Document()
+
+    def attach(name, content_type, relationship, entries):
+        xml = f"<w:{name} {_W_DECL}>{entries}</w:{name}>"
+        part = Part(PackURI(f"/word/custom-{name}.xml"), content_type, xml.encode())
+        document.part.relate_to(part, relationship)
+
+    ref = '<w:r><w:footnoteReference w:id="007"/></w:r>'
+    attach(
+        "footnotes",
+        CT.WML_FOOTNOTES,
+        RELATIONSHIP_TYPE.FOOTNOTES,
+        f'<w:footnote w:id="3"><w:p>{_run("orphan")}</w:p></w:footnote>'
+        f'<w:footnote w:id="0" w:type="separator"><w:p>{_run("rule")}</w:p></w:footnote>'
+        f'<w:footnote w:id="7"><w:p><w:r><w:footnoteRef/><w:tab/></w:r>'
+        f"<w:hyperlink>{_run('Adjusted')}</w:hyperlink><w:del>{_run('old')}</w:del>"
+        f"{ref}</w:p><w:p>{_run('for inflation')}</w:p></w:footnote>",
+    )
+    attach(
+        "endnotes",
+        CT.WML_ENDNOTES,
+        RELATIONSHIP_TYPE.ENDNOTES,
+        f'<w:endnote w:id="7"><w:p>{_run("Audit")}</w:p>'
+        f"<w:p>{_run('2025')}</w:p></w:endnote>",
+    )
+    _append_xml(
+        document,
+        f"<w:p {_W_DECL}><w:del>{ref}</w:del>{_run('Cost')}<w:ins>{ref}</w:ins>"
+        f'{_run(" and tax")}{ref}<w:r><w:footnoteReference w:id="0"/>'
+        '<w:footnoteReference w:id="99"/></w:r></w:p>',
+    )
+    cell = document.add_table(rows=1, cols=2).cell(0, 0)
+    cell.paragraphs[0].add_run("Source")._r.append(
+        parse_xml(f'<w:endnoteReference {_W_DECL} w:id="7"/>')
+    )
+    assert extract_text(_docx_bytes(document), "docx") == (
+        "Cost[footnote 7: Adjusted\nfor inflation] and tax[footnote 7]\n\n"
+        "Source[endnote 7: Audit<br>2025]\t"
+    )
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("external", [True, False], ids=["external", "malformed"])
+def test_extract_text_docx_invalid_note_part(external):
+    from docx.opc.constants import CONTENT_TYPE as CT, RELATIONSHIP_TYPE
+    from docx.opc.packuri import PackURI
+    from docx.opc.part import Part
+
+    document = Document()
+    _append_xml(
+        document,
+        f'<w:p {_W_DECL}>{_run("Total")}<w:r><w:footnoteReference w:id="2"/></w:r></w:p>',
+    )
+    if external:
+        document.part.relate_to(
+            "https://example.invalid/notes",
+            RELATIONSHIP_TYPE.FOOTNOTES,
+            is_external=True,
+        )
+        assert extract_text(_docx_bytes(document), "docx") == "Total"
+    else:
+        part = Part(PackURI("/word/footnotes.xml"), CT.WML_FOOTNOTES, b"<broken")
+        document.part.relate_to(part, RELATIONSHIP_TYPE.FOOTNOTES)
+        with pytest.raises(LegacyExtractionError, match="Invalid DOCX footnote XML"):
+            extract_text(_docx_bytes(document), "docx")
+
+
+@pytest.mark.offline
 def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
     paragraphs = [
         _run("Signed by ")

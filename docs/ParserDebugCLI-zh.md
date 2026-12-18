@@ -57,6 +57,8 @@ python -m lightrag.parser.cli ./inputs/workspace/sample.docx --engine native
 # 产出：./inputs/workspace/sample.docx.parsed/  （含 blocks.jsonl + assets）
 ```
 
+如需预览包含 Word 脚注和尾注的纯文本，请将上述命令中的参数改为 `--engine legacy`。首次可见引用会在原文中插入注释内容，例如 `成本[footnote 7: 已按通胀调整]`，后续引用只显示 `[footnote 7]`。编号是 DOCX 文件内部的注释标识，可能与 Word 显示的编号不同。表格单元格中的引用也按此规则处理。未引用的注释和分隔符会被忽略。
+
 ### B. 用 MinerU 解析 PDF（首次会下载 raw）
 
 ```bash

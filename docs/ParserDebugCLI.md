@@ -57,6 +57,8 @@ python -m lightrag.parser.cli ./inputs/workspace/sample.docx --engine native
 # Output: ./inputs/workspace/sample.docx.parsed/  (contains blocks.jsonl + assets)
 ```
 
+To preview plain text with Word footnotes and endnotes, run the same command with `--engine legacy`. The first visible reference includes the note inline, for example `Cost[footnote 7: Adjusted for inflation]`. Later references use `[footnote 7]`. The number identifies the note in the DOCX file and may differ from Word’s displayed numbering. References in table cells work the same way. Unreferenced notes and separator entries are omitted.
+
 ### B. Parse a PDF with MinerU (raw will be downloaded on first run)
 
 ```bash

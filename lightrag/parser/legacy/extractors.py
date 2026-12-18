@@ -119,7 +119,74 @@ def _iter_docx_row_cells(container, hidden: bool = False):
             )
 
 
-def _docx_paragraph_text(paragraph) -> str:
+_DOCX_NOTE_TAGS = {
+    _W + "footnoteReference": "footnote",
+    _W + "endnoteReference": "endnote",
+}
+
+
+def _docx_note_id(element) -> str:
+    """Match decimal IDs even when the reference has leading zeros."""
+    value = element.get(_W + "id", "").strip()
+    if not re.fullmatch(r"[+-]?[0-9]+", value):
+        return ""
+    digits = value.lstrip("+-0") or "0"
+    return "-" + digits if value.startswith("-") and digits != "0" else digits
+
+
+class _DocxNotes:
+    """Resolve notes on first visible use, independently for each note kind."""
+
+    def __init__(self, document_part, budget):
+        self.part = document_part
+        self.budget = budget
+        self.pending: dict[str, dict[str, object]] = {}
+        self.rendered: set[tuple[str, str]] = set()
+
+    def _load(self, kind: str) -> dict[str, object]:
+        from docx.opc.constants import RELATIONSHIP_TYPE as RT
+        from docx.oxml import parse_xml
+        from lxml.etree import XMLSyntaxError
+
+        reltype = RT.FOOTNOTES if kind == "footnote" else RT.ENDNOTES
+        for rel in self.part.rels.values():
+            if rel.reltype != reltype or rel.is_external:
+                continue
+            try:
+                root = parse_xml(rel.target_part.blob)
+            except XMLSyntaxError as exc:
+                raise LegacyExtractionError(f"Invalid DOCX {kind} XML") from exc
+            if root.tag != _W + kind + "s":
+                continue
+            return {
+                _docx_note_id(node): node
+                for node in root.iterchildren(_W + kind)
+                if node.get(_W + "type", "normal") == "normal"
+            }
+        return {}
+
+    def reference(self, kind: str, note_id: str) -> str:
+        if not note_id:
+            return ""
+        label = f"{kind} {note_id}"
+        key = (kind, note_id)
+        if key in self.rendered:
+            return f"[{label}]"
+        if kind not in self.pending:
+            self.pending[kind] = self._load(kind)
+        note = self.pending[kind].pop(note_id, None)
+        if note is None:
+            return ""
+        # Notes and cells contain the same paragraph/table blocks. Share the
+        # document's expansion budget but never follow references inside notes.
+        text = _docx_cell_text(note, self.budget).strip()
+        if not text:
+            return ""
+        self.rendered.add(key)
+        return f"[{label}: {text}]"
+
+
+def _docx_paragraph_text(paragraph, notes: _DocxNotes | None = None) -> str:
     """Text of a ``w:p`` element, including runs nested below the paragraph.
 
     ``Paragraph.text`` reads only direct runs and hyperlinks, so the text of an
@@ -136,12 +203,12 @@ def _docx_paragraph_text(paragraph) -> str:
     from lightrag.parser.docx.fields import nested_field_results
 
     parts: list[str] = []
-    _collect_docx_inline_text(paragraph, parts, nested_field_results(paragraph))
+    _collect_docx_inline_text(paragraph, parts, nested_field_results(paragraph), notes)
     return "".join(parts)
 
 
 def _collect_docx_inline_text(
-    element, parts: list[str], hidden: frozenset = frozenset()
+    element, parts: list[str], hidden: frozenset, notes: _DocxNotes | None
 ) -> None:
     for child in element:
         if child in hidden:
@@ -151,6 +218,11 @@ def _collect_docx_inline_text(
             # A w:tab outside a run is a tab stop of the paragraph properties.
             if element.tag == _W + "r":
                 parts.append(str(child))
+        elif tag in _DOCX_NOTE_TAGS:
+            if notes is not None and element.tag == _W + "r":
+                parts.append(
+                    notes.reference(_DOCX_NOTE_TAGS[tag], _docx_note_id(child))
+                )
         elif tag == _W + "sym":
             # What Word's Insert Symbol writes for "≤" or "±": a character in
             # a w:sym, not in a w:t. The native walkers read it the same way.
@@ -163,27 +235,27 @@ def _collect_docx_inline_text(
 
             branch = select_alternate_content_branch(child)
             if branch is not None:
-                _collect_docx_inline_text(branch, parts, hidden)
+                _collect_docx_inline_text(branch, parts, hidden, notes)
         elif tag in _DOCX_SKIPPED_INLINE or (
             tag == _W + "sdt" and _is_skipped_docx_control(child)
         ):
             continue
         else:
-            _collect_docx_inline_text(child, parts, hidden)
+            _collect_docx_inline_text(child, parts, hidden, notes)
 
 
-def _docx_cell_text(tc, budget) -> str:
+def _docx_cell_text(tc, budget, notes: _DocxNotes | None = None) -> str:
     """Text of a ``w:tc`` element, in document order: one line per paragraph,
     like ``_Cell.text``, and one line per non-empty row of a table nested in
     the cell, its cells joined by tabs."""
     lines: list[str] = []
     for block in _iter_docx_children(tc):
         if block.tag == _W + "p":
-            lines.append(_docx_paragraph_text(block))
+            lines.append(_docx_paragraph_text(block, notes))
         else:
             lines.extend(
                 "\t".join(row)
-                for row in _docx_table_grid_rows(block, budget)
+                for row in _docx_table_grid_rows(block, budget, notes)
                 if any(cell for cell in row)
             )
     return "\n".join(lines)
@@ -206,7 +278,11 @@ def _escape_table_cell(text: str) -> str:
 
 
 def _extract_docx(file_bytes: bytes) -> str:
-    """Extract DOCX content including tables in document order (synchronous)."""
+    """Extract DOCX paragraphs and tables in document order.
+
+    The first visible reference includes the note text. Later references
+    keep just the label. Missing or empty notes leave no marker.
+    """
     from docx import Document  # type: ignore
 
     from lightrag.parser.docx.zip_budget import DocxTableExpansionBudget
@@ -214,6 +290,7 @@ def _extract_docx(file_bytes: bytes) -> str:
     docx_file = BytesIO(file_bytes)
     doc = Document(docx_file)
     budget = DocxTableExpansionBudget()
+    notes = _DocxNotes(doc.part, budget)
 
     content_parts = []
     in_table = False
@@ -222,12 +299,12 @@ def _extract_docx(file_bytes: bytes) -> str:
             if in_table:
                 content_parts.append("")
                 in_table = False
-            content_parts.append(_docx_paragraph_text(element))
+            content_parts.append(_docx_paragraph_text(element, notes))
         elif element.tag.endswith("tbl"):
             if content_parts and not in_table:
                 content_parts.append("")
             in_table = True
-            for row in _docx_table_grid_rows(element, budget):
+            for row in _docx_table_grid_rows(element, budget, notes):
                 row_text = [_escape_table_cell(cell) for cell in row]
                 if any(cell for cell in row_text):
                     content_parts.append("\t".join(row_text))
@@ -254,7 +331,7 @@ def _docx_grid_skip(tr, tag: str) -> int:
         return 0
 
 
-def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
+def _docx_table_grid_rows(tbl, budget, notes: _DocxNotes | None) -> Iterator[list[str]]:
     """Yield each row of a ``w:tbl`` element as one text slot per grid column.
 
     - A row that starts or ends late (``w:gridBefore`` / ``w:gridAfter``)
@@ -298,7 +375,7 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
                 text = above.get(column, "")
                 budget.spend(len(text))
             else:
-                text = _docx_cell_text(tc, budget)
+                text = _docx_cell_text(tc, budget, notes)
             span = max(tc.grid_span, 1)
             row.append(text)
             row.extend(_docx_empty_slots(span - 1, budget))
