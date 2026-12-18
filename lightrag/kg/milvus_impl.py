@@ -3501,7 +3501,8 @@ class MilvusVectorDBStorage(BaseVectorStorage):
         output_fields: list[str],
         *,
         includes_vector: bool,
-    ) -> list[dict[str, Any]]:
+        consume_page: Callable[[list[dict[str, Any]]], None],
+    ) -> None:
         """Fetch rows for `ids`, paging so no single query() response can
         cross the gRPC message ceiling some gateways enforce.
 
@@ -3512,14 +3513,12 @@ class MilvusVectorDBStorage(BaseVectorStorage):
         page is not available and the error is the caller's to see.
 
         Every other error, and an overflow that survives down to one id,
-        propagates uncaught: a page failing partway through must not return
-        the pages that already succeeded, since callers treat an incomplete
-        result as a storage-consistency signal, not a partial one.
+        propagates uncaught. The consumer stages each page in a private map
+        and publishes it only after this method completes successfully.
         """
         await self._run_gated(self._ensure_collection_loaded)
 
         page_size = self._resolve_query_page_size(includes_vector=includes_vector)
-        rows: list[dict[str, Any]] = []
         page_num = 0
         start = 0
         while start < len(ids):
@@ -3547,7 +3546,10 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                 )
                 continue
 
-            rows.extend(page_rows or [])
+            # Release raw SDK rows before requesting the next page. In
+            # particular, converted vectors no longer need the NumPy arrays.
+            consume_page(page_rows or [])
+            del page_rows
             start += len(page)
             page_num += 1
             # Each page is a blocking gRPC round-trip, so yield between pages
@@ -3555,8 +3557,6 @@ class MilvusVectorDBStorage(BaseVectorStorage):
             # need >16k ids before releasing the event loop once.
             if start < len(ids):
                 await _cooperative_yield(page_num, every=1)
-
-        return rows
 
     async def get_by_id(self, id: str) -> dict[str, Any] | None:
         """Get vector data by its ID, with read-your-writes against the buffer."""
@@ -3614,7 +3614,7 @@ class MilvusVectorDBStorage(BaseVectorStorage):
         buffered: dict[str, dict[str, Any] | None] = {}
         remaining: list[str] = []
         async with self._flush_lock:
-            for doc_id in ids:
+            for doc_id in dict.fromkeys(ids):
                 if doc_id in self._pending_vector_deletes:
                     buffered[doc_id] = None
                     continue
@@ -3632,16 +3632,17 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                 # Include all meta_fields (created_at is now always included) plus id
                 output_fields = list(self.meta_fields) + ["id"]
 
-                rows = await self._query_rows_by_ids(
-                    remaining, output_fields, includes_vector=False
-                )
+                def _index_page(rows: list[dict[str, Any]]) -> None:
+                    for row in rows:
+                        if row and row.get("id") is not None:
+                            result_map[str(row["id"])] = row
 
-                for row in rows:
-                    if not row:
-                        continue
-                    row_id = row.get("id")
-                    if row_id is not None:
-                        result_map[str(row_id)] = row
+                await self._query_rows_by_ids(
+                    remaining,
+                    output_fields,
+                    includes_vector=False,
+                    consume_page=_index_page,
+                )
             except Exception as e:
                 if strict:
                     raise
@@ -3670,7 +3671,7 @@ class MilvusVectorDBStorage(BaseVectorStorage):
         remaining: list[str] = []
         async with self._flush_lock:
             docs_to_embed: list[tuple[str, _PendingVectorDoc]] = []
-            for doc_id in ids:
+            for doc_id in dict.fromkeys(ids):
                 if doc_id in self._pending_vector_deletes:
                     continue
                 pending = self._pending_vector_docs.get(doc_id)
@@ -3719,11 +3720,11 @@ class MilvusVectorDBStorage(BaseVectorStorage):
         if not remaining:
             return result
 
-        try:
-            rows = await self._query_rows_by_ids(
-                remaining, ["id", "vector"], includes_vector=True
-            )
+        # Keep server data separate: on a late page failure only buffered
+        # vectors may be returned.
+        server_vectors: dict[str, list[float]] = {}
 
+        def _convert_page(rows: list[dict[str, Any]]) -> None:
             for item in rows:
                 if item and "vector" in item and "id" in item:
                     vector_data = item["vector"]
@@ -3731,7 +3732,18 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                         vector_data = vector_data.tolist()
                     # Match get_by_ids: stringify the server-returned id so
                     # callers can index the dict by the original requested id.
-                    result[str(item["id"])] = vector_data
+                    server_vectors[str(item["id"])] = vector_data
+
+        try:
+            await self._query_rows_by_ids(
+                remaining,
+                ["id", "vector"],
+                includes_vector=True,
+                consume_page=_convert_page,
+            )
+            if not result:
+                return server_vectors
+            result.update(server_vectors)
             return result
         except Exception as e:
             logger.error(

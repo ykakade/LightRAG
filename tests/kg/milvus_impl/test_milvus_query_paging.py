@@ -1,6 +1,8 @@
 import asyncio
 import itertools
+import json
 import logging
+import weakref
 from collections.abc import Callable, Generator
 from typing import Any
 from unittest.mock import patch, MagicMock
@@ -579,3 +581,69 @@ class TestPagingCooperativeYield:
         # have been scheduled at least that often. Without a per-page yield the
         # read never suspends and the observer never runs at all.
         assert observer_ticks >= 9
+
+
+@pytest.mark.asyncio
+async def test_vector_pages_release_raw_arrays_and_embed_each_id_once():
+    embedded = []
+
+    class RecordingEmbedding(MockEmbeddingFunc):
+        async def __call__(self, texts, **kwargs):
+            embedded.extend(texts)
+            return await super().__call__(texts, **kwargs)
+
+    storage = _make_storage(RecordingEmbedding(dim=2))
+    await storage.upsert({"pending": {"content": "embed me once"}})
+    await storage.delete(["deleted"])
+    requested = []
+    previous = []
+    retained = []
+
+    def query(*, filter, **kwargs):
+        # Observe at the next request, outside the storage's error handling.
+        retained.append(sum(ref() is not None for ref in previous))
+        keys = json.loads(filter.removeprefix("id in "))
+        requested.extend(keys)
+        rows = []
+        for key in keys:
+            vector = np.array([float(key), 1], dtype=np.float32)
+            previous.append(weakref.ref(vector))
+            rows.append({"id": key, "vector": vector})
+        return rows
+
+    storage._client.query.side_effect = query
+    with patch("lightrag.kg.milvus_impl.MILVUS_QUERY_MAX_RECORDS_PER_BATCH", 2):
+        result = await storage.get_vectors_by_ids(
+            ["1", "pending", "2", "deleted", "1", "3", "pending", "2"]
+        )
+
+    assert embedded == ["embed me once"]
+    assert requested == ["1", "2", "3"]
+    assert retained == [0, 0]
+    assert result.pop("pending") == storage._pending_vector_docs["pending"].vector
+    assert result == {"1": [1, 1], "2": [2, 1], "3": [3, 1]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [False, True])
+async def test_metadata_deduplicates_requests_but_preserves_every_position(strict):
+    storage = _make_storage(MockEmbeddingFunc())
+    await storage.upsert({"pending": {"content": "buffered"}})
+    await storage.delete(["deleted"])
+    requested = []
+
+    def query(*, filter, **kwargs):
+        keys = json.loads(filter.removeprefix("id in "))
+        requested.extend(keys)
+        return [{"id": key} for key in reversed(keys) if key != "miss"]
+
+    storage._client.query.side_effect = query
+    read = storage.get_by_ids_strict if strict else storage.get_by_ids
+    ids = ["b", "a", "pending", "miss", "b", "deleted", "pending", "miss", "a"]
+    with patch("lightrag.kg.milvus_impl.MILVUS_QUERY_MAX_RECORDS_PER_BATCH", 2):
+        rows = await read(ids)
+
+    assert requested == ["b", "a", "miss"]
+    assert [row["id"] if row else None for row in rows] == [
+        None if key in {"miss", "deleted"} else key for key in ids
+    ]
