@@ -945,22 +945,89 @@ def _extract_rtf(file_bytes: bytes) -> str:
     return text
 
 
-def _ipynb_cell_source(cell: object) -> str:
-    """One notebook cell's ``source`` as text; "" when the cell has none.
+def _ipynb_text(value: object) -> str:
+    """A notebook text field as one string; "" when it is not text.
 
-    nbformat stores a cell source either as a single string or as a list of
-    lines (the split a producer wrote before saving); both normalize to one
-    string here. A missing, empty or non-text source yields "" so the caller
+    nbformat stores multi-line text either as a single string or as a list
+    of lines (the split a producer wrote before saving); both normalize to
+    one string here.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "".join(line for line in value if isinstance(line, str))
+    return ""
+
+
+def _ipynb_cell_source(cell: object) -> str:
+    """One notebook cell's source as text; "" when the cell has none.
+
+    nbformat 4 keeps every cell's text in ``source``. nbformat 3 (and 2)
+    keep a code cell's text in ``input`` instead, so a code cell without a
+    ``source`` falls back to it. An nbformat 3 ``heading`` cell becomes a
+    Markdown heading of its ``level``, joined onto one line, which is the
+    conversion ``nbformat`` itself applies when it upgrades a notebook to
+    version 4. A missing, empty or non-text source yields "" so the caller
     skips the cell instead of writing a placeholder for it.
     """
     if not isinstance(cell, dict):
         return ""
-    source = cell.get("source")
-    if isinstance(source, str):
-        return source
-    if isinstance(source, list):
-        return "".join(line for line in source if isinstance(line, str))
-    return ""
+    cell_type = cell.get("cell_type")
+    if cell_type == "code" and "source" not in cell:
+        return _ipynb_text(cell.get("input"))
+    source = _ipynb_text(cell.get("source"))
+    if cell_type == "heading":
+        title = " ".join(source.split())
+        if not title:
+            return ""
+        level = cell.get("level")
+        # bool is an int subclass; True must not read as level 1 by accident.
+        if not isinstance(level, int) or isinstance(level, bool):
+            level = 1
+        return f"{'#' * min(max(level, 1), 6)} {title}"
+    return source
+
+
+def _ipynb_cells(notebook: dict) -> list:
+    """The notebook's cells, from nbformat 4 ``cells`` or nbformat 3 worksheets.
+
+    nbformat 3 (and 2) nest the cells in ``worksheets``, a list of objects
+    that each carry a ``cells`` list; the worksheets are read in order.
+    ``cells`` wins when present, so a version 4 notebook never reads
+    ``worksheets``. Raises :class:`LegacyExtractionError` when neither
+    layout holds a cells list.
+    """
+    if "cells" in notebook:
+        cells = notebook["cells"]
+        if not isinstance(cells, list):
+            raise LegacyExtractionError("Jupyter notebook has no 'cells' list")
+        return cells
+    worksheets = notebook.get("worksheets")
+    if isinstance(worksheets, list):
+        sheet_cells = [
+            sheet["cells"]
+            for sheet in worksheets
+            if isinstance(sheet, dict) and isinstance(sheet.get("cells"), list)
+        ]
+        if sheet_cells:
+            return [cell for cells in sheet_cells for cell in cells]
+    raise LegacyExtractionError(
+        "Jupyter notebook has no 'cells' list (nbformat 4) "
+        "or worksheet cells (nbformat 3)"
+    )
+
+
+def _ipynb_cell_language(cell: dict, default: str) -> str:
+    """Fence language for one code cell.
+
+    nbformat 3 records the language on each code cell (``language``), and
+    its notebooks seldom carry the kernelspec that names it for version 4.
+    A cell's own non-blank language therefore wins over the notebook's.
+    """
+    language = cell.get("language")
+    if isinstance(language, str) and language.strip():
+        return language.strip()
+    return default
 
 
 def _ipynb_code_language(notebook: dict) -> str:
@@ -1010,8 +1077,13 @@ def _extract_ipynb(file_bytes: bytes) -> str:
     cell), and keeping them would make the same notebook extract differently
     depending on when it was last run.
 
-    Malformed input (invalid JSON, a non-object root, a missing ``cells``
-    list) raises :class:`LegacyExtractionError` so the document fails at the
+    Both notebook layouts are read: nbformat 4 (top-level ``cells``) and the
+    older nbformat 3 (cells nested in ``worksheets``, code in ``input``,
+    ``heading`` cells, a language per code cell) that pre-2015 notebooks and
+    many published tutorials still use.
+
+    Malformed input (invalid JSON, a non-object root, neither a ``cells``
+    list nor worksheet cells) raises :class:`LegacyExtractionError` so the document fails at the
     parse stage. A notebook whose cells all carry no source extracts to ""
     and the caller's empty-text guard fails it, like any other empty file.
     """
@@ -1025,10 +1097,7 @@ def _extract_ipynb(file_bytes: bytes) -> str:
             "Jupyter notebook must be a JSON object at the top level"
         )
 
-    cells = notebook.get("cells")
-    if not isinstance(cells, list):
-        raise LegacyExtractionError("Jupyter notebook has no 'cells' list")
-
+    cells = _ipynb_cells(notebook)
     language = _ipynb_code_language(notebook)
     parts: list[str] = []
     for cell in cells:
@@ -1039,7 +1108,8 @@ def _extract_ipynb(file_bytes: bytes) -> str:
             continue
         if isinstance(cell, dict) and cell.get("cell_type") == "code":
             fence = _ipynb_code_fence(source)
-            parts.append(f"{fence}{language}\n{source}\n{fence}")
+            cell_language = _ipynb_cell_language(cell, language)
+            parts.append(f"{fence}{cell_language}\n{source}\n{fence}")
         else:
             parts.append(source)
     return "\n\n".join(parts)

@@ -1502,12 +1502,103 @@ def test_extract_text_ipynb_without_any_source_extracts_nothing():
 
 
 @pytest.mark.offline
+def test_extract_text_ipynb_reads_nbformat3_worksheets():
+    # nbformat 3 nests cells in worksheets, keeps code in "input", names the
+    # language on each code cell and has heading cells. Before, the missing
+    # top-level "cells" failed the whole notebook.
+    notebook = {
+        "metadata": {"name": "tutorial"},
+        "nbformat": 3,
+        "nbformat_minor": 0,
+        "worksheets": [
+            {
+                "cells": [
+                    {
+                        "cell_type": "heading",
+                        "level": 2,
+                        "metadata": {},
+                        "source": ["Loading the\n", "data"],
+                    },
+                    {
+                        "cell_type": "markdown",
+                        "metadata": {},
+                        "source": ["Read the *survey* file."],
+                    },
+                    {
+                        "cell_type": "code",
+                        "collapsed": False,
+                        "input": ["df = load('survey.csv')\n", "df.head()"],
+                        "language": "python",
+                        "metadata": {},
+                        "outputs": [
+                            {
+                                "output_type": "pyout",
+                                "prompt_number": 1,
+                                "text": ["OUTPUT-ONLY-TOKEN"],
+                            }
+                        ],
+                        "prompt_number": 1,
+                    },
+                    {"cell_type": "heading", "level": 1, "source": "   "},
+                    {"cell_type": "code", "input": "", "language": "python"},
+                ],
+                "metadata": {},
+            },
+            "not-a-dict",
+            {"cells": "not-a-list"},
+            {
+                "cells": [
+                    {"cell_type": "heading", "level": 9, "source": "Appendix"},
+                    {"cell_type": "heading", "level": True, "source": "Notes"},
+                    {"cell_type": "code", "input": "println(1)", "language": "julia"},
+                ]
+            },
+        ],
+    }
+
+    assert extract_text(json.dumps(notebook).encode("utf-8"), "ipynb") == (
+        "## Loading the data\n\n"
+        "Read the *survey* file.\n\n"
+        "```python\ndf = load('survey.csv')\ndf.head()\n```\n\n"
+        "###### Appendix\n\n"
+        "# Notes\n\n"
+        "```julia\nprintln(1)\n```"
+    )
+
+
+@pytest.mark.offline
+def test_extract_text_ipynb_nbformat4_ignores_v3_fields():
+    # "cells" wins over "worksheets", and a version 4 code cell reads
+    # "source" even when a stray "input" is present.
+    notebook = {
+        "cells": [
+            {"cell_type": "code", "source": "kept()", "input": "ignored()"},
+        ],
+        "worksheets": [{"cells": [{"cell_type": "markdown", "source": "ignored"}]}],
+        "metadata": {},
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+
+    assert (
+        extract_text(json.dumps(notebook).encode("utf-8"), "ipynb")
+        == "```python\nkept()\n```"
+    )
+
+
+@pytest.mark.offline
 @pytest.mark.parametrize(
     "file_bytes,match",
     [
         pytest.param(b"{not json", "invalid Jupyter notebook JSON", id="invalid-json"),
         pytest.param(b"[1, 2, 3]", "JSON object", id="non-object-root"),
         pytest.param(b'{"cells": {"a": 1}}', "no 'cells' list", id="cells-not-a-list"),
+        pytest.param(b"{}", "no 'cells' list", id="no-cells-or-worksheets"),
+        pytest.param(
+            b'{"worksheets": [{"cells": {}}, 1]}',
+            "worksheet cells",
+            id="worksheets-without-cells",
+        ),
     ],
 )
 def test_extract_text_ipynb_rejects_malformed(file_bytes, match):
