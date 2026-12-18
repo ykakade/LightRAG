@@ -294,6 +294,8 @@ LightRAG 在本地会缓存 `mineru` 和 `docling` 引擎的解析结果。重�
 - **它唯一的配置项是 `PDF_DECRYPT_PASSWORD`**，用于打开受密码保护的 PDF。
 - **无文本层的扫描版 PDF 会硬失败**，而不是产出一个空文档。这类文件应改路由到能做 OCR 的 `mineru` 或 `docling`。
 
+`.html` / `.htm` 文件按浏览器显示的文本读取，而不是原始标记。脚本、样式、`<noscript>`、`<template>`、嵌入媒体与 SVG、`<nav>` 菜单、`<select>` 选项列表、注释以及隐藏元素（`hidden`、`aria-hidden="true"`、内联 `display: none` / `visibility: hidden`）都会被丢弃，字符引用会被解码。标题以 Markdown `#` 标记保留层级，列表项变为 `-` / `1.` 条目，引用块加 `>` 前缀，`<pre>` 变为围栏代码块。表格沿用 legacy `.docx` / `.pptx` 表格的约定：每行一行、单元格以制表符分隔，`colspan` 用空单元格补位，`rowspan` 在其覆盖的行中重复该单元格文本，使列保持对齐。页面 `<title>` 作为第一段，除非第一个标题与其相同。不是合法 UTF-8 的字节按前 1024 字节内 `<meta>` 声明的字符集解码。没有可见文本的页面（例如 JavaScript 应用外壳）会以 "extracted no usable text" 失败。如需对某个文件保留原来的原始标记行为，请以 `.txt` 等纯文本后缀导入；如需感知版面的 HTML 解析，请把 `html` 路由到 `docling`。
+
 ### 3.3 使用 Native 文件解析引擎
 
 `native` 是 LightRAG 内置的结构化内容抽取引擎，**纯本地运行**：不依赖 MinerU / Docling 等外部服务，抽取阶段也不调用 VLM，开箱即用无需任何部署。运行依赖仅 `python-docx` + `defusedxml`（必备）；其中 markdown 路径的 SVG 栅格化额外依赖**可选**的 `cairosvg`（缺失时跳过该 SVG 并记 warning，不影响其余内容）。为 docx 启用可选的 `smart_heading` 引擎参数时，额外需要钉定版本的 `zh_core_web_sm` / `en_core_web_sm` spaCy 模型（`spacy` 运行时已随 `api` extra 一并安装，模型用 `lightrag-download-cache --spacy-install` 安装——Docker 主镜像已内置）；从不启用该参数的部署无需模型，另外 smart_heading 路径会在解析阶段调用 EXTRACT 角色 LLM。设置环境变量 `DOCX_SMART_HEADING=true` 后，路由到 native 引擎的 `.docx` 文件默认启用 smart_heading——单个文件/规则可用显式 `native(smart_heading=false)` 关闭——同时服务器会在启动时校验 spaCy 模型并 fail-fast（而不是等到首次解析才报错）；`LIGHTRAG_PARSER` 规则中携带 `native(smart_heading=true)`（或其省值写法 `native(smart_heading)`）时同样触发启动校验。该默认值仅作用于新上传：已入库文档重解析时沿用其持久化的引擎参数。

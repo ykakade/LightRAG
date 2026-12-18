@@ -1045,6 +1045,13 @@ def _extract_ipynb(file_bytes: bytes) -> str:
     return "\n\n".join(parts)
 
 
+def _extract_html(file_bytes: bytes) -> str:
+    """HTML page as readable text; see :mod:`lightrag.parser.legacy.html`."""
+    from lightrag.parser.legacy.html import extract_html
+
+    return extract_html(file_bytes)
+
+
 # Suffixes (without dot) routed to a dedicated extractor instead of the
 # plain-text decoder.
 _BINARY_EXTRACTORS = {
@@ -1054,6 +1061,8 @@ _BINARY_EXTRACTORS = {
     "xlsx": _extract_xlsx,
     "rtf": _extract_rtf,
     "ipynb": _extract_ipynb,
+    "html": _extract_html,
+    "htm": _extract_html,
 }
 
 # OPC/OOXML formats — all ZIP archives, all parsed locally by a library that
