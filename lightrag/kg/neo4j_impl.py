@@ -1769,15 +1769,28 @@ class Neo4JStorage(BaseGraphStorage):
             finally:
                 await node_result.consume()  # Ensure results are consumed
 
-        # Initialize queue for BFS with (node, edge, depth) tuples
-        # edge is None for the starting node
-        queue = deque([(start_node, None, 0)])
+        queue = deque([(start_node, 0)])
+        boundary = []
         max_neighbor_records = 1000
 
-        # True BFS implementation using a queue
+        def add_edge(source, target, edge_id, rel):
+            pair = tuple(sorted((source, target)))
+            if edge_id in visited_edges or pair in visited_edge_pairs:
+                return
+            result.edges.append(
+                KnowledgeGraphEdge(
+                    id=edge_id,
+                    type=rel.type,
+                    source=source,
+                    target=target,
+                    properties=dict(rel),
+                )
+            )
+            visited_edges.add(edge_id)
+            visited_edge_pairs.add(pair)
+
         while queue:
-            # Dequeue the next node to process
-            current_node, current_edge, current_depth = queue.popleft()
+            current_node, current_depth = queue.popleft()
 
             # Skip if already visited or exceeds max depth
             if current_node.id in visited_nodes:
@@ -1805,94 +1818,82 @@ class Neo4JStorage(BaseGraphStorage):
             result.nodes.append(current_node)
             visited_nodes.add(current_node.id)
 
-            # Add edge to result if it exists and not already added
-            if current_edge and current_edge.id not in visited_edges:
-                result.edges.append(current_edge)
-                visited_edges.add(current_edge.id)
+            # At the depth limit no new node can be admitted through this
+            # node. Read the boundary's internal edges together after the cap
+            # has decided which queued nodes actually made it into the graph.
+            if current_depth == max_depth:
+                boundary.append(current_node.id)
+                continue
 
-            # Get all edges and target nodes for the current node (even at max_depth)
             async with self._driver.session(
                 database=self._DATABASE, default_access_mode="READ"
             ) as session:
-                workspace_label = self._get_workspace_label()
                 query = f"""
                 MATCH (a:`{workspace_label}` {{entity_id: $entity_id}})-[r]-(b)
-                WITH r, b, id(r) as edge_id, id(b) as target_id
-                RETURN r, b, edge_id, target_id
+                RETURN r, b, id(r) AS edge_id
+                LIMIT $limit
                 """
-                results = await session.run(query, entity_id=current_node.id)
-
-                # Probe one extra row to distinguish an exact fit from an incomplete scan.
+                results = await session.run(
+                    query, entity_id=current_node.id, limit=max_neighbor_records + 1
+                )
                 records = await results.fetch(max_neighbor_records + 1)
-                await results.consume()  # Ensure results are consumed
+                await results.consume()
                 if len(records) > max_neighbor_records:
                     records.pop()
-                    # Only a cut below max_depth can drop a node: neighbors of a
-                    # max_depth node are never queued. A cut there can still drop
-                    # an edge between two max_depth nodes; that residue is
-                    # accepted rather than flagging every max_depth hub.
-                    if current_depth < max_depth:
-                        result.is_truncated = True
+                    result.is_truncated = True
 
-                # Process all neighbors - capture all edges but only queue unvisited nodes
                 for record in records:
-                    rel = record["r"]
                     edge_id = str(record["edge_id"])
+                    if edge_id in visited_edges:
+                        continue
+                    neighbor = record["b"]
+                    target_id = neighbor.get("entity_id")
+                    if not target_id:
+                        logger.warning(
+                            f"[{self.workspace}] Skipping edge {edge_id} due to missing entity_id on target node"
+                        )
+                        continue
+                    add_edge(current_node.id, target_id, edge_id, record["r"])
+                    if target_id not in visited_nodes:
+                        target_node = KnowledgeGraphNode(
+                            id=target_id, labels=[target_id], properties=dict(neighbor)
+                        )
+                        queue.append((target_node, current_depth + 1))
 
-                    if edge_id not in visited_edges:
-                        b_node = record["b"]
-                        target_id = b_node.get("entity_id")
-
-                        if target_id:  # Only process if target node has entity_id
-                            # Create KnowledgeGraphNode for target
-                            target_node = KnowledgeGraphNode(
-                                id=f"{target_id}",
-                                labels=[target_id],
-                                properties=dict(b_node._properties),
-                            )
-
-                            # Create KnowledgeGraphEdge
-                            target_edge = KnowledgeGraphEdge(
-                                id=f"{edge_id}",
-                                type=rel.type,
-                                source=f"{current_node.id}",
-                                target=f"{target_id}",
-                                properties=dict(rel),
-                            )
-
-                            # Sort source_id and target_id to ensure (A,B) and (B,A) are treated as the same edge
-                            sorted_pair = tuple(sorted([current_node.id, target_id]))
-
-                            # Check if the same edge already exists (considering undirectedness)
-                            if sorted_pair not in visited_edge_pairs:
-                                # Keep edges to visited nodes and candidates within the depth limit.
-                                if target_id in visited_nodes or (
-                                    target_id not in visited_nodes
-                                    and current_depth < max_depth
-                                ):
-                                    result.edges.append(target_edge)
-                                    visited_edges.add(edge_id)
-                                    visited_edge_pairs.add(sorted_pair)
-
-                            # Only add unvisited nodes to the queue for further expansion
-                            if target_id not in visited_nodes:
-                                # Only add to queue if we're not at max depth yet
-                                if current_depth < max_depth:
-                                    # Add node to queue with incremented depth
-                                    # Edge is already added to result, so we pass None as edge
-                                    queue.append((target_node, None, current_depth + 1))
-                                else:
-                                    logger.debug(
-                                        f"[{self.workspace}] Node {target_id} beyond max depth {max_depth}, skipping node and edge"
-                                    )
-                            else:
-                                logger.debug(
-                                    f"[{self.workspace}] Node {target_id} already visited, not queued"
-                                )
-                        else:
-                            logger.warning(
-                                f"[{self.workspace}] Skipping edge {edge_id} due to missing entity_id on target node"
-                            )
+        if boundary:
+            # The former per-node walk kept only edges back to already
+            # visited nodes (including self-loops). Reproduce that order even
+            # though UNWIND does not guarantee row order. Keep LIMIT inside
+            # the subquery so one hub cannot consume another node's budget.
+            positions = {node.id: i for i, node in enumerate(result.nodes)}
+            query = f"""
+            UNWIND $boundary AS source
+            CALL {{
+                WITH source
+                MATCH (a:`{workspace_label}` {{entity_id: source}})-[r]-(b)
+                RETURN r, b
+                LIMIT $limit
+            }}
+            WITH source, r, b.entity_id AS target
+            WHERE $positions[target] <= $positions[source]
+            RETURN source, target, r, id(r) AS edge_id
+            """
+            async with self._driver.session(
+                database=self._DATABASE, default_access_mode="READ"
+            ) as session:
+                records = await session.run(
+                    query,
+                    boundary=boundary,
+                    positions=positions,
+                    limit=max_neighbor_records,
+                )
+                async for record in records:
+                    add_edge(
+                        record["source"],
+                        record["target"],
+                        str(record["edge_id"]),
+                        record["r"],
+                    )
 
         # Queued neighbors can be excluded by the node cap. Filter after
         # traversal so edges seen before both endpoints were admitted survive.

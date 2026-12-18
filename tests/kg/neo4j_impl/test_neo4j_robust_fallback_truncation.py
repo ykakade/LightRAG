@@ -42,6 +42,10 @@ class _FakeResult:
     def __init__(self, records: list):
         self._records = records
 
+    async def __aiter__(self):
+        for record in self._records:
+            yield record
+
     async def single(self):
         return self._records[0] if self._records else None
 
@@ -58,6 +62,7 @@ class _FakeSession:
     def __init__(self, node_docs: dict, edges_by_node: dict):
         self._node_docs = node_docs
         self._edges_by_node = edges_by_node
+        self.neighbor_queries = 0
 
     async def run(self, query, entity_id=None, **kwargs):
         if "apoc.path.subgraphAll" in query:
@@ -65,6 +70,23 @@ class _FakeSession:
         if "RETURN id(n) as node_id, n" in query:
             node = self._node_docs.get(entity_id)
             return _FakeResult([{"n": node, "node_id": 1}] if node else [])
+        self.neighbor_queries += 1
+        if "boundary" in kwargs:
+            positions = kwargs["positions"]
+            return _FakeResult(
+                [
+                    {
+                        "source": source,
+                        "target": target,
+                        "r": row["r"],
+                        "edge_id": row["edge_id"],
+                    }
+                    for source in kwargs["boundary"]
+                    for row in self._edges_by_node.get(source, [])[: kwargs["limit"]]
+                    if (target := row["b"]["entity_id"]) in positions
+                    and positions[target] <= positions[source]
+                ]
+            )
         return _FakeResult(self._edges_by_node.get(entity_id, []))
 
     async def __aenter__(self):
@@ -140,6 +162,8 @@ async def test_robust_fallback_truncation_around_a_hub(
 
     graph = await storage.get_knowledge_graph(start, max_depth=1, max_nodes=max_nodes)
 
+    # Expand the root once and read the boundary in one query, even for 1,000 leaves.
+    assert storage._driver._session.neighbor_queries == 2
     assert (
         {node.id for node in graph.nodes},
         sorted((edge.source, edge.target) for edge in graph.edges),
@@ -148,23 +172,30 @@ async def test_robust_fallback_truncation_around_a_hub(
 
 
 @pytest.mark.asyncio
-async def test_robust_fallback_duplicate_queue_entries_not_falsely_truncated():
-    """Diamond graph (A->B, A->C, B->D, C->D) with max_nodes=4: all four
-    nodes exactly fill the cap, so the graph must not be reported truncated.
-    D is reachable via two parents and gets queued twice before ever being
-    visited; the duplicate entry must be dropped by the visited check, not
-    misread as a real candidate that didn't fit under the cap."""
+@pytest.mark.parametrize(
+    ("max_depth", "expected_nodes", "expected_edges"),
+    [
+        # The final layer still needs the B-C edge and C's self-loop.
+        (1, {"A", "B", "C"}, ["e1", "e2", "e5", "e6"]),
+        # Both B and C queue D. The duplicate cannot trigger truncation.
+        (5, {"A", "B", "C", "D"}, ["e1", "e2", "e3", "e4", "e5", "e6"]),
+    ],
+)
+async def test_robust_fallback_duplicate_queue_entries_not_falsely_truncated(
+    max_depth, expected_nodes, expected_edges
+):
+    """A diamond with a cross-edge and self-loop, cut at or beyond its middle."""
     node_docs = {n: _FakeNode(n) for n in ["A", "B", "C", "D"]}
     edges_by_node = {
         "A": [_edge("e1", "B"), _edge("e2", "C")],
-        "B": [_edge("e1", "A"), _edge("e3", "D")],
-        "C": [_edge("e2", "A"), _edge("e4", "D")],
+        "B": [_edge("e1", "A"), _edge("e3", "D"), _edge("e5", "C")],
+        "C": [_edge("e2", "A"), _edge("e4", "D"), _edge("e5", "B"), _edge("e6", "C")],
         "D": [_edge("e3", "B"), _edge("e4", "C")],
     }
     storage = _make_storage(node_docs, edges_by_node)
 
-    result = await storage._robust_fallback("A", max_depth=5, max_nodes=4)
+    result = await storage._robust_fallback("A", max_depth=max_depth, max_nodes=4)
 
-    assert {n.id for n in result.nodes} == {"A", "B", "C", "D"}
     assert result.is_truncated is False
-    assert sorted(edge.id for edge in result.edges) == ["e1", "e2", "e3", "e4"]
+    assert {n.id for n in result.nodes} == expected_nodes
+    assert sorted(edge.id for edge in result.edges) == expected_edges
