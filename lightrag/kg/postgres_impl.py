@@ -4561,6 +4561,23 @@ class _PendingPGVectorDoc:
     vector: np.ndarray | None = None
 
 
+# Keep the non-vector columns in TABLES order for ID lookups. Selecting
+# content_vector would transfer and decode an embedding just to discard it.
+_PG_VECTOR_PAYLOAD_COLUMNS = {
+    "LIGHTRAG_VDB_CHUNKS": (
+        "id, workspace, full_doc_id, chunk_order_index, tokens, content, "
+        "file_path, create_time, update_time"
+    ),
+    "LIGHTRAG_VDB_ENTITY": (
+        "id, workspace, entity_name, content, create_time, update_time, chunk_ids, file_path"
+    ),
+    "LIGHTRAG_VDB_RELATION": (
+        "id, workspace, source_id, target_id, content, create_time, update_time, "
+        "chunk_ids, file_path"
+    ),
+}
+
+
 @final
 @dataclass
 class PGVectorStorage(BaseVectorStorage):
@@ -6071,17 +6088,18 @@ class PGVectorStorage(BaseVectorStorage):
             )
         return int(result["row_count"])
 
+    def _payload_select(self) -> str:
+        columns = _PG_VECTOR_PAYLOAD_COLUMNS[namespace_to_table_name(self.namespace)]
+        return (
+            f"SELECT {columns}, EXTRACT(EPOCH FROM create_time)::BIGINT as created_at "
+            f"FROM {self.table_name} WHERE workspace=$1"
+        )
+
     async def get_by_id(self, id: str) -> dict[str, Any] | None:
         """Get vector data by its ID with read-your-writes against the buffer.
 
-        The embedding column is stripped from BOTH the buffered and the
-        SQL-fallback result (``__vector__``/``__id__`` from the buffer,
-        ``content_vector`` from the row) so the shapes match each other and
-        the other vector backends. The raw ``content_vector`` is a pgvector
-        value that the asyncpg codec returns as a numpy array, which is not
-        JSON-serializable and would break callers that return this dict in an
-        API response (e.g. ``/graph/entity/edit``). Callers needing embeddings
-        must use ``get_vectors_by_ids``.
+        Both paths omit the embedding so callers can serialize the payload
+        as JSON. Use ``get_vectors_by_ids`` for embeddings.
 
         Response shape:
             ``{"id", "content", <payload fields>, "created_at"}`` — no
@@ -6101,16 +6119,12 @@ class PGVectorStorage(BaseVectorStorage):
                 doc["created_at"] = int(pending.created_at.timestamp())
                 return doc
 
-        query = (
-            f"SELECT *, EXTRACT(EPOCH FROM create_time)::BIGINT as created_at "
-            f"FROM {self.table_name} WHERE workspace=$1 AND id=$2"
-        )
+        query = f"{self._payload_select()} AND id=$2"
         try:
             result = await self.db.query(query, [self.workspace, id])
             if result:
                 row = dict(result)
-                # Drop the embedding column: it is a numpy array (pgvector
-                # codec) and not JSON-serializable; matches the buffered shape.
+                # Keep the JSON boundary defensive if the projection changes.
                 row.pop("content_vector", None)
                 return row
             return None
@@ -6128,8 +6142,7 @@ class PGVectorStorage(BaseVectorStorage):
         parameterized ``id = ANY($2)`` SQL query (replacing the previous
         string-built ``IN (...)`` form).
 
-        Response shape: same buffered-vs-SQL inconsistency as
-        ``get_by_id`` — see that docstring for details.
+        As with ``get_by_id``, neither path returns embeddings.
         """
         return await self._read_by_ids(ids, strict=False)
 
@@ -6166,10 +6179,7 @@ class PGVectorStorage(BaseVectorStorage):
 
         id_map: dict[str, dict[str, Any]] = {}
         if remaining:
-            query = (
-                f"SELECT *, EXTRACT(EPOCH FROM create_time)::BIGINT as created_at "
-                f"FROM {self.table_name} WHERE workspace=$1 AND id = ANY($2)"
-            )
+            query = f"{self._payload_select()} AND id = ANY($2)"
             try:
                 results = await self.db.query(
                     query, [self.workspace, remaining], multirows=True
@@ -6178,8 +6188,7 @@ class PGVectorStorage(BaseVectorStorage):
                     if record is None:
                         continue
                     record_dict = dict(record)
-                    # Drop the (numpy / non-JSON-serializable) embedding column
-                    # so the SQL shape matches the buffered shape.
+                    # Match the defensive exclusion in get_by_id.
                     record_dict.pop("content_vector", None)
                     row_id = record_dict.get("id")
                     if row_id is not None:
