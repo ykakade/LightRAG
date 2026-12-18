@@ -1945,12 +1945,12 @@ class RedisDocStatusStorage(DocStatusStorage):
 
     async def _scan_source_candidates(
         self, redis, canonical: str, *, limit: int | None
-    ) -> list[tuple[str, dict[str, Any]]]:
+    ) -> dict[str, dict[str, Any]]:
         """Incrementally SSCAN the source multimap for ``canonical`` and return
-        up to ``limit`` validated PRIMARY candidates (all when ``limit`` is
-        ``None``), each as ``(doc_id, raw_row)``.
+        up to ``limit`` distinct validated primary rows keyed by document ID
+        (all when ``limit`` is ``None``).
 
-        Every member is hydrated from its primary key and re-validated as a
+        Each new candidate is hydrated from its primary key and re-validated as a
         current primary (``_basename_of(row) == canonical``); a member whose
         row is gone or no longer eligible is stale and self-healed with a
         member-level ``SREM``. Transport / decode errors propagate — a strict
@@ -1959,11 +1959,15 @@ class RedisDocStatusStorage(DocStatusStorage):
         Conflict after two valid candidates without materializing a large set.
         """
         set_key = self._basename_key(canonical)
-        candidates: list[tuple[str, dict[str, Any]]] = []
+        candidates: dict[str, dict[str, Any]] = {}
         cursor = 0
         while True:
             cursor, members = await redis.sscan(set_key, cursor, count=256)
             for doc_id in members:
+                # SSCAN can repeat members across pages. Only distinct validated
+                # IDs count toward the limit, even when stale entries are removed.
+                if doc_id in candidates:
+                    continue
                 raw = await redis.get(f"{self.final_namespace}:{doc_id}")
                 if not raw:
                     # stale member: primary row gone — self-heal.
@@ -1975,7 +1979,7 @@ class RedisDocStatusStorage(DocStatusStorage):
                     # duplicate / file_path moved): self-heal.
                     await redis.srem(set_key, doc_id)
                     continue
-                candidates.append((doc_id, row))
+                candidates[doc_id] = row
                 if limit is not None and len(candidates) >= limit:
                     return candidates
             if cursor == 0:
@@ -1987,7 +1991,7 @@ class RedisDocStatusStorage(DocStatusStorage):
         self-healing stale members. Used by the operator conflict listing /
         repair (one source key at a time, bounded by that key's cardinality)."""
         candidates = await self._scan_source_candidates(redis, canonical, limit=None)
-        return sorted({doc_id for doc_id, _ in candidates})
+        return sorted(candidates)
 
     async def get_doc_by_file_basename(
         self, basename: str
@@ -2010,7 +2014,7 @@ class RedisDocStatusStorage(DocStatusStorage):
                 candidates = await self._scan_source_candidates(
                     redis, basename, limit=1
                 )
-            return candidates[0] if candidates else None
+            return candidates.popitem() if candidates else None
         except Exception as e:
             logger.error(f"[{self.workspace}] Error in get_doc_by_file_basename: {e}")
             return None
@@ -2037,14 +2041,14 @@ class RedisDocStatusStorage(DocStatusStorage):
         if not candidates:
             return SourceAbsent()
         if len(candidates) == 1:
-            doc_id, row = candidates[0]
+            doc_id, row = candidates.popitem()
             return SourceUnique(
                 doc_id=doc_id,
                 doc=self._scheduling_record_from_row(doc_id, row, strict=True),
             )
         return SourceConflict(
             candidate_count=None,
-            sample_doc_ids=tuple(sorted(doc_id for doc_id, _ in candidates)),
+            sample_doc_ids=tuple(sorted(candidates)),
         )
 
     async def get_doc_by_content_hash(

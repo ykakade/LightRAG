@@ -14,7 +14,7 @@ strict lookups.
 from __future__ import annotations
 
 import json
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from redis.exceptions import RedisError
@@ -468,7 +468,10 @@ async def test_resolve_source_conflict(storage):
 
 
 @pytest.mark.asyncio
-async def test_resolve_source_stale_member_self_heals(storage):
+@pytest.mark.parametrize("second_primary", [False, True], ids=["unique", "conflict"])
+async def test_resolve_source_stale_member_self_heals(
+    storage, monkeypatch, second_primary
+):
     await _bootstrap(storage)
     await storage.upsert({"doc-1": _doc("pending", file_path="a.pdf")})
     # Inject a stale member whose primary row does not exist.
@@ -476,8 +479,22 @@ async def test_resolve_source_stale_member_self_heals(storage):
     set_key = storage._basename_key("a.pdf")
     fake.sets[set_key].add("gone")
 
+    # SSCAN may revisit a member after the stale entry is removed. A repeat
+    # must neither create a conflict nor mask a different primary later on.
+    tail = ["doc-1"]
+    if second_primary:
+        await storage.upsert({"doc-2": _doc("failed", file_path="a.pdf")})
+        tail.append("doc-2")
+    monkeypatch.setattr(
+        fake, "sscan", AsyncMock(side_effect=[(7, ["doc-1", "gone"]), (0, tail)])
+    )
+
     resolved = await storage.resolve_doc_source_strict("a.pdf")
-    assert isinstance(resolved, SourceUnique) and resolved.doc_id == "doc-1"
+    if second_primary:
+        assert isinstance(resolved, SourceConflict)
+        assert resolved.sample_doc_ids == ("doc-1", "doc-2")
+    else:
+        assert isinstance(resolved, SourceUnique) and resolved.doc_id == "doc-1"
     # The stale member was self-healed out of the set.
     assert "gone" not in fake.sets.get(set_key, set())
 
