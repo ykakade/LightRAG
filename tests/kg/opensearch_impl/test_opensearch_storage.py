@@ -4466,20 +4466,51 @@ class TestVectorStorage:
         self, global_config, embed_func, mock_client, mget, strict_outcome
     ):
         # get_by_ids reads all three as a miss for "b"; only the last is one.
-        mock_client.mget = mget
+        prefix = [f"p{i}" for i in range(256)]
+
+        async def read_page(**kwargs):
+            if kwargs["body"]["ids"] == prefix:
+                return {
+                    "docs": [
+                        {"_id": key, "found": True, "_source": {"content": key}}
+                        for key in prefix
+                    ]
+                }
+            return await mget(**kwargs)
+
+        mock_client.mget = AsyncMock(side_effect=read_page)
+        ids = [*prefix, "a", "b", prefix[0], "a"]
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
-            assert (await s.get_by_ids(["a", "b"]))[1] is None
+            ordinary = await s.get_by_ids(ids)
+            assert ordinary[-3] is None
+            assert mget.await_args.kwargs["body"]["ids"] == ["a", "b"]
+            if strict_outcome is OpenSearchException:
+                assert ordinary == [None] * len(ids)
+            else:
+                assert ordinary[-2]["content"] == prefix[0]
             if isinstance(strict_outcome, type):
                 with pytest.raises(strict_outcome) as excinfo:
-                    await s.get_by_ids_strict(["a", "b"])
+                    await s.get_by_ids_strict(ids)
                 # RuntimeError is not an OpenSearchException; pin the exact
                 # kind so the two failure classes cannot swap unnoticed.
                 assert type(excinfo.value) is strict_outcome
             else:
-                rows = await s.get_by_ids_strict(["a", "b"])
-                assert [row and row["id"] for row in rows] == strict_outcome
+                rows = await s.get_by_ids_strict(ids)
+                assert [row and row["id"] for row in rows] == [
+                    *prefix,
+                    *strict_outcome,
+                    prefix[0],
+                    "a",
+                ]
+
+            assert mget.await_count == 2
+            assert mget.await_args.kwargs["body"]["ids"] == ["a", "b"]
+            assert all(
+                c.kwargs["_source_excludes"] == ["vector"]
+                for c in mock_client.mget.await_args_list
+            )
 
     @pytest.mark.asyncio
     async def test_initialize_creates_knn_index(
@@ -4604,22 +4635,31 @@ class TestVectorStorage:
 
     @pytest.mark.asyncio
     async def test_get_vectors_by_ids(self, global_config, embed_func, mock_client):
-        vec = [0.1] * 128
-        mock_client.mget = AsyncMock(
-            return_value={
+        ids = [str(i) for i in range(513)]
+
+        async def read_page(**kwargs):
+            return {
                 "docs": [
-                    {"_id": "v1", "found": True, "_source": {"vector": vec}},
-                    {"_id": "v2", "found": False},
+                    {"_id": key, "found": True, "_source": {"vector": [float(key)]}}
+                    if key != "256"
+                    else {"_id": key, "found": False}
+                    for key in kwargs["body"]["ids"]
                 ]
             }
-        )
+
+        mock_client.mget = AsyncMock(side_effect=read_page)
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
-            result = await s.get_vectors_by_ids(["v1", "v2"])
-            assert "v1" in result
-            assert "v2" not in result
-            assert result["v1"] == vec
+            result = await s.get_vectors_by_ids([*ids, *ids])
+            assert result == {key: [float(key)] for key in ids if key != "256"}
+            calls = mock_client.mget.await_args_list
+            assert [c.kwargs["body"]["ids"] for c in calls] == [
+                ids[:256],
+                ids[256:512],
+                ids[512:],
+            ]
+            assert all(c.kwargs["_source_includes"] == ["vector"] for c in calls)
 
     @pytest.mark.asyncio
     async def test_delete(self, global_config, embed_func, mock_client):
@@ -5259,7 +5299,8 @@ class TestVectorStorageBatching:
                 await s.initialize()
                 await s.upsert({"v1": {"content": "x"}})
                 assert embed_func.call_count == 0
-                vecs = await s.get_vectors_by_ids(["v1"])
+                vecs = await s.get_vectors_by_ids(["v1", "v1"])
+                assert embed_func.texts == ["x"]
                 assert len(vecs["v1"]) == 128
                 assert embed_func.call_count == 1
                 mock_client.mget.assert_not_awaited()

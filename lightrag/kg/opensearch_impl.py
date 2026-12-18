@@ -8196,6 +8196,48 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         miss. See ``BaseVectorStorage.get_by_ids_strict``."""
         return await self._read_by_ids(ids, strict=True)
 
+    # Limit the response decoded at once, especially for high-dimensional
+    # embeddings. The caller still needs the full set of matching results.
+    _VECTOR_MGET_SIZE: ClassVar[int] = 256
+
+    async def _mget_vector_records(
+        self, ids: list[str], *, vectors_only: bool, strict: bool = False
+    ) -> dict[str, Any]:
+        """Publish persisted hits only after every page succeeds."""
+        projection = (
+            {"_source_includes": ["vector"]}
+            if vectors_only
+            else {"_source_excludes": ["vector"]}
+        )
+        hits = {}
+        for start in range(0, len(ids), self._VECTOR_MGET_SIZE):
+            batch = ids[start : start + self._VECTOR_MGET_SIZE]
+            response = await self.client.mget(
+                index=self._index_name, body={"ids": batch}, **projection
+            )
+            docs = response["docs"]
+            if strict:
+                # A shard error or a short reply is not a confirmed miss.
+                if len(docs) != len(batch):
+                    raise RuntimeError(
+                        f"OpenSearch mget answered {len(docs)} of "
+                        f"{len(batch)} requested ids"
+                    )
+                for item, requested_id in zip(docs, batch):
+                    _interpret_mget_item(item, requested_id)
+            for doc in docs:
+                if not doc.get("found"):
+                    continue
+                if vectors_only:
+                    if "vector" in doc.get("_source", {}):
+                        hits[doc["_id"]] = doc["_source"]["vector"]
+                else:
+                    data = doc["_source"]
+                    data.pop("vector", None)
+                    data["id"] = doc["_id"]
+                    hits[doc["_id"]] = data
+        return hits
+
     async def _read_by_ids(
         self, ids: list[str], *, strict: bool
     ) -> list[dict[str, Any] | None]:
@@ -8216,7 +8258,7 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         buffered: dict[str, dict[str, Any] | None] = {}
         remaining: list[str] = []
         async with self._flush_lock:
-            for doc_id in ids:
+            for doc_id in dict.fromkeys(ids):
                 if doc_id in self._pending_vector_deletes:
                     buffered[doc_id] = None
                     continue
@@ -8233,30 +8275,9 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         doc_map: dict[str, dict[str, Any] | None] = {}
         if remaining and index_ready:
             try:
-                response = await self.client.mget(
-                    index=self._index_name,
-                    body={"ids": remaining},
-                    _source_excludes=["vector"],
+                doc_map = await self._mget_vector_records(
+                    remaining, vectors_only=False, strict=strict
                 )
-                docs = response["docs"]
-                if strict:
-                    # An item can fail on its own (a shard down) and come back
-                    # as {"error": ...} without "found": not an absence.
-                    # _interpret_mget_item raises on that and on any id or
-                    # shape mismatch; positional, so a short answer raises too.
-                    if len(docs) != len(remaining):
-                        raise RuntimeError(
-                            f"OpenSearch mget answered {len(docs)} of "
-                            f"{len(remaining)} requested ids"
-                        )
-                    for item, requested_id in zip(docs, remaining):
-                        _interpret_mget_item(item, requested_id)
-                for doc in docs:
-                    if doc.get("found"):
-                        data = doc["_source"]
-                        data.pop("vector", None)
-                        data["id"] = doc["_id"]
-                        doc_map[doc["_id"]] = data
             except OpenSearchException as e:
                 if _is_missing_index_error(e):
                     self._mark_index_missing()
@@ -8290,7 +8311,7 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         remaining: list[str] = []
         async with self._flush_lock:
             docs_to_embed: list[tuple[str, _PendingVectorDoc]] = []
-            for doc_id in ids:
+            for doc_id in dict.fromkeys(ids):
                 if doc_id in self._pending_vector_deletes:
                     continue
                 pending = self._pending_vector_docs.get(doc_id)
@@ -8341,14 +8362,7 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         if not index_ready:
             return result
         try:
-            response = await self.client.mget(
-                index=self._index_name,
-                body={"ids": remaining},
-                _source_includes=["vector"],
-            )
-            for doc in response["docs"]:
-                if doc.get("found") and "vector" in doc.get("_source", {}):
-                    result[doc["_id"]] = doc["_source"]["vector"]
+            result.update(await self._mget_vector_records(remaining, vectors_only=True))
             return result
         except OpenSearchException as e:
             if _is_missing_index_error(e):
