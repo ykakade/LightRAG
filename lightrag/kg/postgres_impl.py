@@ -3684,6 +3684,26 @@ def _config_row_from_pg(row: dict[str, Any]) -> dict[str, Any]:
     return rebuilt
 
 
+async def _pg_filter_keys(
+    db: PostgreSQLDB, namespace: str, workspace: str, keys: set[str]
+) -> set[str]:
+    """Return missing IDs without scanning the matching rows for each key."""
+    if not keys:
+        return set()
+
+    table_name = namespace_to_table_name(namespace)
+    sql = f"SELECT id FROM {table_name} WHERE workspace=$1 AND id = ANY($2)"
+    try:
+        rows = await db.query(sql, [workspace, list(keys)], multirows=True)
+        return keys.difference(row["id"] for row in rows)
+    except Exception as e:
+        logger.error(
+            f"[{workspace}] PostgreSQL filter_keys failed for {table_name} "
+            f"({len(keys)} keys): {e}"
+        )
+        raise
+
+
 @final
 @dataclass
 class PGKVStorage(BaseKVStorage):
@@ -4085,26 +4105,7 @@ class PGKVStorage(BaseKVStorage):
         return _order_results(results)
 
     async def filter_keys(self, keys: set[str]) -> set[str]:
-        """Filter out duplicated content"""
-        if not keys:
-            return set()
-
-        table_name = namespace_to_table_name(self.namespace)
-        sql = f"SELECT id FROM {table_name} WHERE workspace=$1 AND id = ANY($2)"
-        params = {"workspace": self.workspace, "ids": list(keys)}
-        try:
-            res = await self.db.query(sql, list(params.values()), multirows=True)
-            if res:
-                exist_keys = [key["id"] for key in res]
-            else:
-                exist_keys = []
-            new_keys = set([s for s in keys if s not in exist_keys])
-            return new_keys
-        except Exception as e:
-            logger.error(
-                f"[{self.workspace}] PostgreSQL database,\nsql:{sql},\nparams:{params},\nerror:{e}"
-            )
-            raise
+        return await _pg_filter_keys(self.db, self.namespace, self.workspace, keys)
 
     ################ INSERT METHODS ################
     async def upsert(self, data: dict[str, dict[str, Any]]) -> None:
@@ -6574,28 +6575,7 @@ class PGDocStatusStorage(DocStatusStorage):
             self.db = None
 
     async def filter_keys(self, keys: set[str]) -> set[str]:
-        """Filter out duplicated content"""
-        if not keys:
-            return set()
-
-        table_name = namespace_to_table_name(self.namespace)
-        sql = f"SELECT id FROM {table_name} WHERE workspace=$1 AND id = ANY($2)"
-        params = {"workspace": self.workspace, "ids": list(keys)}
-        try:
-            res = await self.db.query(sql, list(params.values()), multirows=True)
-            if res:
-                exist_keys = [key["id"] for key in res]
-            else:
-                exist_keys = []
-            new_keys = set([s for s in keys if s not in exist_keys])
-            # print(f"keys: {keys}")
-            # print(f"new_keys: {new_keys}")
-            return new_keys
-        except Exception as e:
-            logger.error(
-                f"[{self.workspace}] PostgreSQL database,\nsql:{sql},\nparams:{params},\nerror:{e}"
-            )
-            raise
+        return await _pg_filter_keys(self.db, self.namespace, self.workspace, keys)
 
     async def get_by_id(self, id: str) -> Union[dict[str, Any], None]:
         sql = "select * from LIGHTRAG_DOC_STATUS where workspace=$1 and id=$2"
