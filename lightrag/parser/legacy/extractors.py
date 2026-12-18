@@ -1,6 +1,6 @@
 """Legacy text extractors (moved from the API layer).
 
-``extract_text`` dispatches on file suffix: office/pdf/notebook formats use the
+``extract_text`` dispatches on file suffix: office/pdf/notebook/subtitle formats use the
 dedicated ``_extract_*`` helpers; everything else is decoded as text (UTF-8,
 or UTF-16 / UTF-32 with a byte order mark; see
 :mod:`lightrag.parser.text_decoding`) with the same validation (empty /
@@ -1045,6 +1045,19 @@ def _extract_ipynb(file_bytes: bytes) -> str:
     return "\n\n".join(parts)
 
 
+def _extract_subtitles(file_bytes: bytes) -> str:
+    """Transcript text of a WebVTT (``.vtt``) or SubRip (``.srt``) file.
+
+    Decoded like any text file, then rebuilt from its cues by
+    :func:`lightrag.parser.legacy.subtitles.extract_subtitles`: timing lines,
+    cue markup and rolling-caption repeats are dropped, and each paragraph
+    keeps its start time and speaker.
+    """
+    from lightrag.parser.legacy.subtitles import extract_subtitles
+
+    return extract_subtitles(_decode_text(file_bytes))
+
+
 # Suffixes (without dot) routed to a dedicated extractor instead of the
 # plain-text decoder.
 _BINARY_EXTRACTORS = {
@@ -1054,6 +1067,8 @@ _BINARY_EXTRACTORS = {
     "xlsx": _extract_xlsx,
     "rtf": _extract_rtf,
     "ipynb": _extract_ipynb,
+    "vtt": _extract_subtitles,
+    "srt": _extract_subtitles,
 }
 
 # OPC/OOXML formats — all ZIP archives, all parsed locally by a library that
