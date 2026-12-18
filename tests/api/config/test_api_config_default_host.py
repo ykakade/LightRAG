@@ -18,6 +18,7 @@ _EMBED_GATEWAY = "http://embed.example"
 _OLLAMA = "http://localhost:11434"
 _VOYAGE_DEFAULT = "DEFAULT_VOYAGEAI_ENDPOINT"
 _JINA = "https://api.jina.ai/v1/embeddings"
+_COHERE = "https://api.cohere.com"
 _AZURE = "https://azure.example"
 
 
@@ -44,6 +45,7 @@ def test_default_host_and_its_override(monkeypatch, binding, default):
         # Embedding-only: an LLM gateway URL must never become its endpoint.
         ("voyageai", "DEFAULT_VOYAGEAI_ENDPOINT"),
         ("jina", "https://api.jina.ai/v1/embeddings"),
+        ("cohere", "https://api.cohere.com"),
     ],
 )
 def test_default_ignores_llm_host(monkeypatch, binding, expected):
@@ -133,6 +135,7 @@ def test_role_host_respects_provider_and_explicit_override(
         # Embedding-only and Azure bindings never inherit LLM_BINDING_HOST.
         ("openai", _GATEWAY, "jina", None, _JINA, False),
         ("openai", _GATEWAY, "voyageai", None, _VOYAGE_DEFAULT, False),
+        ("openai", _GATEWAY, "cohere", None, _COHERE, False),
         ("openai", _GATEWAY, "azure_openai", None, _AZURE, False),
     ],
 )

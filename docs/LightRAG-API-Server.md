@@ -132,6 +132,7 @@ LightRAG supports these embedding backends:
 * jina
 * gemini
 * voyageai
+* cohere
 
 It is recommended to use environment variables to configure the LightRAG Server. There is an example environment variable file named `env.example` in the root directory of the project. Please copy this file to the startup directory and rename it to `.env`. After that, you can modify the parameters related to the LLM and Embedding models in the `.env` file. It is important to note that the LightRAG Server will load the environment variables from `.env` into the system environment variables each time it starts. **LightRAG Server will prioritize the settings in the system environment variables to .env file**.
 
@@ -192,13 +193,30 @@ EMBEDDING_BINDING_API_KEY=your_voyage_api_key
 
 > `DEFAULT_VOYAGEAI_ENDPOINT` (or leaving `EMBEDDING_BINDING_HOST` unset or empty) lets the VoyageAI SDK pick the endpoint from the key type: MongoDB Atlas keys (`al-...`) go to `https://ai.mongodb.com/v1`, other keys to `https://api.voyageai.com/v1`. `LLM_BINDING_HOST` is never used for VoyageAI. Set a URL only to route requests through a gateway or proxy, and do not leave another provider's URL here: requests would be sent to it.
 
+* OpenAI LLM + Cohere Embedding:
+
+```
+LLM_BINDING=openai
+LLM_MODEL=gpt-4o
+LLM_BINDING_HOST=https://api.openai.com/v1
+LLM_BINDING_API_KEY=your_api_key
+
+EMBEDDING_BINDING=cohere
+EMBEDDING_BINDING_HOST=https://api.cohere.com
+EMBEDDING_MODEL=embed-v4.0
+EMBEDDING_DIM=1536
+EMBEDDING_BINDING_API_KEY=your_cohere_api_key
+```
+
+> The `cohere` binding calls Cohere's v2 `/embed` REST API directly (no SDK needed). `EMBEDDING_BINDING_HOST` may be a host, a `/v2` base or the full `/v2/embed` URL; `LLM_BINDING_HOST` is never used for Cohere. The key falls back to `COHERE_API_KEY`, then `CO_API_KEY`. Requests are split into batches of at most 96 texts (Cohere's limit). `embed-v4.0` accepts `EMBEDDING_DIM` of 256, 512, 1024 or 1536, sent as `output_dimension` when `EMBEDDING_SEND_DIM=true`; v3 models have a fixed dimension (1024, or 384 for `-light-` models) and are never sent one. Over-long texts are rejected by Cohere rather than truncated silently. Cohere models on Amazon Bedrock use the `bedrock` binding instead.
+
 > **Important Note**: The embedding model and asymmetric embedding configuration must be determined before document indexing, and the same settings must be used during the query phase. For certain storage solutions (e.g., PostgreSQL), the vector dimension must be defined upon initial table creation. When changing the embedding model, embedding dimension, `EMBEDDING_ASYMMETRIC`, query/document prefixes, or provider task behavior, clear the existing LightRAG workspace/vector data and re-index the source files.
 
 #### Asymmetric Embedding Configuration
 
 LightRAG uses symmetric embeddings by default. Query/document asymmetric embeddings are enabled only when `EMBEDDING_ASYMMETRIC=true` is explicitly set.
 
-- Provider task bindings such as `jina`, `gemini`, `voyageai`, and `bedrock` (Cohere Embed models only) use provider parameters (`task` / `task_type` / `input_type`) and should not use query/document prefixes.
+- Provider task bindings such as `jina`, `gemini`, `voyageai`, `cohere`, and `bedrock` (Cohere Embed models only) use provider parameters (`task` / `task_type` / `input_type`) and should not use query/document prefixes.
 - Prefix-based bindings such as `openai`, `azure_openai`, and `ollama` require both `EMBEDDING_QUERY_PREFIX` and `EMBEDDING_DOCUMENT_PREFIX`. Use `NO_PREFIX` for a side that should intentionally have no prefix.
 - Any valid change to asymmetric embedding settings requires clearing existing data and re-indexing files.
 
@@ -247,7 +265,7 @@ Then set `EMBEDDING_TOKENIZER=hf:mixedbread-ai/mxbai-embed-large-v1`.
 
 Vectors are embedded when a document is committed, not while it is extracted: one commit embeds the document's chunks, entities and relations together, plus whatever other in-flight documents (`MAX_PARALLEL_INSERT`) have merged by then. If that commit hits the provider's rate limit, LightRAG keeps the batches that succeeded and waits:
 
-- the `openai`, `azure_openai`, `jina`, `zhipu`, `gemini`, `voyageai`, `bedrock` and `ollama` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After` where the provider sends one (on `gemini`, the `RetryInfo` delay; `bedrock` and `ollama` send none and back off 4, 8, 16, 32, then 60 s). A request whose `Retry-After` asks for more than the time it has left fails at once instead;
+- the `openai`, `azure_openai`, `jina`, `zhipu`, `gemini`, `voyageai`, `cohere`, `bedrock` and `ollama` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After` where the provider sends one (on `gemini`, the `RetryInfo` delay; `bedrock` and `ollama` send none and back off 4, 8, 16, 32, then 60 s). A request whose `Retry-After` asks for more than the time it has left fails at once instead;
 - the pipeline then re-runs a commit that is still throttled after 15 s, 30 s and 60 s, embedding only what is missing.
 
 So one commit has a window **W** to get its embeddings through:
@@ -922,6 +940,7 @@ LightRAG supports binding to various Embedding backends:
 * jina
 * gemini
 * voyageai
+* cohere
 
 Use environment variables `LLM_BINDING` or CLI argument `--llm-binding` to select the LLM backend type. Use environment variables `EMBEDDING_BINDING` or CLI argument `--embedding-binding` to select the Embedding backend type.
 
@@ -1238,7 +1257,7 @@ If you deployed with the setup wizard, run `make env-storage` again and choose P
 | `--api-prefix` | `""` | Reverse-proxy path prefix, also configurable with `LIGHTRAG_API_PREFIX` |
 | `--workers` | `1` | Gunicorn worker count |
 | `--llm-binding` | `ollama` | LLM binding type (`lollms`, `ollama`, `openai`, `openai-ollama`, `openai_responses`, `azure_openai`, `bedrock`, `gemini`) |
-| `--embedding-binding` | `ollama` | Embedding binding type (`lollms`, `ollama`, `openai`, `azure_openai`, `bedrock`, `jina`, `gemini`, `voyageai`) |
+| `--embedding-binding` | `ollama` | Embedding binding type (`lollms`, `ollama`, `openai`, `azure_openai`, `bedrock`, `jina`, `gemini`, `voyageai`, `cohere`) |
 | `--rerank-binding` | `null` | Rerank binding type (`null`, `cohere`, `jina`, `aliyun`) |
 
 ### Reranking Configuration

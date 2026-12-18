@@ -65,7 +65,13 @@ load_dotenv(dotenv_path=".env", override=False)
 ollama_server_infos = OllamaServerInfos()
 DEFAULT_TOKEN_SECRET = "lightrag-jwt-default-secret-key!"
 NO_PREFIX_SENTINEL = "NO_PREFIX"
-PROVIDER_ASYMMETRIC_EMBEDDING_BINDINGS = {"bedrock", "gemini", "jina", "voyageai"}
+PROVIDER_ASYMMETRIC_EMBEDDING_BINDINGS = {
+    "bedrock",
+    "cohere",
+    "gemini",
+    "jina",
+    "voyageai",
+}
 PREFIX_ASYMMETRIC_EMBEDDING_BINDINGS = {"azure_openai", "ollama", "openai"}
 
 
@@ -77,9 +83,9 @@ class DefaultRAGStorageConfig:
 
 
 # Bindings that resolve their own endpoint even when ``use_llm_host`` is true:
-# embedding-only providers (``voyageai``, ``jina``) and Azure OpenAI (which has
-# its own endpoint variable).
-_BINDINGS_IGNORING_LLM_HOST = frozenset({"azure_openai", "voyageai", "jina"})
+# embedding-only providers (``voyageai``, ``jina``, ``cohere``) and Azure OpenAI
+# (which has its own endpoint variable).
+_BINDINGS_IGNORING_LLM_HOST = frozenset({"azure_openai", "voyageai", "jina", "cohere"})
 
 # Bindings that call the same OpenAI-compatible base URL, so an embedding
 # binding in this family may inherit LLM_BINDING_HOST from a sibling LLM binding.
@@ -106,9 +112,10 @@ def get_default_host(binding_type: str, *, use_llm_host: bool = True) -> str:
         "gemini": "DEFAULT_GEMINI_ENDPOINT",
         "voyageai": "DEFAULT_VOYAGEAI_ENDPOINT",
         "jina": "https://api.jina.ai/v1/embeddings",
+        "cohere": "https://api.cohere.com",
     }
     default_host = defaults.get(binding_type, "http://localhost:11434")
-    # Azure OpenAI, VoyageAI and Jina resolve their own endpoint, so
+    # Azure OpenAI, VoyageAI, Jina and Cohere resolve their own endpoint, so
     # LLM_BINDING_HOST never names it.
     if use_llm_host and binding_type not in _BINDINGS_IGNORING_LLM_HOST:
         return os.getenv("LLM_BINDING_HOST", default_host)
@@ -603,6 +610,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "jina",
             "gemini",
             "voyageai",
+            "cohere",
         ],
         help="Embedding binding type (default: from env or ollama)",
     )

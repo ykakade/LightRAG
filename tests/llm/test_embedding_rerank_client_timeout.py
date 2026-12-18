@@ -68,6 +68,8 @@ async def _stub(*, first_delay: float = 0.0):
             return web.json_response({"vector": _VECTOR})
         if path.endswith("/rerank"):
             return web.json_response({"results": [{"index": 0, "relevance_score": 1}]})
+        if path.endswith("/v2/embed"):
+            return web.json_response({"embeddings": {"float": [_VECTOR]}})
         if path.endswith("/jina/embeddings"):
             encoded = base64.b64encode(np.array(_VECTOR, np.float32).tobytes())
             return web.json_response({"data": [{"embedding": encoded.decode()}]})
@@ -186,6 +188,17 @@ async def _probe_jina(monkeypatch, url, extra):
     return _session_timeout(calls[0])
 
 
+async def _probe_cohere(monkeypatch, url, extra):
+    from lightrag.llm import cohere as module
+
+    calls: list[dict] = []
+    _record_calls(monkeypatch, module.aiohttp, "ClientSession", calls)
+    result = await module.cohere_embed.func(["a"], base_url=url, api_key="k", **extra)
+    assert result.shape == (1, len(_VECTOR))
+    assert len(calls) == 1
+    return _session_timeout(calls[0])
+
+
 async def _probe_lollms(monkeypatch, url, extra):
     from lightrag.llm import lollms as module
 
@@ -295,6 +308,7 @@ _EMBEDDING_PROBES = [
     pytest.param(_probe_nvidia, id="nvidia_openai_embed"),
     pytest.param(_probe_ollama, id="ollama_embed"),
     pytest.param(_probe_jina, id="jina_embed"),
+    pytest.param(_probe_cohere, id="cohere_embed"),
     pytest.param(_probe_lollms, id="lollms_embed"),
     pytest.param(_probe_gemini, id="gemini_embed"),
     pytest.param(_probe_bedrock, id="bedrock_embed"),

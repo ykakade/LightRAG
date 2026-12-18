@@ -39,7 +39,7 @@ LightRAG distinguishes two asymmetric embedding styles:
 
 | Style | Bindings | How asymmetric behavior is applied |
 | --- | --- | --- |
-| Provider task parameters | `jina`, `gemini`, `voyageai`, `bedrock` (Cohere Embed models only) | LightRAG passes query/document context to the provider-specific `task`, `task_type`, or `input_type` parameter. |
+| Provider task parameters | `jina`, `gemini`, `voyageai`, `cohere`, `bedrock` (Cohere Embed models only) | LightRAG passes query/document context to the provider-specific `task`, `task_type`, or `input_type` parameter. |
 | Text task prefixes | `openai`, `azure_openai`, `ollama` | LightRAG prepends configured text prefixes before calling the embedding API. Use this only when the model card explicitly requires separate query/document prefixes. |
 
 Other server embedding bindings do not currently support
@@ -116,6 +116,14 @@ EMBEDDING_ASYMMETRIC=true
 EMBEDDING_MODEL=voyage-3
 ```
 
+Cohere example (`search_query` for queries, `search_document` for indexed text):
+
+```env
+EMBEDDING_BINDING=cohere
+EMBEDDING_ASYMMETRIC=true
+EMBEDDING_MODEL=embed-v4.0
+```
+
 Bedrock example (Cohere Embed only):
 
 ```env
@@ -187,7 +195,7 @@ missing configuration.
 | `EMBEDDING_ASYMMETRIC` unset | Symmetric mode; prefixes ignored with a warning. |
 | `EMBEDDING_ASYMMETRIC=false` | Symmetric mode; prefixes ignored with a warning. |
 | Instruction-free model such as `BAAI/bge-m3`, `text-embedding-3-small`, `mistral-embed`, base GTE, or Jina v2 | Keep symmetric mode; do not configure prefixes or provider tasks unless the model card says to. |
-| `EMBEDDING_ASYMMETRIC=true` with `jina`/`gemini`/`voyageai` | Provider task mode; prefixes ignored with a warning. |
+| `EMBEDDING_ASYMMETRIC=true` with `jina`/`gemini`/`voyageai`/`cohere` | Provider task mode; prefixes ignored with a warning. |
 | `EMBEDDING_ASYMMETRIC=true` with `openai`/`azure_openai`/`ollama` and both prefix variables configured | Prefix mode. |
 | Prefix mode with a missing prefix variable | Startup error; use a real prefix or `NO_PREFIX`. |
 | Prefix mode with both sides `NO_PREFIX` | Startup error; no asymmetric behavior would occur. |

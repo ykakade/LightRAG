@@ -132,6 +132,7 @@ LightRAG 支持以下 embedding 后端：
 * jina
 * gemini
 * voyageai
+* cohere
 
 建议使用环境变量来配置 LightRAG 服务器。项目根目录中有一个名为 `env.example` 的示例环境变量文件。请将此文件复制到启动目录并重命名为 `.env`。之后，您可以在 `.env` 文件中修改与 LLM 和嵌入模型相关的参数。需要注意的是，LightRAG 服务器每次启动时都会将 `.env` 中的环境变量加载到系统环境变量中。**LightRAG 服务器会优先使用系统环境变量中的设置**。
 
@@ -192,13 +193,30 @@ EMBEDDING_BINDING_API_KEY=your_voyage_api_key
 
 > `DEFAULT_VOYAGEAI_ENDPOINT`（或不设置、留空 `EMBEDDING_BINDING_HOST`）表示由 VoyageAI SDK 按 key 类型选择地址：MongoDB Atlas 的 key（`al-...`）发往 `https://ai.mongodb.com/v1`，其他 key 发往 `https://api.voyageai.com/v1`。VoyageAI 不会使用 `LLM_BINDING_HOST`。只有需要经过网关或代理时才填写 URL；不要在这里保留其他服务的地址，否则请求会发到那里。
 
+* OpenAI LLM + Cohere Embedding:
+
+```
+LLM_BINDING=openai
+LLM_MODEL=gpt-4o
+LLM_BINDING_HOST=https://api.openai.com/v1
+LLM_BINDING_API_KEY=your_api_key
+
+EMBEDDING_BINDING=cohere
+EMBEDDING_BINDING_HOST=https://api.cohere.com
+EMBEDDING_MODEL=embed-v4.0
+EMBEDDING_DIM=1536
+EMBEDDING_BINDING_API_KEY=your_cohere_api_key
+```
+
+> `cohere` 绑定直接调用 Cohere v2 `/embed` REST API（无需安装 SDK）。`EMBEDDING_BINDING_HOST` 可以是主机地址、`/v2` 基础地址或完整的 `/v2/embed` URL；Cohere 不会使用 `LLM_BINDING_HOST`。API key 未设置时依次回退到 `COHERE_API_KEY`、`CO_API_KEY`。请求会按 Cohere 的上限拆分为每批最多 96 条文本。`embed-v4.0` 支持 `EMBEDDING_DIM` 为 256、512、1024 或 1536，在 `EMBEDDING_SEND_DIM=true` 时作为 `output_dimension` 发送；v3 模型维度固定（1024，`-light-` 模型为 384），不会发送该参数。超长文本会被 Cohere 拒绝，而不是被静默截断。通过 Amazon Bedrock 使用的 Cohere 模型请使用 `bedrock` 绑定。
+
 > **重要提示**：在文档索引前必须确定使用的 Embedding 模型和非对称嵌入配置，且在查询阶段必须沿用相同设置。有些存储（例如 PostgreSQL）在首次建立表时需要确定向量维度。更换 Embedding 模型、向量维度、`EMBEDDING_ASYMMETRIC`、query/document 前缀或 provider task 行为后，必须清空现有 LightRAG workspace/向量数据并重新索引源文件。
 
 #### 非对称嵌入配置
 
 LightRAG 默认使用对称嵌入。只有显式设置 `EMBEDDING_ASYMMETRIC=true` 时，才会开启 query/document 非对称嵌入。
 
-- `jina`、`gemini`、`voyageai`、`bedrock`（仅 Cohere Embed 模型）等 provider task 型绑定通过 provider 参数（`task` / `task_type` / `input_type`）区分 query/document，不应配置 query/document 前缀。
+- `jina`、`gemini`、`voyageai`、`cohere`、`bedrock`（仅 Cohere Embed 模型）等 provider task 型绑定通过 provider 参数（`task` / `task_type` / `input_type`）区分 query/document，不应配置 query/document 前缀。
 - `openai`、`azure_openai`、`ollama` 等前缀型绑定必须同时配置 `EMBEDDING_QUERY_PREFIX` 和 `EMBEDDING_DOCUMENT_PREFIX`。如果某一侧明确不需要前缀，请使用 `NO_PREFIX`。
 - 任何非对称嵌入配置的有效变更，都需要清空已有数据并重新索引文件。
 
@@ -247,7 +265,7 @@ curl -L -o tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1/tokenizer.json \
 
 向量在文档提交时才嵌入，而不是在抽取过程中：一次提交会一起嵌入该文档的 chunk、实体和关系，以及此时其他并行处理中的文档（`MAX_PARALLEL_INSERT`）已合并的内容。提交遇到服务商限流时，LightRAG 会保留已成功的批次并等待：
 
-- `openai`、`azure_openai`、`jina`、`zhipu`、`gemini`、`voyageai`、`bedrock` 和 `ollama` binding 对每个被限流（429）的请求最多等待 `EMBEDDING_TIMEOUT` 秒，并在服务商提供时遵循 `Retry-After`（`gemini` 为 `RetryInfo` 的延迟；`bedrock` 和 `ollama` 不提供，按 4、8、16、32 秒、之后每次 60 秒退避）。若 `Retry-After` 要求的等待超过该请求剩余的时间，请求会立即失败；
+- `openai`、`azure_openai`、`jina`、`zhipu`、`gemini`、`voyageai`、`cohere`、`bedrock` 和 `ollama` binding 对每个被限流（429）的请求最多等待 `EMBEDDING_TIMEOUT` 秒，并在服务商提供时遵循 `Retry-After`（`gemini` 为 `RetryInfo` 的延迟；`bedrock` 和 `ollama` 不提供，按 4、8、16、32 秒、之后每次 60 秒退避）。若 `Retry-After` 要求的等待超过该请求剩余的时间，请求会立即失败；
 - 若提交仍被限流，流水线会在 15 秒、30 秒、60 秒后各重新提交一次，每次只嵌入尚缺的部分。
 
 因此一次提交有一个时间窗口 **W** 来完成嵌入：
@@ -904,6 +922,7 @@ LightRAG 支持绑定到各种嵌入后端：
 * jina
 * gemini
 * voyageai
+* cohere
 
 使用环境变量 `LLM_BINDING` 或 CLI 参数 `--llm-binding` 选择 LLM 后端类型。使用环境变量 `EMBEDDING_BINDING` 或 CLI 参数 `--embedding-binding` 选择嵌入后端类型。
 
@@ -1175,7 +1194,7 @@ OpenSearch 存储已被标记为废弃，计划在 LightRAG 2.0 中正式移除�
 | `--api-prefix` | `""` | 反向代理路径前缀，也可通过 `LIGHTRAG_API_PREFIX` 配置 |
 | `--workers` | `1` | Gunicorn worker 数量 |
 | `--llm-binding` | `ollama` | LLM 绑定类型（`lollms`、`ollama`、`openai`、`openai-ollama`、`openai_responses`、`azure_openai`、`bedrock`、`gemini`） |
-| `--embedding-binding` | `ollama` | Embedding 绑定类型（`lollms`、`ollama`、`openai`、`azure_openai`、`bedrock`、`jina`、`gemini`、`voyageai`） |
+| `--embedding-binding` | `ollama` | Embedding 绑定类型（`lollms`、`ollama`、`openai`、`azure_openai`、`bedrock`、`jina`、`gemini`、`voyageai`、`cohere`） |
 | `--rerank-binding` | `null` | Rerank 绑定类型（`null`、`cohere`、`jina`、`aliyun`） |
 
 ### Reranking 配置
