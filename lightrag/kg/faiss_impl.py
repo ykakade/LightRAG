@@ -195,6 +195,10 @@ class FaissVectorDBStorage(BaseVectorStorage):
         # Keep a local store for metadata, IDs, etc.
         # Maps <int faiss_id> → metadata (including your original ID).
         self._id_to_meta = {}
+        # Derived only from materialized rows. Replacements invalidate it
+        # explicitly (even at equal size), appends change the row count.
+        self._fids_by_id: dict[str, int | list[int]] | None = None
+        self._indexed_row_count = 0
         # ``(st_mtime_ns, st_size)`` per file -- BOTH files, since either one
         # changing means a peer wrote. The authoritative half of the
         # cross-process fence; see *Cross-process sync protocol*. Adopted
@@ -422,6 +426,7 @@ class FaissVectorDBStorage(BaseVectorStorage):
                 )
         self._index = faiss.IndexFlatIP(self._dim)
         self._id_to_meta = {}
+        self._fids_by_id = None
         self._load_faiss_index()
         self._adopt_fingerprint(fingerprint)
         self.storage_updated.value = False
@@ -833,8 +838,7 @@ class FaissVectorDBStorage(BaseVectorStorage):
     ) -> dict[str, dict[str, Any]]:
         """Resolve the materialized row each requested id reads as.
 
-        Find-all rather than first-match, in **one** scan of
-        ``self._id_to_meta`` for the whole requested set. A legacy /
+        Find all matches via the snapshot's reverse index. A legacy or
         corrupted store can hold several rows under one id (see
         ``_find_faiss_ids_by_custom_id``), and the read paths do not just
         pick a row any more — they *compare* it, against an upsert-redo
@@ -852,17 +856,15 @@ class FaissVectorDBStorage(BaseVectorStorage):
         if not custom_ids:
             return {}
         resolved: dict[str, dict[str, Any]] = {}
-        for meta in self._id_to_meta.values():
-            doc_id = meta.get("__id__")
-            if doc_id not in custom_ids:
-                continue
-            if self._matches_redo_entry(
-                meta, logged.get(doc_id) if logged is not None else None
-            ):
-                continue
-            current = resolved.get(doc_id)
-            if current is None or row_is_strictly_newer(meta, current):
-                resolved[doc_id] = meta
+        for doc_id in custom_ids:
+            fingerprints = logged.get(doc_id) if logged is not None else None
+            for fid in self._find_faiss_ids_by_custom_id(doc_id):
+                meta = self._id_to_meta[fid]
+                if self._matches_redo_entry(meta, fingerprints):
+                    continue
+                current = resolved.get(doc_id)
+                if current is None or row_is_strictly_newer(meta, current):
+                    resolved[doc_id] = meta
         return resolved
 
     def _resolve_resident_row(
@@ -874,23 +876,33 @@ class FaissVectorDBStorage(BaseVectorStorage):
         ).get(custom_id)
 
     def _find_faiss_ids_by_custom_id(self, custom_id: str) -> list[int]:
-        """Return **every** Faiss internal ID whose metadata's ``__id__`` matches.
+        """Find every slot for an id, in metadata order, for reads and replay.
 
-        In a healthy store every custom id maps to at most one fid (each flush
-        rebuilds the index without the prior fid before adding the new one).
-        This variant exists to defend against legacy / externally corrupted
-        stores where multiple fids share a ``__id__`` — a re-upsert or
-        ``delete`` touching only the first match would leave stale duplicates
-        behind, and a read *comparing* only the first would disagree with what
-        the flush then does. Used by ``_flush_pending_locked``, ``delete``, and
-        the read paths' ``_resolve_resident_rows``; there is deliberately no
-        first-match variant left.
+        Build once per materialized snapshot on the event loop. A healthy
+        snapshot needs only one integer per id. Allocate lists only for
+        legacy duplicates, where order breaks ties between row versions.
         """
-        return [
-            fid
-            for fid, meta in self._id_to_meta.items()
-            if meta.get("__id__") == custom_id
-        ]
+        if self._fids_by_id is None or self._indexed_row_count != len(self._id_to_meta):
+            self._fids_by_id = None  # Release the previous map before rebuilding.
+            by_id: dict[str, int | list[int]] = {}
+            for fid, meta in self._id_to_meta.items():
+                doc_id = meta.get("__id__")
+                if not isinstance(doc_id, str):
+                    continue
+                previous = by_id.get(doc_id)
+                if previous is None:
+                    by_id[doc_id] = fid
+                elif isinstance(previous, int):
+                    by_id[doc_id] = [previous, fid]
+                else:
+                    previous.append(fid)
+            self._fids_by_id = by_id
+            self._indexed_row_count = len(self._id_to_meta)
+
+        match = self._fids_by_id.get(custom_id)
+        if match is None:
+            return []
+        return [match] if isinstance(match, int) else match.copy()
 
     def _rebuild_index_locked(
         self, drop_fids, add_records: list[dict[str, Any]] = ()
@@ -957,6 +969,7 @@ class FaissVectorDBStorage(BaseVectorStorage):
             new_index.add(np.array(vectors, dtype=np.float32))
         self._index = new_index
         self._id_to_meta = new_id_to_meta
+        self._fids_by_id = None
 
     def _remove_faiss_ids_locked(self, fid_list) -> None:
         """Remove a list of internal Faiss IDs by rebuilding the index.
@@ -1609,6 +1622,7 @@ class FaissVectorDBStorage(BaseVectorStorage):
 
             # Convert string keys back to int and reconstruct vectors from index
             self._id_to_meta = {}
+            self._fids_by_id = None
             for fid_str, meta in stored_dict.items():
                 fid = int(fid_str)
                 if fid >= self._index.ntotal:
@@ -1978,9 +1992,8 @@ class FaissVectorDBStorage(BaseVectorStorage):
 
         if remaining:
             await self._get_index()  # reload-if-stale
-            # One scan for the whole batch; ids with a redo entry are never in
-            # ``logged`` (a removal evicts the entry), so both rules can be
-            # resolved in the same pass.
+            # A removal evicts the upsert redo entry, so the two sets of
+            # ids are disjoint and both rules can be resolved together.
             resolved = self._resolve_resident_rows(set(remaining), logged)
             for cid in remaining:
                 metadata = resolved.get(cid)
@@ -2123,9 +2136,7 @@ class FaissVectorDBStorage(BaseVectorStorage):
 
         if remaining:
             await self._get_index()  # reload-if-stale
-            # One scan for the whole batch. A row an unsaved delete removed is
-            # already filtered out here — it is the version the replay takes
-            # out, so it reads as absent.
+            # Hide only the row versions the delete replay will remove.
             resolved = self._resolve_resident_rows(set(remaining), logged)
             for cid in remaining:
                 metadata = resolved.get(cid)
@@ -2280,6 +2291,7 @@ class FaissVectorDBStorage(BaseVectorStorage):
             # still list rows this drop reported as deleted. Clearing first
             # cannot fail, so no read path can expose them.
             self._id_to_meta = {}
+            self._fids_by_id = None
             # No unsaved changes to protect either: the files are gone and the
             # redo logs are empty, so a stale index must never be saved back.
             self._index_dirty = False

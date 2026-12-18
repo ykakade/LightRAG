@@ -476,6 +476,14 @@ The read paths apply that same ordering rule over the same find-all row set
 about to decline to restore — not even in a corrupt store where one id carries
 several rows.
 
+Faiss builds an in-memory reverse index from custom ids to materialized
+slots on the first id lookup by a reader or a flush. It costs one pass and
+O(rows) extra space per process. Subsequent lookups visit only matching slots,
+including all duplicates in metadata order. Appending changes the row count.
+A rebuild, reload or drop discards the mapping even if the count stays the
+same, since a surviving id can move to another slot. The mapping never
+includes buffered writes or replay decisions and is never saved to disk.
+
 Ids that matched no row are not logged at all — there is nothing to persist for
 them, and replaying them could only hit a row they were never meant to touch. The
 log is cleared once a save lands, and an aborting batch keeps it:

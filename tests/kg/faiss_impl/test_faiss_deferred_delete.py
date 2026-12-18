@@ -652,3 +652,54 @@ async def test_replay_removes_every_duplicate_row_under_one_id(tmp_path, monkeyp
         "no duplicate may be persisted by the retry"
     )
     assert (await reloaded.get_by_id("extra")) is not None
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_id_reads_share_one_metadata_scan_per_snapshot(tmp_path):
+    class CountScans(dict):
+        scans = 0
+
+        def items(self):
+            self.scans += 1
+            return super().items()
+
+        def values(self):
+            self.scans += 1
+            return super().values()
+
+    storage = await _make_storage(tmp_path, _CountingEmbed())
+    await _upsert_and_flush(storage, {key: {"content": key} for key in ("a", "b")})
+    rows = storage._id_to_meta = CountScans(storage._id_to_meta)
+
+    assert await storage.get_by_id("missing") is None
+    b = await storage.get_by_id("b")
+    assert b["content"] == "b"
+    assert await storage.get_by_ids(["b", "missing", "b"]) == [b, None, b]
+    assert set(await storage.get_vectors_by_ids(["a", "missing"])) == {"a"}
+    assert rows.scans == 1
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_id_reads_follow_append_and_same_size_slot_changes(tmp_path):
+    writer = await _make_storage(tmp_path, _CountingEmbed())
+    await _upsert_and_flush(writer, {"a": {"content": "first"}})
+    assert await writer.get_by_id("b") is None
+    await _upsert_and_flush(writer, {"b": {"content": "second"}})
+    assert (await writer.get_by_id("b"))["content"] == "second"
+
+    reader = await _make_storage(tmp_path, _CountingEmbed())
+    assert (await reader.get_by_id("a"))["content"] == "first"
+
+    # Overwriting the first slot moves b to slot zero in both snapshots.
+    await _upsert_and_flush(writer, {"a": {"content": "updated"}})
+    reader.storage_updated.value = True
+    for storage in (writer, reader):
+        assert (await storage.get_by_id("a"))["content"] == "updated"
+        assert (await storage.get_by_id("b"))["content"] == "second"
+
+    await writer.delete(["b"])
+    await _upsert_and_flush(writer, {"c": {"content": "third"}})
+    assert await writer.get_by_id("b") is None
+    assert (await writer.get_by_id("c"))["content"] == "third"
