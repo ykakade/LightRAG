@@ -5,7 +5,7 @@ max_nodes`` cuts through a band of equal-degree entities, and without a second
 sort key which of them survive is unconstrained.
 
 The Cypher is asserted rather than the returned node set: exercising the real
-ordering needs a live Memgraph, and the ORDER BY clause is the whole fix.
+ordering needs a live Memgraph, as does checking which edges survive the cut.
 """
 
 import re
@@ -48,11 +48,8 @@ class _FakeSession:
         return False
 
     async def run(self, query, parameters=None, **kwargs):
-        self._calls.append(query)
-        # Keep the last result once the scripted ones are used up: the storage
-        # swallows exceptions from this block, so an IndexError here would show
-        # up as a silently empty graph instead of a failed assertion.
-        return self._results.pop(0) if len(self._results) > 1 else self._results[0]
+        self._calls.append((_normalize(query), parameters))
+        return self._results.pop(0)
 
 
 class _FakeDriver:
@@ -78,18 +75,22 @@ def _make_storage(records):
 
 
 @pytest.mark.asyncio
-async def test_star_mode_ranks_by_degree_then_entity_id():
+@pytest.mark.parametrize(("limit", "truncated"), [(2, True), (2, False), (0, True)])
+async def test_star_mode_ranks_by_degree_then_entity_id(limit, truncated):
     storage, calls = _make_storage(
-        [
-            {"total": 5},
-            {"node_info": [], "relationships": []},
-        ]
+        [{"node_info": [], "relationships": [], "is_truncated": truncated}]
     )
 
-    result = await storage.get_knowledge_graph("*", max_depth=1, max_nodes=2)
+    result = await storage.get_knowledge_graph("*", max_depth=1, max_nodes=limit)
 
-    assert len(calls) == 2, calls
-    main_query = _normalize(calls[1])
-    assert "ORDER BY degree DESC, n.entity_id ASC" in main_query, main_query
-    assert "ORDER BY degree DESC LIMIT" not in main_query, main_query
-    assert result.is_truncated is True
+    [(query, params)] = calls
+    assert params == {"max_nodes": limit, "probe_limit": limit + 1}
+    assert "ORDER BY degree DESC, n.entity_id ASC LIMIT $probe_limit" in query
+    assert "ranked[0..$max_nodes] AS kept_nodes" in query
+    assert "size(ranked) > $max_nodes AS is_truncated" in query
+    assert (
+        "WHEN size(kept_nodes) = 0 THEN [null] ELSE kept_nodes END AS a OPTIONAL MATCH (a)-[r]->(b)"
+        in query
+    )
+    assert "WHERE b IN kept_nodes" in query
+    assert result.is_truncated is truncated

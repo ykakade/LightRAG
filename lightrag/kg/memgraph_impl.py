@@ -1466,50 +1466,39 @@ class MemgraphStorage(BaseGraphStorage):
         ) as session:
             try:
                 if node_label == "*":
-                    # First check total node count to determine if graph is truncated
-                    count_query = (
-                        f"MATCH (n:`{workspace_label}`) RETURN count(n) as total"
-                    )
-                    count_result = None
-                    try:
-                        count_result = await session.run(count_query)
-                        count_record = await count_result.single()
-
-                        if count_record and count_record["total"] > max_nodes:
-                            result.is_truncated = True
-                            logger.info(
-                                f"Graph truncated: {count_record['total']} nodes found, limited to {max_nodes}"
-                            )
-                    finally:
-                        if count_result:
-                            await count_result.consume()
-
-                    # Run main query to get nodes with highest degree.
-                    # Degree descending, then entity_id ascending: the tie-break
-                    # is the BaseGraphStorage contract, and without it the
-                    # LIMIT cut an unordered band of equal-degree entities, so
-                    # the same graph returned different nodes run to run.
+                    # Rank one extra node to detect truncation in the same read.
+                    # Expand only from retained nodes, once per stored direction.
+                    # UNWIND [null] preserves the flag for a zero-node limit.
+                    # Break degree ties by entity_id before the cut. Keep count(r)
+                    # because degree(n) counts a self-loop twice in Memgraph.
                     main_query = f"""
                     MATCH (n:`{workspace_label}`)
                     OPTIONAL MATCH (n)-[r]-()
                     WITH n, COALESCE(count(r), 0) AS degree
                     ORDER BY degree DESC, n.entity_id ASC
-                    LIMIT $max_nodes
-                    WITH collect({{node: n}}) AS filtered_nodes
-                    UNWIND filtered_nodes AS node_info
-                    WITH collect(node_info.node) AS kept_nodes, filtered_nodes
-                    OPTIONAL MATCH (a)-[r]-(b)
-                    WHERE a IN kept_nodes AND b IN kept_nodes
-                    RETURN filtered_nodes AS node_info,
-                        collect(DISTINCT r) AS relationships
+                    LIMIT $probe_limit
+                    WITH collect(n) AS ranked
+                    WITH ranked[0..$max_nodes] AS kept_nodes,
+                         size(ranked) > $max_nodes AS is_truncated
+                    UNWIND CASE WHEN size(kept_nodes) = 0 THEN [null] ELSE kept_nodes END AS a
+                    OPTIONAL MATCH (a)-[r]->(b)
+                    WHERE b IN kept_nodes
+                    WITH kept_nodes, is_truncated, collect(r) AS relationships
+                    RETURN [node IN kept_nodes | {{node: node}}] AS node_info,
+                           relationships, is_truncated
                     """
                     result_set = None
                     try:
                         result_set = await session.run(
                             main_query,
-                            {"max_nodes": max_nodes},
+                            {"max_nodes": max_nodes, "probe_limit": max_nodes + 1},
                         )
                         record = await result_set.single()
+                        if record and record["is_truncated"]:
+                            result.is_truncated = True
+                            logger.info(
+                                f"[{self.workspace}] Graph truncated to {max_nodes} nodes"
+                            )
                     finally:
                         if result_set:
                             await result_set.consume()
