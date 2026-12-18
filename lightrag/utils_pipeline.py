@@ -47,6 +47,9 @@ from lightrag.constants import (
     PARSER_ENGINE_LEGACY,
     PARSER_ENGINE_NATIVE,
     PROCESS_OPTION_CHUNK_FIXED,
+    SOURCE_DIGEST_METADATA_KEYS,
+    SOURCE_SHA256_METADATA_KEY,
+    SOURCE_SIZE_METADATA_KEY,
 )
 from lightrag import pipeline_metrics
 from lightrag.exceptions import (
@@ -459,6 +462,12 @@ _DOC_STATUS_METADATA_CARRY_OVER_KEYS: tuple[str, ...] = (
     # and since a repair deliberately keeps the row's content and status, that
     # row is a normal document the pipeline will happily transition.
     *DUPLICATE_DEMOTION_METADATA_KEYS,
+    # Source-file digest: the SHA-256 and size of the bytes this
+    # record was enqueued from. ``POST /documents/source_check`` compares a
+    # client's file against it, so a transition that dropped it would make
+    # every processed document read as ``changed`` (basis ``stored_file`` or
+    # ``none``) and trigger a needless delete-then-upload.
+    *SOURCE_DIGEST_METADATA_KEYS,
 )
 
 
@@ -751,6 +760,11 @@ _DOC_STATUS_METADATA_DIRECTIVE_KEYS: tuple[str, ...] = (
     # without these keys that reset handed the canonical source back to it,
     # putting the key straight back into conflict.
     *DUPLICATE_DEMOTION_METADATA_KEYS,
+    # The source digest describes the bytes the record was enqueued from, and
+    # a FAILED -> PENDING reset re-processes those same bytes (full_docs or
+    # the file the record names), so it stays true across the reset. A path
+    # that re-reads the source from INPUT_DIR refreshes it instead.
+    *SOURCE_DIGEST_METADATA_KEYS,
 )
 
 
@@ -1170,6 +1184,91 @@ def compute_file_content_hash(path_str: str) -> str | None:
     except Exception as e:
         logger.warning(f"Failed to compute file content hash for {path_str}: {e}")
         return None
+
+
+_SOURCE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SOURCE_HASH_READ_SIZE = 1024 * 1024
+
+
+def normalize_source_digest(value: Any) -> dict[str, Any] | None:
+    """Validate one source-file digest and return its doc_status metadata form.
+
+    ``value`` is ``None`` (no digest) or a mapping with ``sha256`` (64 hex
+    digits, any case) and ``size`` (a non-negative ``int``). The result is
+    ``{"source_sha256": <lowercase hex>, "source_size": <int>}``. Anything
+    else raises ``ValueError``: a malformed digest stored at enqueue would make
+    ``/documents/source_check`` misreport the file forever, so it is refused
+    loudly rather than written.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(
+            f"source digest must be a mapping with sha256 and size, got "
+            f"{type(value).__name__}"
+        )
+    sha256 = value.get("sha256")
+    size = value.get("size")
+    if not isinstance(sha256, str) or not _SOURCE_SHA256_RE.match(sha256.lower()):
+        raise ValueError("source digest sha256 must be 64 hexadecimal characters")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        raise ValueError("source digest size must be a non-negative integer")
+    return {
+        SOURCE_SHA256_METADATA_KEY: sha256.lower(),
+        SOURCE_SIZE_METADATA_KEY: size,
+    }
+
+
+def read_source_digest(metadata: Any) -> tuple[str, int | None] | None:
+    """Read the recorded ``(source_sha256, source_size)`` from doc_status metadata.
+
+    Returns ``None`` when the record carries no usable hash (records written
+    before source digests existed, text inserts). A size that is missing or malformed is
+    returned as ``None`` while the hash is still used.
+    """
+    if not isinstance(metadata, dict):
+        return None
+    sha256 = metadata.get(SOURCE_SHA256_METADATA_KEY)
+    if not isinstance(sha256, str) or not _SOURCE_SHA256_RE.match(sha256):
+        return None
+    size = metadata.get(SOURCE_SIZE_METADATA_KEY)
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        size = None
+    return sha256, size
+
+
+def hash_source_file(path: Path | str) -> tuple[str, int]:
+    """Stream the SHA-256 of a regular file without following a symlink.
+
+    Returns ``(lowercase hex digest, size in bytes)``. Blocking I/O: call it
+    through ``asyncio.to_thread`` from async code. Raises ``OSError`` when the
+    file cannot be read, and ``OSError(ELOOP)`` / ``IsADirectoryError`` when
+    the path is a symlink or not a regular file, so a caller never hashes
+    bytes that live outside the directory it meant to read.
+    """
+    import errno
+    import stat as stat_module
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    path = Path(path)
+    if not hasattr(os, "O_NOFOLLOW") and path.is_symlink():
+        raise OSError(errno.ELOOP, "refusing to follow a symlink", str(path))
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat_module.S_ISREG(info.st_mode):
+            raise IsADirectoryError(
+                errno.EISDIR, "source is not a regular file", str(path)
+            )
+        digest = hashlib.sha256()
+        size = 0
+        while True:
+            block = handle.read(_SOURCE_HASH_READ_SIZE)
+            if not block:
+                break
+            digest.update(block)
+            size += len(block)
+    return digest.hexdigest(), size
 
 
 def configured_input_dir() -> Path:

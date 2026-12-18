@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import importlib
 import io
 import sys
@@ -139,6 +140,7 @@ class _FakeRag:
         process_options=None,
         chunk_options=None,
         from_scan=False,
+        source_digests=None,
     ):
         item = {
             "input": input,
@@ -147,6 +149,7 @@ class _FakeRag:
             "docs_format": docs_format,
             "parse_engine": parse_engine,
             "process_options": process_options,
+            "source_digests": source_digests,
             "chunk_options": chunk_options,
             "from_scan": from_scan,
         }
@@ -313,6 +316,7 @@ class _ScanRag:
         parse_engine=None,
         process_options=None,
         from_scan=False,
+        source_digests=None,
     ):
         item = {
             "input": input,
@@ -322,6 +326,7 @@ class _ScanRag:
             "parse_engine": parse_engine,
             "process_options": process_options,
             "from_scan": from_scan,
+            "source_digests": source_digests,
         }
         self.enqueued.append(item)
         return track_id
@@ -500,6 +505,14 @@ async def test_pipeline_enqueue_md_defers_to_legacy_parser(tmp_path, monkeypatch
             "docs_format": FULL_DOCS_FORMAT_PENDING_PARSE,
             "parse_engine": "legacy",
             "process_options": PROCESS_OPTION_CHUNK_FIXED,
+            # No digest supplied (the scan path): the file is read once and
+            # its SHA-256 recorded (RFC #5373).
+            "source_digests": [
+                {
+                    "sha256": hashlib.sha256(file_path.read_bytes()).hexdigest(),
+                    "size": file_path.stat().st_size,
+                }
+            ],
             "chunk_options": None,
             "from_scan": False,
         }
@@ -555,6 +568,9 @@ async def test_pipeline_enqueue_passes_process_options_from_filename_hint(
             "docs_format": FULL_DOCS_FORMAT_PENDING_PARSE,
             "parse_engine": "native",
             "process_options": "iet",
+            "source_digests": [
+                {"sha256": hashlib.sha256(b"docx-bytes").hexdigest(), "size": 10}
+            ],
             "chunk_options": None,
             "from_scan": False,
         }
@@ -1303,9 +1319,11 @@ async def test_incomplete_upload_is_removed_and_can_be_retried(
     )
     managed = set()
     indexed = []
+    digests = []
 
     async def index_file(rag_arg, file_path, track_id, **kwargs):
         indexed.append(file_path.read_bytes())
+        digests.append(kwargs.get("source_digest"))
 
     monkeypatch.setattr(_document_routes, "pipeline_index_file", index_file)
     upload = _document_routes.UploadFile(filename="report.txt", file=BytesIO())
@@ -1347,6 +1365,11 @@ async def test_incomplete_upload_is_removed_and_can_be_retried(
     await _await_managed(managed)
     assert response.status == "success"
     assert indexed == [b"complete"]
+    # The source digest (RFC #5373) is fed from the streamed chunks of THIS
+    # request only: the abandoned first attempt contributes nothing.
+    assert digests == [
+        {"sha256": hashlib.sha256(b"complete").hexdigest(), "size": len(b"complete")}
+    ]
 
 
 @pytest.mark.parametrize("stage", ["open", "write", "close"])
@@ -1600,7 +1623,9 @@ async def test_upload_accepts_c_when_custom_callback_is_injected(tmp_path, monke
     shared_storage = importlib.import_module("lightrag.kg.shared_storage")
     await shared_storage.initialize_pipeline_status(workspace=rag.workspace)
 
-    async def _no_op_index(rag_arg, file_path, track_id=None, admission_token=None):
+    async def _no_op_index(
+        rag_arg, file_path, track_id=None, admission_token=None, **_kwargs
+    ):
         return None
 
     monkeypatch.setattr(_document_routes, "pipeline_index_file", _no_op_index)
@@ -1743,7 +1768,9 @@ async def test_upload_succeeds_during_scan_processing_phase(tmp_path, monkeypatc
 
     gate = asyncio.Event()
 
-    async def _gated_index(rag_arg, file_path, track_id=None, admission_token=None):
+    async def _gated_index(
+        rag_arg, file_path, track_id=None, admission_token=None, **_kwargs
+    ):
         await gate.wait()
 
     monkeypatch.setattr(_document_routes, "pipeline_index_file", _gated_index)
@@ -2681,7 +2708,9 @@ async def test_two_concurrent_uploads_both_succeed_when_pipeline_busy(
 
     gate = asyncio.Event()
 
-    async def _gated_index(rag_arg, file_path, track_id=None, admission_token=None):
+    async def _gated_index(
+        rag_arg, file_path, track_id=None, admission_token=None, **_kwargs
+    ):
         await gate.wait()
 
     monkeypatch.setattr(_document_routes, "pipeline_index_file", _gated_index)
@@ -3095,7 +3124,9 @@ async def test_upload_managed_task_released_on_shutdown_drain(tmp_path, monkeypa
 
     gate = asyncio.Event()
 
-    async def _gated_index(rag_arg, file_path, track_id=None, admission_token=None):
+    async def _gated_index(
+        rag_arg, file_path, track_id=None, admission_token=None, **_kwargs
+    ):
         await gate.wait()
 
     monkeypatch.setattr(_document_routes, "pipeline_index_file", _gated_index)

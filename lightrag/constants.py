@@ -509,6 +509,19 @@ DUPLICATE_DEMOTION_METADATA_KEYS: tuple[str, ...] = (
     "duplicate_kind",
     "original_doc_id",
 )
+# doc_status.metadata keys describing the exact source-file bytes a record
+# was enqueued from: the lowercase hex SHA-256 and the size in
+# bytes. Written at enqueue by ``/documents/upload`` (hashed while streaming)
+# and ``/documents/scan`` (hashed when the candidate is enqueued), carried over
+# across every status transition and a FAILED -> PENDING reset, and read by
+# ``POST /documents/source_check`` to tell a changed file from an unchanged
+# one. Public (shown in ``DocStatusResponse.metadata``), never internal.
+SOURCE_SHA256_METADATA_KEY = "source_sha256"
+SOURCE_SIZE_METADATA_KEY = "source_size"
+SOURCE_DIGEST_METADATA_KEYS: tuple[str, ...] = (
+    SOURCE_SHA256_METADATA_KEY,
+    SOURCE_SIZE_METADATA_KEY,
+)
 # Prefix marking a doc_status content_summary as GENERATED from a file
 # extraction error (enqueue-time error documents and parse-stage FAILED
 # upserts). Doubles as the match sentinel that lets a later failure replace
@@ -640,6 +653,10 @@ DEFAULT_MAX_PENDING_DOCUMENTS = 0
 # reads — those are one storage round-trip each, so an oversized batch would
 # otherwise do all of them before being refused.
 DEFAULT_MAX_TEXTS_PER_REQUEST = 0
+# Most files one POST /documents/source_check request may name.
+# The check hashes a stored source file on demand for records written before
+# source digests existed, so this bounds the I/O one request can cause.
+DEFAULT_SOURCE_CHECK_MAX_FILES = 1000
 
 # Ceiling on the text of ONE document, in UTF-8 bytes, checked on the parsed
 # body before chunking (``MAX_DOCUMENT_TEXT_BYTES``; ``0`` disables it). A

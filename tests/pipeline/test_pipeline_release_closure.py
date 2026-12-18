@@ -493,6 +493,11 @@ def test_carry_over_keys_grouped_by_stage():
         "is_duplicate",
         "duplicate_kind",
         "original_doc_id",
+        # Source-file digest (RFC #5373) — NOT stage fields either. Dropping it
+        # at a transition makes /documents/source_check report every processed
+        # document as changed.
+        "source_sha256",
+        "source_size",
     )
 
 
@@ -521,6 +526,8 @@ def test_doc_status_metadata_survives_processed_transition(tmp_path):
                 file_paths="metadata_carry.txt",
                 track_id="track-md-carry",
                 process_options="iet!",
+                # Upper case in, lower case stored (RFC #5373).
+                source_digests=[{"sha256": "AB" * 32, "size": 31}],
             )
 
             doc_id = compute_mdhash_id("metadata_carry.txt", prefix="doc-")
@@ -529,6 +536,9 @@ def test_doc_status_metadata_survives_processed_transition(tmp_path):
             assert (pending_status.get("metadata") or {}).get(
                 "process_options"
             ) == "iet!"
+            assert (pending_status.get("metadata") or {}).get(
+                "source_sha256"
+            ) == "ab" * 32
 
             # Run the pipeline through to PROCESSED.
             await rag.apipeline_process_enqueue_documents()
@@ -541,6 +551,8 @@ def test_doc_status_metadata_survives_processed_transition(tmp_path):
                 f"process_options dropped during state-machine transitions; "
                 f"final metadata: {metadata!r}"
             )
+            assert metadata.get("source_sha256") == "ab" * 32
+            assert metadata.get("source_size") == 31
             # parse_native on FULL_DOCS_FORMAT_RAW does not actually parse —
             # it passes content through verbatim — so the skip branch fires
             # and ``parse_end_time`` stays absent. ``parse_stage_skipped``

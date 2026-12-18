@@ -14,7 +14,7 @@ import math
 import mimetypes
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Sequence
+from typing import Any, BinaryIO, Mapping, Sequence
 from urllib.parse import quote, urlparse
 
 import aiohttp
@@ -602,6 +602,45 @@ class LightRAGClient:
             "file_source": _require_non_empty_str(file_source, "file_source"),
         }
         return await self._request("POST", "/documents/text", json_body=body)
+
+    async def source_check(self, files: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        """Compare local file hashes with the workspace via ``POST /documents/source_check``.
+
+        ``files`` holds ``{"name": <basename>, "sha256": <hex>, "size": <bytes>}``
+        entries (``size`` optional). The server answers one entry per file, in
+        order, with ``state`` ``new`` / ``unchanged`` / ``changed`` /
+        ``failed`` / ``in_progress`` / ``pending_file``. Read-only on the
+        server. Malformed entries raise ``LightRAGValidationError`` before the
+        request.
+        """
+        if isinstance(files, (str, bytes)) or not isinstance(files, Sequence):
+            raise LightRAGValidationError("files must be a list of mappings")
+        if not files:
+            raise LightRAGValidationError("files must be a non-empty list")
+        body_files: list[dict[str, Any]] = []
+        for entry in files:
+            if not isinstance(entry, Mapping):
+                raise LightRAGValidationError("files entries must be mappings")
+            name = _require_non_empty_str(entry.get("name"), "name")
+            sha256 = entry.get("sha256")
+            if (
+                not isinstance(sha256, str)
+                or len(sha256) != 64
+                or any(ch not in "0123456789abcdefABCDEF" for ch in sha256)
+            ):
+                raise LightRAGValidationError(
+                    "'sha256' must be 64 hexadecimal characters"
+                )
+            item: dict[str, Any] = {"name": name, "sha256": sha256.lower()}
+            size = _optional_int(entry.get("size"), "size")
+            if size is not None:
+                if size < 0:
+                    raise LightRAGValidationError("'size' must be >= 0")
+                item["size"] = size
+            body_files.append(item)
+        return await self._request(
+            "POST", "/documents/source_check", json_body={"files": body_files}
+        )
 
     async def upload_file(self, file_path: str | Path) -> dict[str, Any]:
         """Upload a local file via multipart ``POST /documents/upload``."""

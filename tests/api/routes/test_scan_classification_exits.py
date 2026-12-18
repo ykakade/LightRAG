@@ -9,6 +9,7 @@ archived, what is deleted, and what the bounded job counters say.
 """
 
 import asyncio
+import hashlib
 import importlib
 import sys
 import unicodedata
@@ -62,6 +63,7 @@ class _ResolverDocStatus:
         self.rows = rows or {}
         self.deleted_ids: list[str] = []
         self.hydrated: list[str] = []
+        self.updated: list[tuple[str, dict]] = []
         self.delete_error = delete_error
 
     async def resolve_doc_source_strict(self, canonical_source_key):
@@ -75,6 +77,9 @@ class _ResolverDocStatus:
         if self.delete_error is not None:
             raise self.delete_error
         self.deleted_ids.extend(ids)
+
+    async def update_doc_status_fields(self, doc_id, fields, *, missing_ok=False):
+        self.updated.append((doc_id, fields))
 
 
 class _ClassifyRag:
@@ -505,5 +510,68 @@ def test_identity_unknown_keeps_both_the_file_and_the_row(tmp_path, monkeypatch)
         assert not (doc_manager.input_dir / PARSED_DIR_NAME).exists()
         # The scan still ends with its single processing drive (§8.1).
         assert rag.process_calls == 1
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    "parse_format, refreshed",
+    [
+        # Still to be parsed: the worker re-reads this file, so the record's
+        # digest must describe these bytes (RFC #5373).
+        pytest.param("pending_parse", True, id="pending-parse-rereads-file"),
+        # Already parsed: the resume reuses full_docs, not the file, so the
+        # digest of the bytes it was parsed from stays.
+        pytest.param("lightrag", False, id="parsed-content-is-reused"),
+    ],
+)
+def test_resume_refreshes_the_source_digest_only_when_the_file_is_reread(
+    tmp_path, monkeypatch, parse_format, refreshed
+):
+    async def _run():
+        old_digest = "00" * 32
+        rag = _ClassifyRag(
+            {"report.txt": _unique("doc-r", DocStatus.PENDING)},
+            rows={
+                "doc-r": _row(
+                    "doc-r",
+                    DocStatus.PENDING,
+                    {
+                        "source_file": "report.txt",
+                        "kg_write_state": "pre_graph",
+                        "source_sha256": old_digest,
+                        "source_size": 3,
+                    },
+                )
+            },
+            full_docs=_StrictFullDocs(
+                {"doc-r": {"content": "", "parse_format": parse_format}}
+            ),
+        )
+        doc_manager, batched = _scan_rig(tmp_path, monkeypatch, rag)
+        source = doc_manager.input_dir / "report.txt"
+        source.write_bytes(b"edited while the row waited")
+
+        await run_scanning_process(rag, doc_manager, "track-resume")
+
+        assert batched == []  # a resume is never enqueued again
+        if not refreshed:
+            assert rag.doc_status.updated == []
+            return
+        assert rag.doc_status.updated == [
+            (
+                "doc-r",
+                {
+                    "metadata": {
+                        "source_file": "report.txt",
+                        "kg_write_state": "pre_graph",
+                        "source_sha256": hashlib.sha256(
+                            b"edited while the row waited"
+                        ).hexdigest(),
+                        "source_size": len(b"edited while the row waited"),
+                    }
+                },
+            )
+        ]
 
     asyncio.run(_run())

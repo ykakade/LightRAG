@@ -160,6 +160,7 @@ from lightrag.utils_pipeline import (
     normalize_document_file_path,
     doc_status_metadata_has_attempt_fields,
     doc_status_reset_metadata,
+    normalize_source_digest,
     read_source_file_basename,
     require_doc_status_record,
     resolve_source_key_spellings,
@@ -759,6 +760,7 @@ class _PipelineMixin:
         chunk_options: dict | list[dict] | None = None,
         admission_token: str | None = None,
         from_scan: bool = False,
+        source_digests: dict | list[dict | None] | None = None,
     ) -> str:
         """
         Pipeline for Processing Documents
@@ -817,28 +819,28 @@ class _PipelineMixin:
                 against itself. Leave ``None`` on the SDK path: the guard mints
                 and releases its own short-lived reservation.
             from_scan: when True, the caller is the scan-owned background task
-                that already holds ``pipeline_status["scanning"]``.  Scan
-                does additional doc_status reads during its classification
-                phase (PROCESSED detection, FAILED-stub deletion, etc.)
-                so external writers are blocked via
-                ``scanning_exclusive``.  Scan's own enqueues happen in
-                its processing phase, after classification has cleared
-                ``scanning_exclusive``, but ``from_scan=True`` is still
-                forwarded as a defence-in-depth bypass so an unexpected
-                scan-owned write inside the classification window is
-                allowed through.  External callers must leave this False.
+                that already holds ``pipeline_status["scanning"]``. Scan does
+                additional doc_status reads during its classification phase
+                (PROCESSED detection, FAILED-stub deletion, etc.) so external
+                writers are blocked via ``scanning_exclusive``. Scan's own
+                enqueues happen in its processing phase, after classification
+                has cleared ``scanning_exclusive``, but ``from_scan=True`` is
+                still forwarded as a defence-in-depth bypass so an unexpected
+                scan-owned write inside the classification window is allowed
+                through. External callers must leave this False.
+            source_digests: ``{"sha256", "size"}`` per document (mapping or
+                list), stored as ``metadata.source_sha256`` / ``source_size``.
 
         Returns:
             str: tracking ID for monitoring processing status
 
         Raises:
             RuntimeError: if a scan is in progress (and ``from_scan`` is
-                False), or if a destructive job (clear / delete) is in
-                flight.  Concurrent indexing (``busy=True`` from the
-                processing loop) is permitted — the running loop is
-                notified via the ingress mailbox and picks up the
-                newly-enqueued doc mid-batch (feeder) or at the batch
-                boundary (quiescence decision).
+                False), or if a destructive job (clear / delete) is in flight.
+                Concurrent indexing (``busy=True`` from the processing loop)
+                is permitted — the running loop is notified via the ingress
+                mailbox and picks up the newly-enqueued doc mid-batch
+                (feeder) or at the batch boundary (quiescence decision).
         """
         # Concurrency contract: enqueue may proceed concurrently with the
         # processing loop because (a) full_docs is upserted before
@@ -942,6 +944,8 @@ class _PipelineMixin:
             process_options = [process_options] * len(input)
         if isinstance(chunk_options, dict):
             chunk_options = [chunk_options] * len(input)
+        if isinstance(source_digests, dict):
+            source_digests = [source_digests] * len(input)
         # If file_paths is provided, ensure it matches the number of documents
         if file_paths is not None:
             if isinstance(file_paths, str):
@@ -977,6 +981,17 @@ class _PipelineMixin:
             raise ValueError(
                 "Number of chunk_options dicts must match the number of documents"
             )
+        if source_digests is not None and len(source_digests) != len(input):
+            raise ValueError(
+                "Number of source digests must match the number of documents"
+            )
+        # Validated up front so a malformed digest refuses the whole call
+        # before any row is written.
+        source_digest_metadata: list[dict[str, Any] | None] = (
+            [normalize_source_digest(value) for value in source_digests]
+            if source_digests is not None
+            else [None] * len(input)
+        )
 
         def _parse_engine_at(index: int, doc_format: str) -> str | None:
             if parse_engine is None:
@@ -1150,7 +1165,9 @@ class _PipelineMixin:
                     FULL_DOCS_FORMAT_PENDING_PARSE,
                 )
 
-        def _initial_doc_status(content_data: dict[str, Any]) -> dict[str, Any]:
+        def _initial_doc_status(
+            content_data: dict[str, Any], index: int
+        ) -> dict[str, Any]:
             body_text = content_data.get("content", "")
             base: dict[str, Any] = {
                 "status": DocStatus.PENDING,
@@ -1191,6 +1208,9 @@ class _PipelineMixin:
             source_file = _read_source_file(content_data)
             if source_file:
                 metadata["source_file"] = source_file
+            # The exact bytes this record is enqueued from.
+            if source_digest_metadata[index]:
+                metadata.update(source_digest_metadata[index])
             if metadata:
                 base["metadata"] = metadata
             return base
@@ -1329,7 +1349,7 @@ class _PipelineMixin:
                             stored_rejections[identity] = duplicate
                     if duplicate is None:
                         contents[doc_id] = content_data
-                        new_docs[doc_id] = _initial_doc_status(content_data)
+                        new_docs[doc_id] = _initial_doc_status(content_data, index)
                         if has_known_document_source(file_path):
                             source_to_doc_id[source_key] = doc_id
                         if content_hash:
@@ -1342,6 +1362,7 @@ class _PipelineMixin:
                         "doc_id": doc_id,
                         "file_path": file_path,
                         "content_length": len(content_data["content"]),
+                        "source_digest": source_digest_metadata[index],
                     }
                 )
 
@@ -1454,6 +1475,9 @@ class _PipelineMixin:
                             "duplicate_kind": duplicate_kind,
                             "original_doc_id": attempt.get("original_doc_id", doc_id),
                             "original_track_id": attempt.get("existing_track_id", ""),
+                            # A duplicate attempt records the hash of its own
+                            # upload, like any row.
+                            **(attempt.get("source_digest") or {}),
                         },
                     }
 

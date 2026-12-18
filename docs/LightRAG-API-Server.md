@@ -1606,3 +1606,78 @@ This endpoint provides comprehensive status information including:
 * Content summary and metadata
 * Error messages if processing failed
 * Timestamps for creation and updates
+
+## Re-syncing Changed Source Files
+
+A same-name upload is always refused with HTTP 409, so replacing a document whose source file changed means deleting it first and uploading the new file. The server helps by recording which bytes each document came from, and by telling a client which of its files differ, without the client sending them. `lightrag documents sync` in `lightrag-cli` builds on both (see [ClientCLI.md](./ClientCLI.md#syncing-a-folder)).
+
+### Source digest in `doc_status`
+
+Every document enqueued from a file records the SHA-256 (lowercase hex) and the size in bytes of that file in its `doc_status` metadata:
+
+| Key | Written by |
+|---|---|
+| `metadata.source_sha256` | `/documents/upload` (hashed from the streamed chunks, no extra read) and `/documents/scan` (the candidate is read once when it is enqueued) |
+| `metadata.source_size` | same |
+
+- The keys are public: `/documents`, `/documents/paginated` and `/documents/track_status/{track_id}` return them in `metadata`.
+- They are carried across every status transition and across a FAILED → PENDING reset, because the retry processes the same bytes. A scan that resumes an unfinished record whose file is still waiting to be parsed re-reads that file, so it rewrites the digest when the file's bytes differ; a record whose parsed content is already stored keeps its digest.
+- A duplicate-attempt row records the digest of its own upload.
+- Text inserts (`/documents/text`, `/documents/texts`, SDK `ainsert` with text) have no source file and record no digest.
+- Records written before this field existed have none. They are compared by hashing their stored source file on demand (below), and gain the field only when they are next ingested. The check never writes it back.
+
+### `POST /documents/source_check`
+
+Read-only, same authentication as the other `/documents` routes, and allowed in every pipeline state (also while the pipeline is busy or a deletion runs).
+
+```bash
+curl -X POST "http://localhost:9621/documents/source_check" \
+  -H "Content-Type: application/json" \
+  -d '{"files": [{"name": "handbook.pdf", "sha256": "9f2c…", "size": 182733}]}'
+```
+
+`name` is a basename, resolved like the upload pre-check: parser hints are stripped (`handbook.[mineru].pdf` names `handbook.pdf`) and every Unicode spelling is tried. `size` is optional; a size that differs answers `changed` without comparing hashes, and an equal size never makes two files read as equal by itself. A request names at most `SOURCE_CHECK_MAX_FILES` files (default 1000); more, two entries for one canonical file, a path instead of a basename, or a malformed hash is HTTP 422.
+
+The response has one entry per request entry, in order:
+
+```json
+{"files": [{"name": "handbook.pdf", "state": "changed", "doc_id": "doc-…",
+            "doc_status": "processed", "track_id": "upload_…", "basis": "recorded"}]}
+```
+
+| `state` | Condition | What `lightrag documents sync` does |
+|---|---|---|
+| `new` | No record of that name and no same-name file in `INPUT_DIR` | upload |
+| `unchanged` | Record is `processed` and its stored hash equals the request's | nothing |
+| `changed` | Record is `processed` and the hash differs, or no stored hash can be found (`basis: "none"`) | delete, then upload |
+| `failed` | Record is `failed` | delete, then upload |
+| `in_progress` | Record is `pending`, `parsing`, `analyzing`, `processing` or `deleting` | skip, report, exit non-zero |
+| `pending_file` | No record, but a same-name file waits in `INPUT_DIR` for a scan | skip, report, exit non-zero |
+
+`basis` says where the stored hash of a `processed` record came from, and is null when no comparison was made:
+
+- `recorded`: `metadata.source_sha256`.
+- `stored_file`: the record has no recorded hash, so its source file was hashed now, from the top of `INPUT_DIR` or from `INPUT_DIR/__parsed__`, by the name in `metadata.source_file` or the record's file path. Symlinks are never followed. This is blocking I/O and runs off the event loop; its cost falls as documents are re-ingested.
+- `none`: no stored hash and no stored file. Reported as `changed`, the safe direction: a needless replace costs a reparse and new embeddings (extraction is served from the LLM cache), never a lost update.
+
+A `deleting` record is not in the RFC's table: a partially deleted document has to be deleted again before it can be replaced, so it is skipped like a document still in the pipeline. Two files with different bytes and identical parsed text read as `changed`; parsed content is not compared, because it depends on the parser, its version and its options.
+
+### Replacing a changed file: delete, then upload
+
+The server has no replace operation. A client replaces a changed document with the existing endpoints:
+
+1. `POST /documents/source_check` for the folder.
+2. Once the pipeline is idle (`GET /documents/pipeline_status`), one `DELETE /documents/delete_document` with the ids of every `changed` (and `failed`) document, `delete_file=true` and `delete_llm_cache=false`. A `busy` answer is retried.
+3. After the deletion finished, `POST /documents/source_check` again for those files. Only files that now read `new` are uploaded.
+4. `POST /documents/upload` for those and for the files that were `new` from the start. Enqueueing is allowed while the pipeline processes, so no further idle wait is needed.
+
+Keeping the LLM cache makes the re-ingestion cheap: the extraction cache is keyed by the chunk's prompt, so every chunk whose text did not change is answered from the cache, and only new or edited chunks reach the LLM. Parsing and embeddings are redone.
+
+These intermediate states remain (see *Consistency without transactions* in `AGENTS.md`); each one is reported or heals:
+
+- **Between the deletion and the upload, a changed document is absent** from retrieval. This is inherent in delete-then-add, the same as deleting and uploading by hand, and heals when the upload is processed.
+- **The client stops after the deletion** (killed, network lost). The changed files now read `new`, and the next sync uploads them. No server state needs repair.
+- **The deletion keeps the old source file** (other rows still reference it, the ownership lookup failed, or the unlink failed). The document's graph contributions are deleted, and the file reads `pending_file`: the next `/documents/scan` would ingest the **old** bytes. The sync reports the file by name and does not upload it; remove or replace the file in `INPUT_DIR`, then sync again.
+- **Another writer uploads the same name** between the deletion and the upload. The sync's upload gets HTTP 409 and is reported; nothing is overwritten.
+
+The server performs only the existing delete and upload operations, and the new endpoint is read-only, so no new server-side residue exists.

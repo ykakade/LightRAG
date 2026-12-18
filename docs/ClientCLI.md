@@ -66,6 +66,10 @@ lightrag pipeline --wait
 # Failed documents with their error messages, and the accepted file types
 lightrag documents failed --page-size 50
 lightrag documents types
+
+# Bring the workspace in step with a folder: upload new files, replace changed ones
+lightrag documents sync ./knowledge-base --dry-run
+lightrag documents sync ./knowledge-base
 ```
 
 `lightrag query` accepts `--response-type` and `--user-prompt` to guide the
@@ -122,6 +126,40 @@ lightrag documents clear --yes
 - **A deletion is asynchronous.** `deletion_started` means a background job started, not that it finished. It holds the pipeline from the moment it is accepted, so `lightrag pipeline --wait` returns once it is over; its outcome per document is in the pipeline history (`lightrag pipeline --history N`), and a deleted document no longer appears in `documents list`. It can still fail, retryably, while it rebuilds the entities and relations other documents also support.
 - **A clear is synchronous and has no time limit.** It can take long on a large workspace, so neither the default timeout nor `LIGHTRAG_TIMEOUT` applies to it; only an explicit `--timeout` does. If that limit expires, or a write is cut off by any timeout, the error says that the outcome is unknown: the server keeps going after the client gives up, so check with `lightrag status`.
 
+### Syncing a folder
+
+```bash
+# What would change, without deleting or uploading anything
+lightrag documents sync ./knowledge-base --dry-run
+
+# Upload new files, replace changed ones, leave unchanged ones alone
+lightrag documents sync ./knowledge-base ./extra/handbook.pdf
+
+# Leave FAILED documents alone; wait up to an hour for an idle pipeline
+lightrag documents sync ./knowledge-base --no-include-failed --timeout 3600
+```
+
+`documents sync [--dry-run] [--include-failed/--no-include-failed] [--timeout SECONDS] [--interval SECONDS] PATH...` keeps a workspace in step with local files that people edit over time. Run it again whenever the folder changes: only new and changed files cost anything. It needs a server that has `POST /documents/source_check` (see [Re-syncing Changed Source Files](./LightRAG-API-Server.md#re-syncing-changed-source-files)).
+
+1. **Plan.** Every file is hashed locally (SHA-256, streamed) and the hashes are sent to `POST /documents/source_check` in batches; no file bytes are sent for this. Each file reads `new`, `unchanged`, `changed`, `failed`, `in_progress` or `pending_file`. `--dry-run` prints the plan here and stops.
+2. **Delete.** When any file is `changed` (or `failed`, unless `--no-include-failed`), the sync waits until the pipeline is idle, then sends **one** `DELETE /documents/delete_document` with all their ids, `delete_file=true` and `delete_llm_cache=false`. A `busy` answer is retried until `--timeout`.
+3. **Confirm.** After the deletion finished, those files are checked again. Only files that now read `new` are uploaded.
+4. **Upload.** The confirmed files and the files that were `new` from the start go through `POST /documents/upload`, four at a time.
+5. **Report.** One entry per file, with a `result` of `unchanged`, `uploaded` (with its `track_id`), `skipped` or `failed` (with a `reason`), plus a `summary` and `in_step`. The exit code is `1` when any file was skipped or failed, so a script can tell that the workspace is not in step. A dry run reports `planned` for each file it would upload or replace.
+
+- **Paths.** A file named on the command line is always considered. A folder is walked recursively; hidden files and folders are skipped, symlinked folders are not followed, and files whose type the server does not accept (`documents types`) are listed as `ignored` and never change the exit code.
+- **Names.** The server identifies a document by its file's basename. Two local files with the same basename are both `skipped`, since only one of them could ever be in the workspace. A parser-hinted name such as `report.[mineru].pdf` maps to `report.pdf` on the server.
+- **Cost.** Deleting with the LLM cache kept makes a replace cheap: every chunk whose text did not change is answered from the extraction cache, and only new or edited chunks reach the LLM. Parsing and embeddings are redone.
+- **Skipped files.** `in_progress` (the document is still pending, being processed or being deleted) and `pending_file` (a same-name file waits in the server's input directory for a scan) are reported and left alone. Sync again once the document is processed, or after scanning or removing the waiting file.
+- **`--timeout`** bounds the waits for an idle pipeline before and during the deletion (default 1800 seconds). It is separate from the global `--timeout`, which bounds each HTTP request and is given before the command: `lightrag --timeout 60 documents sync --timeout 3600 ./kb`. `--interval` sets the seconds between pipeline polls (default 5).
+
+What can be left behind, and how it heals:
+
+- **Between the deletion and the upload, a changed document is absent** from retrieval. It is back once the upload is processed.
+- **The sync stops after the deletion** (killed, network lost, `--timeout` while waiting for the deletion to finish). The changed files now read `new`, so running the sync again uploads them.
+- **The deletion keeps the old source file** in the server's input directory (another record still references it, or the server could not remove it). The old document's graph contributions are gone, but the next scan would ingest the **old** bytes. The file is reported as `failed` with that reason and is not uploaded; remove or replace the file in the input directory, then sync again.
+- **Another writer uploads the same name** between the deletion and the upload. The sync's upload gets HTTP 409 and the file is reported as `failed`; nothing is overwritten.
+
 ## Python Client Usage
 
 ```python
@@ -140,6 +178,18 @@ async def main() -> None:
 
 
 asyncio.run(main())
+```
+
+The sync is available to Python callers too. `LightRAGClient.source_check(files)` calls `POST /documents/source_check`, and `SourceSync` runs the whole flow and returns a `SyncReport`:
+
+```python
+from lightrag_cli import SourceSync, collect_local_files
+
+
+async def sync_folder(client: LightRAGClient) -> None:
+    files, unsupported = collect_local_files(["./knowledge-base"], [".pdf", ".md"])
+    report = await SourceSync(client).run(files, unsupported=unsupported)
+    print(report.summary(), report.in_step)
 ```
 
 ## Configuration

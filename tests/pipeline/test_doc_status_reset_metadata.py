@@ -119,8 +119,23 @@ async def _build_rag(tmp_path, test_name: str) -> LightRAG:
 
 
 def test_reset_metadata_keeps_directives_drops_attempt_fields():
-    result = doc_status_reset_metadata({"metadata": dict(_FULL_ATTEMPT_METADATA)})
-    assert result == {"process_options": "iF", "source_file": "report.pdf"}
+    result = doc_status_reset_metadata(
+        {
+            "metadata": {
+                **_FULL_ATTEMPT_METADATA,
+                "source_sha256": "c0" * 32,
+                "source_size": 2048,
+            }
+        }
+    )
+    # The source digest (RFC #5373) is a directive-like record of the bytes the
+    # document was enqueued from, so a FAILED -> PENDING reset keeps it.
+    assert result == {
+        "process_options": "iF",
+        "source_file": "report.pdf",
+        "source_sha256": "c0" * 32,
+        "source_size": 2048,
+    }
 
 
 def test_reset_metadata_normalizes_legacy_source_file_name():

@@ -40,6 +40,7 @@ from lightrag.constants import (
     DEFAULT_MAX_PENDING_DOCUMENTS,
     DEFAULT_MAX_REQUEST_BODY_BYTES,
     DEFAULT_MAX_TEXTS_PER_REQUEST,
+    DEFAULT_SOURCE_CHECK_MAX_FILES,
     DEFAULT_SCAN_ENQUEUE_BATCH_SIZE,
     DEFAULT_SUMMARY_MAX_TOKENS,
     DEFAULT_SUMMARY_LENGTH_RECOMMENDED,
@@ -263,6 +264,25 @@ def validate_admission_configuration(args: argparse.Namespace) -> None:
                 "MAX_TEXTS_PER_REQUEST must be an integer >= 0 (0 disables the "
                 f"per-request text limit); got {texts_limit!r}"
             )
+
+
+def validate_source_check_configuration(args: argparse.Namespace) -> None:
+    """Reject a non-positive ``SOURCE_CHECK_MAX_FILES`` at startup.
+
+    The limit bounds how many files one ``POST /documents/source_check`` may
+    name (and so how many stored files it may hash). There is no "disabled"
+    value: ``0`` would refuse every request.
+    """
+    if not hasattr(args, "source_check_max_files"):
+        # Partial namespace from a programmatic caller — see
+        # validate_scan_batch_configuration.
+        return
+    limit = args.source_check_max_files
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+        raise ValueError(
+            "SOURCE_CHECK_MAX_FILES must be a positive integer (it bounds how "
+            f"many files one /documents/source_check request names); got {limit!r}"
+        )
 
 
 def _is_set(value: str | None) -> bool:
@@ -758,6 +778,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "MAX_TEXTS_PER_REQUEST", DEFAULT_MAX_TEXTS_PER_REQUEST, int
     )
 
+    # Most files one POST /documents/source_check request may name.
+    args.source_check_max_files = get_env_value(
+        "SOURCE_CHECK_MAX_FILES", DEFAULT_SOURCE_CHECK_MAX_FILES, int
+    )
+
     # Get MAX_GRAPH_NODES from environment
     args.max_graph_nodes = get_env_value("MAX_GRAPH_NODES", 1000, int)
 
@@ -1150,6 +1175,7 @@ def initialize_config(args=None, force=False):
     validate_bedrock_auth_configuration(resolved_args)
     validate_scan_batch_configuration(resolved_args)
     validate_admission_configuration(resolved_args)
+    validate_source_check_configuration(resolved_args)
     _global_args = resolved_args
     _initialized = True
     return _global_args

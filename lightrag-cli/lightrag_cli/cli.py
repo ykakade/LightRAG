@@ -37,6 +37,7 @@ from lightrag_cli.client import (
     open_upload_file,
     validate_upload_path,
 )
+from lightrag_cli import sync as source_sync
 from lightrag_cli import views
 
 # A ``--wait`` that ran out of time; the last state observed is still printed.
@@ -269,6 +270,54 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_dupload.add_argument(
         "files", nargs="+", help="Local file path(s) to upload to /documents/upload"
+    )
+
+    p_dsync = docs_sub.add_parser(
+        "sync",
+        help=(
+            "Bring the workspace in step with local files: upload new ones, "
+            "replace changed ones (delete, then upload), skip unchanged ones"
+        ),
+    )
+    p_dsync.add_argument(
+        "paths",
+        nargs="+",
+        metavar="PATH",
+        help="Local files or folders (folders are walked recursively)",
+    )
+    p_dsync.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the plan; delete and upload nothing",
+    )
+    p_dsync.add_argument(
+        "--include-failed",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Replace documents that are FAILED on the server (default: yes)",
+    )
+    p_dsync.add_argument(
+        "--timeout",
+        dest="sync_timeout",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "How long to wait for an idle pipeline before and during the "
+            f"deletion (default {int(source_sync.DEFAULT_SYNC_TIMEOUT_SECONDS)}); "
+            "the HTTP timeout is the global --timeout before the command"
+        ),
+    )
+    p_dsync.add_argument(
+        "--interval",
+        dest="sync_interval",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "Seconds between pipeline polls "
+            f"(default {source_sync.DEFAULT_POLL_INTERVAL_SECONDS:g})"
+        ),
     )
 
     p_ddelete = docs_sub.add_parser(
@@ -538,6 +587,46 @@ async def _track_command(
         raw = latest
 
 
+async def _sync_command(
+    client: LightRAGClient,
+    args: argparse.Namespace,
+    *,
+    stderr: TextIO,
+    sleep: Sleep,
+    clock: Clock,
+) -> DispatchOutcome:
+    runner = source_sync.SourceSync(
+        client,
+        include_failed=args.include_failed,
+        timeout_seconds=(
+            source_sync.DEFAULT_SYNC_TIMEOUT_SECONDS
+            if args.sync_timeout is None
+            else args.sync_timeout
+        ),
+        interval_seconds=(
+            source_sync.DEFAULT_POLL_INTERVAL_SECONDS
+            if args.sync_interval is None
+            else args.sync_interval
+        ),
+        sleep=sleep,
+        clock=clock,
+        progress=lambda line: _progress(stderr, line),
+    )
+    walks_folder = False
+    for raw in args.paths:
+        try:
+            walks_folder = walks_folder or os.path.isdir(raw)
+        except OSError:
+            pass
+    supported = None
+    if walks_folder:
+        types = await client.get_supported_file_types()
+        supported = types.get("supported_extensions") or []
+    files, unsupported = source_sync.collect_local_files(args.paths, supported)
+    report = await runner.run(files, dry_run=args.dry_run, unsupported=unsupported)
+    return DispatchOutcome(report.as_payload(), exit_code=0 if report.in_step else 1)
+
+
 async def dispatch_command(
     client: LightRAGClient,
     args: argparse.Namespace,
@@ -672,6 +761,10 @@ async def dispatch_command(
             return DispatchOutcome(
                 payload={"results": results},
                 exit_code=1 if had_error else 0,
+            )
+        if sub == "sync":
+            return await _sync_command(
+                client, args, stderr=err, sleep=sleep, clock=clock
             )
         if sub == "delete":
             _require_yes(args)

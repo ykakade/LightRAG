@@ -20,6 +20,7 @@ from lightrag_cli.client import (
     LightRAGConnectionError,
     LightRAGValidationError,
 )
+from lightrag_cli.sync import SourceSync, SyncReport, collect_local_files
 
 __all__ = [
     "DEFAULT_SERVER_URL",
@@ -35,5 +36,8 @@ __all__ = [
     "LightRAGConfigError",
     "LightRAGConnectionError",
     "LightRAGValidationError",
+    "SourceSync",
+    "SyncReport",
     "__version__",
+    "collect_local_files",
 ]

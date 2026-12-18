@@ -128,6 +128,7 @@ def test_filename_duplicate_is_retrievable_by_its_own_track_id(tmp_path):
                 input="different body, same file name",
                 file_paths="report.txt",
                 track_id="track-dup-filename",
+                source_digests=[{"sha256": "d1" * 32, "size": 30}],
             )
 
             await _assert_both_track_ids_resolve(
@@ -136,6 +137,17 @@ def test_filename_duplicate_is_retrievable_by_its_own_track_id(tmp_path):
                 dup_track_id="track-dup-filename",
                 dup_kind="filename",
             )
+            # A duplicate attempt records the digest of ITS OWN upload, like
+            # any row (RFC #5373); the original was enqueued without one.
+            (dup_status,) = (
+                await rag.aget_docs_by_track_id("track-dup-filename")
+            ).values()
+            assert dup_status.metadata.get("source_sha256") == "d1" * 32
+            assert dup_status.metadata.get("source_size") == 30
+            (original_status,) = (
+                await rag.aget_docs_by_track_id("track-original")
+            ).values()
+            assert "source_sha256" not in original_status.metadata
         finally:
             await rag.finalize_storages()
 
