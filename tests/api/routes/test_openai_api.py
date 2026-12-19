@@ -1,24 +1,27 @@
-"""Offline tests for the OpenAI-compatible /v1 chat and model routes."""
+"""Offline tests for the OpenAI-compatible /v1 chat, embedding and model routes."""
 
 from __future__ import annotations
 
+import base64
 import importlib
 import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import numpy as np
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lightrag.constants import (
+    MAX_EMBEDDING_INPUTS,
     MAX_MESSAGE_CHARS,
     MAX_MESSAGES_PER_REQUEST,
     MAX_MODEL_NAME_CHARS,
     MAX_REQUEST_TEXT_CHARS,
 )
-from lightrag.utils import TruncatedResponse
+from lightrag.utils import EmbeddingFunc, TruncatedResponse
 
 
 pytestmark = pytest.mark.offline
@@ -396,3 +399,124 @@ def test_openai_routes_accept_bearer_api_key(openai_api, rag, monkeypatch):
     )
 
     assert response.status_code == 200
+
+
+class _WordCounter:
+    """Counts words, so a usage total shows whether the prefix was counted."""
+
+    def count(self, text):
+        return len(text.split())
+
+
+def _embedding_rag(*, token_limit=None):
+    rag = _FakeRag()
+    rag.embedding_calls = []
+
+    async def embed(texts, context="document", **kwargs):
+        rag.embedding_calls.append({"texts": list(texts), "context": context, **kwargs})
+        # One row per text, derived from it, so a reordered or dropped row shows.
+        return np.array([[len(text), ord(text[0]), 0.25] for text in texts])
+
+    rag.embedding_func = EmbeddingFunc(
+        embedding_dim=3,
+        func=embed,
+        model_name="bge-m3:latest",
+        supports_asymmetric=True,
+        tokenizer=_WordCounter(),
+        query_prefix="query: ",
+        document_prefix="passage of text: ",
+    )
+    rag.embedding_batch_num = 2
+    rag.embedding_token_limit = token_limit
+    rag.tokenizer = None
+    return rag
+
+
+@pytest.mark.parametrize(
+    ("extra", "context", "prefix_words"),
+    [({}, "document", 3), ({"input_type": "query"}, "query", 1)],
+)
+def test_embeddings_batch_in_order_with_the_requested_context(
+    openai_api, monkeypatch, extra, context, prefix_words
+):
+    rag = _embedding_rag()
+    client = _client_for(openai_api, rag, monkeypatch)
+    texts = ["alpha", "beta gamma", "delta"]
+
+    response = client.post(
+        "/v1/embeddings", json={"model": "bge-m3:latest", "input": texts, **extra}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["object"] == "list"
+    assert body["model"] == "bge-m3:latest"
+    assert [item["index"] for item in body["data"]] == [0, 1, 2]
+    assert [item["embedding"] for item in body["data"]] == [
+        [5.0, 97.0, 0.25],
+        [10.0, 98.0, 0.25],
+        [5.0, 100.0, 0.25],
+    ]
+    # embedding_batch_num=2 splits three inputs into two calls, both at query
+    # priority so they are not queued behind ingestion.
+    assert [call["texts"] for call in rag.embedding_calls] == [
+        ["alpha", "beta gamma"],
+        ["delta"],
+    ]
+    assert {call["context"] for call in rag.embedding_calls} == {context}
+    assert {call["_priority"] for call in rag.embedding_calls} == {5}
+    tokens = 4 + 3 * prefix_words
+    assert body["usage"] == {"prompt_tokens": tokens, "total_tokens": tokens}
+
+
+def test_embeddings_base64_is_little_endian_float32(openai_api, monkeypatch):
+    rag = _embedding_rag()
+    client = _client_for(openai_api, rag, monkeypatch)
+
+    response = client.post(
+        "/v1/embeddings",
+        json={"model": "bge-m3:latest", "input": "zeta", "encoding_format": "base64"},
+    )
+
+    assert response.status_code == 200, response.text
+    (item,) = response.json()["data"]
+    decoded = np.frombuffer(base64.b64decode(item["embedding"]), dtype="<f4")
+    assert decoded.tolist() == [4.0, 122.0, 0.25]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "status", "detail"),
+    [
+        ({"model": "text-embedding-3-small"}, 404, "bge-m3:latest"),
+        ({"dimensions": 1024}, 400, "3-dimensional"),
+        ({"input": [[101, 102]]}, 400, "token-array"),
+        ({"input": []}, 400, "input"),
+        ({"input": ["ok", ""]}, 400, "empty strings"),
+        ({"input": "one two three four five six"}, 400, "input[0] is 9 tokens"),
+        ({"input": ["x"] * (MAX_EMBEDDING_INPUTS + 1)}, 413, "input"),
+        ({"input": ["B" * MAX_MESSAGE_CHARS] * 5}, 413, "exceeds"),
+    ],
+    ids=[
+        "other-model",
+        "other-dimensions",
+        "token-ids",
+        "no-input",
+        "empty-string",
+        "over-token-limit",
+        "too-many-inputs",
+        "over-text-budget",
+    ],
+)
+def test_embeddings_refuse_before_calling_the_model(
+    openai_api, monkeypatch, overrides, status, detail
+):
+    rag = _embedding_rag(token_limit=8)
+    client = _client_for(openai_api, rag, monkeypatch)
+
+    response = client.post(
+        "/v1/embeddings", json={"model": "bge-m3:latest", "input": "hi", **overrides}
+    )
+
+    assert response.status_code == status, response.text
+    assert detail in response.json()["detail"]
+    assert rag.embedding_calls == []

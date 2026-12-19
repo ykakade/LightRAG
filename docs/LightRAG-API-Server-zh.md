@@ -753,6 +753,7 @@ Open WebUI 使用 LLM 来执行会话标题和会话关键词生成任务。因�
 服务器还在 `/v1` 下提供 OpenAI 兼容接口，供使用 OpenAI Chat Completions 协议而不是 Ollama 协议的客户端访问：
 
 - `GET /v1/models` 列出模拟的 LightRAG 模型（默认 `lightrag:latest`）。
+- `POST /v1/embeddings` 返回配置的 Embedding 模型生成的向量（见 [Embeddings](#embeddings)）。
 - `POST /v1/chat/completions` 将最后一条用户消息交给 LightRAG 处理，返回 `chat.completion` 对象；当 `stream: true` 时返回服务器发送事件（`chat.completion.chunk` 增量，最后以 `data: [DONE]` 结束）。`stream_options.include_usage` 会在末尾添加一个带估算 token 用量的 usage 块（prompt 计数只包含发送的消息，不包含检索到的上下文）。
 
 查询模式沿用 Ollama 端点的消息前缀，也可以通过可选的 `mode` 字段指定（例如通过 OpenAI SDK 的 `extra_body`）。system 和 developer 消息在 RAG 模式下成为查询的 `user_prompt`，在 `/bypass` 模式下成为底层 LLM 的 `system_prompt`。与 Ollama 端点相同，Open WebUI 生成会话标题和标签的请求会直接交给 LLM，不做检索。消息的 `content` 可以是字符串或 `text` 内容块列表；图片内容块会返回 400。
@@ -767,6 +768,27 @@ r = client.chat.completions.create(
     extra_body={"mode": "hybrid"},
 )
 print(r.choices[0].message.content)
+```
+
+### Embeddings
+
+`POST /v1/embeddings` 使用服务器自己的 Embedding 模型生成向量：模型、维度以及 query/document 前缀都与 LightRAG 建索引时相同。因此客户端得到的向量可以与 LightRAG 存储的向量直接比较，也可以把服务器当作唯一的 Embedding 网关，而不必再保存一份提供商凭证。
+
+- `model` 必须是配置的 `EMBEDDING_MODEL`。其它名称返回 404，避免期望另一个模型的客户端在不知情时拿到不可比较的向量。
+- `input` 为字符串，或最多 2048 个非空字符串组成的列表，总文本量与聊天路由共用同一上限。token id 数组返回 400，因为这些 id 属于 OpenAI 的分词器。
+- `encoding_format` 为 `float`（默认）或 `base64`（小端 float32，OpenAI SDK 默认请求此格式）。
+- `dimensions` 只有等于 `EMBEDDING_DIM` 时才接受；服务器不会截断向量。
+- `input_type`（默认 `document`，或 `query`）是 LightRAG 的扩展字段。使用非对称 Embedding 模型（`EMBEDDING_ASYMMETRIC`）时，它选择 query 或 document 一侧，包括配置的前缀；对称模型会忽略它。
+- 超过 `EMBEDDING_TOKEN_LIMIT` 的输入返回 400，而不是被截断。`usage` 报告 Embedding token 计数器统计的 token 数，包含前缀。
+
+请求在共享的 Embedding 队列（`EMBEDDING_FUNC_MAX_ASYNC`）中以查询优先级执行，按 `EMBEDDING_BATCH_NUM` 分批。
+
+```python
+r = client.embeddings.create(model="bge-m3:latest", input=["first text", "second text"])
+vectors = [item.embedding for item in r.data]
+query_vector = client.embeddings.create(
+    model="bge-m3:latest", input="what changed?", extra_body={"input_type": "query"}
+).data[0].embedding
 ```
 
 与 Ollama 端点相同，`/v1` 端点接受 `Authorization: Bearer <key>` 或 `X-API-Key` 形式的 API 密钥。与 `/api/*` 不同，`/v1/*` 不在默认 `WHITELIST_PATHS` 中，因此遵循服务器正常的认证设置（包括账户 JWT bearer token）。服务器既未设置 API 密钥也未设置 `AUTH_ACCOUNTS` 时，任何 bearer 值都会被接受，SDK 的占位密钥即可使用。设置了 `AUTH_ACCOUNTS` 时，请为 OpenAI 客户端配置 `LIGHTRAG_API_KEY`：作为密钥使用的登录 JWT 过期后会失效。

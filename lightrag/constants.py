@@ -702,6 +702,9 @@ MAX_REQUEST_TEXT_CHARS = 128 * 1024
 # provider. 128 rather than something smaller because /api/chat serves clients
 # that send the whole conversation, where ~64 turns is ordinary use.
 MAX_MESSAGES_PER_REQUEST = 128
+# The OpenAI embeddings API's own per-request input count, kept so a client
+# written against it batches the same way here.
+MAX_EMBEDDING_INPUTS = 2048
 MAX_ROLE_CHARS = 64
 MAX_KEYWORDS_PER_LIST = 64
 MAX_KEYWORD_CHARS = 512

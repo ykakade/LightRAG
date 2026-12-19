@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import time
 import uuid
 from datetime import datetime
-from typing import Any, List, Optional
+from typing import Any, List, Literal, Optional
+
+import numpy as np
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -38,12 +41,18 @@ from lightrag.api.utils_api import (
 )
 from lightrag.constants import (
     DEFAULT_QUERY_PRIORITY,
+    MAX_EMBEDDING_INPUTS,
     MAX_MESSAGE_CHARS,
     MAX_MESSAGES_PER_REQUEST,
     MAX_MODEL_NAME_CHARS,
     MAX_ROLE_CHARS,
 )
-from lightrag.utils import is_truncated_response, logger
+from lightrag.utils import (
+    EmbeddingFunc,
+    is_truncated_response,
+    logger,
+    run_in_tokenizer_executor,
+)
 
 
 class StreamOptions(BaseModel):
@@ -131,6 +140,71 @@ class OpenAIChatRequest(BaseModel):
             count_conversation_input_chars(query, system_prompt, history)
         )
         return self
+
+
+class OpenAIEmbeddingRequest(BaseModel):
+    """Body of ``POST /v1/embeddings``.
+
+    ``input_type`` is a LightRAG extension (the name Voyage and Cohere use):
+    on a server whose embedding model is asymmetric it selects the query or
+    the document side, exactly as LightRAG embeds its own queries and
+    chunks. A symmetric model ignores it.
+    """
+
+    model: str = Field(max_length=MAX_MODEL_NAME_CHARS)
+    input: List[str] = Field(min_length=1, max_length=MAX_EMBEDDING_INPUTS)
+    encoding_format: Literal["float", "base64"] = "float"
+    dimensions: Optional[int] = Field(default=None, ge=1)
+    input_type: Literal["document", "query"] = "document"
+
+    @field_validator("input", mode="before")
+    @classmethod
+    def _normalize_input(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            raise ValueError("'input' must be a string or a list of strings.")
+        for item in value:
+            if not isinstance(item, str):
+                # OpenAI also accepts token-id arrays, but those ids belong to
+                # OpenAI's tokenizer and mean nothing to the configured model.
+                raise ValueError(
+                    "Only text inputs are supported; token-array inputs are "
+                    "not accepted."
+                )
+            if not item:
+                raise ValueError("'input' must not contain empty strings.")
+        return value
+
+    @model_validator(mode="after")
+    def _bound_aggregate_text(self) -> "OpenAIEmbeddingRequest":
+        _bound_input_chars(sum(len(text) for text in self.input))
+        return self
+
+
+def _count_embedding_tokens(
+    embedding_func: EmbeddingFunc,
+    content_tokenizer: Any,
+    texts: List[str],
+    input_type: str,
+) -> List[int]:
+    """Count each input as the binding sends it, its ``input_type`` prefix included."""
+    counter = embedding_func.resolve_tokenizer(content_tokenizer)
+    prefix = (
+        embedding_func.query_prefix
+        if input_type == "query"
+        else embedding_func.document_prefix
+    ) or ""
+    return [counter.count(prefix + text) for text in texts]
+
+
+def _encode_embedding(vector: Any, encoding_format: str) -> list[float] | str:
+    if encoding_format == "base64":
+        # OpenAI's base64 format: little-endian float32, which is what its
+        # SDKs decode with ``np.frombuffer(..., dtype="float32")``.
+        raw = np.asarray(vector, dtype="<f4").tobytes()
+        return base64.b64encode(raw).decode("ascii")
+    return np.asarray(vector, dtype=float).tolist()
 
 
 class OpenAIModel(BaseModel):
@@ -435,4 +509,114 @@ class OpenAIAPI:
                 raise
             except Exception as e:
                 logger.error(f"OpenAI chat error: {str(e)}", exc_info=True)
+                raise internal_server_error(e)
+
+        @self.router.post(
+            "/embeddings",
+            dependencies=[Depends(combined_auth)],
+            include_in_schema=True,
+        )
+        async def embeddings(raw_request: Request):
+            """Embed text with the server's configured embedding model.
+
+            The vectors come from the same model, dimension and query/document
+            prefixes LightRAG indexes with, so a client can compare them with
+            what LightRAG stores. ``model`` must name that embedding model.
+            """
+            try:
+                request = await parse_request_body(raw_request, OpenAIEmbeddingRequest)
+
+                embedding_func = getattr(self.rag, "embedding_func", None)
+                if embedding_func is None:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="No embedding model is configured on this server.",
+                    )
+                served_model = embedding_func.model_name
+                # Vectors from another model would be silently incomparable,
+                # so a name that does not match is refused, not ignored.
+                if served_model and request.model != served_model:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=(
+                            f"The model '{request.model}' does not exist on this "
+                            f"server; its embedding model is '{served_model}'."
+                        ),
+                    )
+                if (
+                    request.dimensions is not None
+                    and request.dimensions != embedding_func.embedding_dim
+                ):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"dimensions={request.dimensions} is not available: "
+                            "this server's embedding model returns "
+                            f"{embedding_func.embedding_dim}-dimensional vectors."
+                        ),
+                    )
+
+                texts = request.input
+                token_counts = await run_in_tokenizer_executor(
+                    _count_embedding_tokens,
+                    embedding_func,
+                    getattr(self.rag, "tokenizer", None),
+                    texts,
+                    request.input_type,
+                )
+                token_limit = getattr(self.rag, "embedding_token_limit", None)
+                if token_limit is not None and token_limit > 0:
+                    for index, count in enumerate(token_counts):
+                        if count > token_limit:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=(
+                                    f"input[{index}] is {count} tokens, over the "
+                                    f"{token_limit}-token limit of the embedding "
+                                    "model."
+                                ),
+                            )
+
+                batch_size = max(1, int(getattr(self.rag, "embedding_batch_num", 1)))
+                batches = [
+                    texts[start : start + batch_size]
+                    for start in range(0, len(texts), batch_size)
+                ]
+                # Query priority: a caller is waiting on the answer, so these
+                # calls go ahead of ingestion in the shared embedding queue.
+                results = await asyncio.gather(
+                    *(
+                        embedding_func(
+                            batch,
+                            context=request.input_type,
+                            _priority=DEFAULT_QUERY_PRIORITY,
+                        )
+                        for batch in batches
+                    )
+                )
+                vectors = [vector for result in results for vector in result]
+
+                prompt_tokens = sum(token_counts)
+                return {
+                    "object": "list",
+                    "data": [
+                        {
+                            "object": "embedding",
+                            "index": index,
+                            "embedding": _encode_embedding(
+                                vector, request.encoding_format
+                            ),
+                        }
+                        for index, vector in enumerate(vectors)
+                    ],
+                    "model": served_model or request.model,
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "total_tokens": prompt_tokens,
+                    },
+                }
+            except HTTPException:
+                raise
+            except Exception as e:
+                logger.error(f"OpenAI embeddings error: {str(e)}", exc_info=True)
                 raise internal_server_error(e)

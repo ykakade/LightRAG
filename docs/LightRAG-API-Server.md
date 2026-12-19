@@ -753,6 +753,7 @@ When using LightRAG for content queries, avoid combining the search process with
 The server also exposes an OpenAI-compatible surface under `/v1` for clients that speak the OpenAI Chat Completions protocol instead of Ollama's:
 
 - `GET /v1/models` lists the simulated LightRAG model (`lightrag:latest` by default).
+- `POST /v1/embeddings` returns vectors from the configured embedding model (see [Embeddings](#embeddings)).
 - `POST /v1/chat/completions` runs the last user message through LightRAG and returns a `chat.completion` object, or Server-Sent Events (`chat.completion.chunk` deltas followed by `data: [DONE]`) when `stream: true`. `stream_options.include_usage` adds a final usage chunk with estimated token counts (the prompt count covers the messages sent, not the retrieved context).
 
 Query modes use the same message prefixes as the Ollama endpoints, and can also be selected with an optional `mode` field (for example via the OpenAI SDK's `extra_body`). System and developer messages become the query's `user_prompt` in RAG modes and the LLM's `system_prompt` in `/bypass` mode. As on the Ollama endpoints, Open WebUI's title and tag generation requests go to the LLM directly, without retrieval. Message content may be a string or a list of `text` parts; image parts are refused with 400.
@@ -767,6 +768,27 @@ r = client.chat.completions.create(
     extra_body={"mode": "hybrid"},
 )
 print(r.choices[0].message.content)
+```
+
+### Embeddings
+
+`POST /v1/embeddings` embeds text with the server's own embedding model: the same model, dimension and query/document prefixes LightRAG indexes with. A client can therefore build vectors that are comparable with what LightRAG stores, or reuse the server as its only embedding gateway, without a second copy of the provider credentials.
+
+- `model` must be the configured `EMBEDDING_MODEL`. Another name is refused with 404, so a client that expects a different model does not get incomparable vectors silently.
+- `input` is a string or a list of up to 2048 non-empty strings, within the same total text budget as the chat routes. Token-id arrays are refused with 400, because their ids belong to OpenAI's tokenizer.
+- `encoding_format` is `float` (the default) or `base64` (little-endian float32, which the OpenAI SDKs request by default).
+- `dimensions` is accepted only when it equals `EMBEDDING_DIM`; the server does not truncate vectors.
+- `input_type` (`document` by default, or `query`) is a LightRAG extension. With an asymmetric embedding model (`EMBEDDING_ASYMMETRIC`), it selects the query or document side, including the configured prefixes. A symmetric model ignores it.
+- An input over `EMBEDDING_TOKEN_LIMIT` is refused with 400 instead of being truncated. `usage` reports the tokens counted by the embedding token counter, prefixes included.
+
+Requests run in the shared embedding queue (`EMBEDDING_FUNC_MAX_ASYNC`) at query priority, in batches of `EMBEDDING_BATCH_NUM`.
+
+```python
+r = client.embeddings.create(model="bge-m3:latest", input=["first text", "second text"])
+vectors = [item.embedding for item in r.data]
+query_vector = client.embeddings.create(
+    model="bge-m3:latest", input="what changed?", extra_body={"input_type": "query"}
+).data[0].embedding
 ```
 
 Like the Ollama routes, the `/v1` routes accept the API key as `Authorization: Bearer <key>` or `X-API-Key`. Unlike `/api/*`, `/v1/*` is not in the default `WHITELIST_PATHS`, so it follows the server's normal authentication settings (including account JWT bearer tokens). On a server with no API key and no `AUTH_ACCOUNTS`, any bearer value is accepted, so the SDK's placeholder key works. With `AUTH_ACCOUNTS` set, configure `LIGHTRAG_API_KEY` for OpenAI clients: a login JWT used as their key stops working when it expires.
