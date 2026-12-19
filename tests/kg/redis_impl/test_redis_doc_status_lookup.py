@@ -286,16 +286,16 @@ async def test_get_doc_by_content_hash_propagates_transport_failure(redis_doc_st
         await redis_doc_status.get_doc_by_content_hash("dup")
 
 
+@pytest.mark.parametrize("raw", ["not-json{", "", "null"])
 async def test_get_doc_by_content_hash_refuses_to_skip_an_undecodable_row(
     redis_doc_status,
+    raw,
 ):
     """An undecodable row might BE the holder, so its hash is unknown, not
     absent — skipping it would report a confirmed miss on corrupt data."""
     from lightrag.exceptions import StorageControlPlaneError
 
-    redis_doc_status._redis.store[f"{redis_doc_status.final_namespace}:doc-bad"] = (
-        "not-json{"
-    )
+    redis_doc_status._redis.store[f"{redis_doc_status.final_namespace}:doc-bad"] = raw
 
     with pytest.raises(StorageControlPlaneError):
         await redis_doc_status.get_doc_by_content_hash("dup")
@@ -335,3 +335,16 @@ async def test_get_doc_by_content_hash_skips_pointer_rows_and_keeps_looking(
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    "raw, error", [("", json.JSONDecodeError), ("null", TypeError)]
+)
+async def test_corrupt_status_is_never_a_missing_id(redis_doc_status, raw, error):
+    storage = redis_doc_status
+    storage._redis.store[f"{storage.final_namespace}:bad"] = raw
+    assert await storage.get_by_id_strict("missing") is None
+    with pytest.raises(error):
+        await storage.get_by_id_strict("bad")
+    with pytest.raises(error):
+        await storage.get_by_ids(["missing", "bad"])

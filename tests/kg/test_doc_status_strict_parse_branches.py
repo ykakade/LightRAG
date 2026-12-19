@@ -116,17 +116,25 @@ def _redis_storage(entries) -> RedisDocStatusStorage:
     return storage
 
 
-async def test_redis_relaxed_skips_bad_record_strict_raises():
+@pytest.mark.parametrize(
+    "raw, error",
+    [
+        (json.dumps({"status": "failed"}), TypeError),  # missing required fields
+        ("", json.JSONDecodeError),
+        ("null", TypeError),
+    ],
+)
+async def test_redis_relaxed_skips_bad_record_strict_raises(raw, error):
     entries = {
         "ns:good": json.dumps({**_GOOD_FIELDS, "metadata": {}, "error_msg": None}),
-        "ns:bad": json.dumps({"status": "failed"}),  # missing required fields
+        "ns:bad": raw,
     }
     storage = _redis_storage(entries)
 
     relaxed = await storage.get_docs_by_statuses([DocStatus.FAILED])
-    assert set(relaxed) == {"good"}  # skipped, not crashed (TypeError caught)
+    assert set(relaxed) == {"good"}
 
-    with pytest.raises(TypeError):
+    with pytest.raises(error):
         await storage.get_docs_by_statuses([DocStatus.FAILED], strict=True)
 
 

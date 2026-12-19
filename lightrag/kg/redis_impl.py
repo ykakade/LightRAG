@@ -91,6 +91,18 @@ def _scan_match(prefix: str) -> str:
     return _REDIS_GLOB_SPECIAL_RE.sub(r"\\\1", prefix) + "*"
 
 
+def _decode_row(raw: str | bytes) -> dict[str, Any]:
+    """Decode a present Redis row. Only a nil GET confirms absence.
+
+    An empty string is invalid JSON and JSON null is not a stored object.
+    Neither can safely stand in for a missing key.
+    """
+    row = json.loads(raw)
+    if not isinstance(row, dict):
+        raise TypeError(f"Expected a Redis row object, got {type(row).__name__}")
+    return row
+
+
 # Storage-managed ``create_time`` is serialized as the FIRST key of every KV
 # value so it can be recovered with a bounded prefix read instead of pulling
 # the whole row back over the wire -- a ``full_docs`` row is an entire
@@ -578,8 +590,8 @@ class RedisKVStorage(BaseKVStorage):
         async with self._get_redis_connection() as redis:
             try:
                 data = await redis.get(f"{self.final_namespace}:{id}")
-                if data:
-                    result = json.loads(data)
+                if data is not None:
+                    result = _decode_row(data)
                     # Ensure time fields are present, provide default values for old data
                     result.setdefault("create_time", 0)
                     result.setdefault("update_time", 0)
@@ -606,8 +618,8 @@ class RedisKVStorage(BaseKVStorage):
 
                 processed_results = []
                 for result in results:
-                    if result:
-                        data = json.loads(result)
+                    if result is not None:
+                        data = _decode_row(result)
                         # Ensure time fields are present for all documents
                         data.setdefault("create_time", 0)
                         data.setdefault("update_time", 0)
@@ -1284,9 +1296,9 @@ class RedisDocStatusStorage(DocStatusStorage):
                 results = await pipe.execute()
 
                 for result_data in results:
-                    if result_data:
+                    if result_data is not None:
                         try:
-                            ordered_results.append(json.loads(result_data))
+                            ordered_results.append(_decode_row(result_data))
                         except json.JSONDecodeError as e:
                             logger.error(
                                 f"[{self.workspace}] JSON decode error in get_by_ids: {e}"
@@ -1377,10 +1389,10 @@ class RedisDocStatusStorage(DocStatusStorage):
                         values = await pipe.execute()
 
                         for key, value in zip(keys, values):
-                            if not value:
+                            if value is None:
                                 continue
                             try:
-                                doc_data = json.loads(value)
+                                doc_data = _decode_row(value)
                                 if doc_data.get("status") not in status_values:
                                     continue
                                 doc_id = key[len(self.final_namespace) + 1 :]
@@ -1698,7 +1710,7 @@ class RedisDocStatusStorage(DocStatusStorage):
         async with self._get_redis_connection() as redis:
             try:
                 data = await redis.get(f"{self.final_namespace}:{id}")
-                return json.loads(data) if data else None
+                return _decode_row(data) if data is not None else None
             except json.JSONDecodeError as e:
                 logger.error(f"[{self.workspace}] JSON decode error for id {id}: {e}")
                 raise
@@ -1965,11 +1977,17 @@ class RedisDocStatusStorage(DocStatusStorage):
             cursor, members = await redis.sscan(set_key, cursor, count=256)
             for doc_id in members:
                 raw = await redis.get(f"{self.final_namespace}:{doc_id}")
-                if not raw:
+                if raw is None:
                     # stale member: primary row gone — self-heal.
                     await redis.srem(set_key, doc_id)
                     continue
-                row = json.loads(raw)
+                try:
+                    row = _decode_row(raw)
+                except (json.JSONDecodeError, TypeError) as e:
+                    raise StorageControlPlaneError(
+                        f"[{self.workspace}] unreadable doc_status row {doc_id} "
+                        f"while resolving source {canonical!r}"
+                    ) from e
                 if self._basename_of(row) != canonical:
                     # no longer an eligible primary for this key (demoted to
                     # duplicate / file_path moved): self-heal.
@@ -2086,14 +2104,14 @@ class RedisDocStatusStorage(DocStatusStorage):
                     values = await pipe.execute()
 
                     for key, value in zip(keys, values):
-                        if not value:
+                        if value is None:
                             continue
                         doc_id = key[len(self.final_namespace) + 1 :]
                         if doc_id == exclude_doc_id:
                             continue
                         try:
-                            doc_data = json.loads(value)
-                        except json.JSONDecodeError as e:
+                            doc_data = _decode_row(value)
+                        except (json.JSONDecodeError, TypeError) as e:
                             raise StorageControlPlaneError(
                                 f"[{self.workspace}] undecodable doc_status row "
                                 f"{key} while checking content_hash "

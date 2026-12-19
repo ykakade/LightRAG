@@ -9,6 +9,7 @@ page ever loads the whole namespace.
 
 from __future__ import annotations
 
+import json
 from unittest.mock import MagicMock
 
 import pytest
@@ -91,3 +92,13 @@ async def test_every_row_is_yielded_across_scan_pages(fake):
 async def test_an_empty_namespace_yields_nothing(fake):
     storage = await _storage()
     assert [row async for row in storage.iter_rows()] == []
+
+
+async def test_empty_value_is_not_a_missing_kv_row(fake):
+    storage = await _storage()
+    fake.store[f"{storage.final_namespace}:bad"] = ""
+    assert await storage.get_by_id_strict("missing") is None
+    with pytest.raises(json.JSONDecodeError):
+        await storage.get_by_id_strict("bad")
+    with pytest.raises(json.JSONDecodeError):
+        _ = [row async for row in storage.iter_rows()]

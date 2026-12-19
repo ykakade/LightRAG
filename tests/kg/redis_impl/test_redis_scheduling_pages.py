@@ -483,6 +483,24 @@ async def test_resolve_source_stale_member_self_heals(storage):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ["", "null"])
+async def test_resolve_source_preserves_unreadable_member(storage, raw):
+    await _bootstrap(storage)
+    await storage.upsert({"doc-1": _doc("pending", file_path="a.pdf")})
+    key = f"{storage.final_namespace}:doc-1"
+    original = storage._redis.store[key]
+    storage._redis.store[key] = raw
+    with pytest.raises(StorageControlPlaneError, match="doc-1"):
+        await storage.resolve_doc_source_strict("a.pdf")
+
+    # Restoring just the primary must suffice. A stale-member SREM would
+    # leave this document invisible until the next index rebuild.
+    storage._redis.store[key] = original
+    resolved = await storage.resolve_doc_source_strict("a.pdf")
+    assert isinstance(resolved, SourceUnique) and resolved.doc_id == "doc-1"
+
+
+@pytest.mark.asyncio
 async def test_resolve_source_stops_after_two_valid_candidates(storage):
     await _bootstrap(storage)
     await storage.upsert(
