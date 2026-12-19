@@ -1087,6 +1087,12 @@ def _extract_ipynb(file_bytes: bytes) -> str:
     return "\n\n".join(parts)
 
 
+def _extract_drawio(file_bytes: bytes) -> str:
+    from lightrag.parser.legacy.drawio import extract_drawio
+
+    return extract_drawio(file_bytes)
+
+
 # Suffixes (without dot) routed to a dedicated extractor instead of the
 # plain-text decoder.
 _BINARY_EXTRACTORS = {
@@ -1096,6 +1102,7 @@ _BINARY_EXTRACTORS = {
     "xlsx": _extract_xlsx,
     "rtf": _extract_rtf,
     "ipynb": _extract_ipynb,
+    "drawio": _extract_drawio,
 }
 
 # OPC/OOXML formats — all ZIP archives, all parsed locally by a library that

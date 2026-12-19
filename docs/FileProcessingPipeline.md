@@ -274,10 +274,12 @@ For Server deployments, `CUSTOM_CHUNKER=<registered-name>` (or `--custom-chunker
 
 | Engine | Description | Supported file formats (extensions) |
 | --- | --- | --- |
-| `legacy` | Legacy extraction; content is centrally extracted before joining the pipeline | `txt` `md` `mdx` `pdf` `docx` `pptx` `xlsx` `rtf` `tex` `html` `htm` `csv` `json` `xml` `yaml` `yml` `log` `conf` `ini` `properties` `sql` `bat` `sh` `c` `h` `cpp` `hpp` `py` `java` `js` `ts` `swift` `go` `rb` `php` `css` `scss` `less` `ipynb` |
+| `legacy` | Legacy extraction; content is centrally extracted before joining the pipeline | `txt` `md` `mdx` `pdf` `docx` `pptx` `xlsx` `rtf` `tex` `html` `htm` `csv` `json` `xml` `yaml` `yml` `log` `conf` `ini` `properties` `sql` `bat` `sh` `c` `h` `cpp` `hpp` `py` `java` `js` `ts` `swift` `go` `rb` `php` `css` `scss` `less` `ipynb` `drawio` |
 | `native` | Built-in intelligent structured content extractor | `docx` `md` `textpack` |
 | `mineru` | External MinerU content extraction engine | `pdf` `docx` `pptx` `xlsx` `png` `jpg` `jpeg` `jp2` `webp` `gif` `bmp` (extensible, see `MINERU_ADDITIONAL_SUFFIXES`) |
 | `docling` | External Docling content extraction engine | `pdf` `docx` `pptx` `xlsx` `md` `html` `xhtml` `png` `jpg` `jpeg` `tiff` `webp` `bmp` (extensible, see `DOCLING_ADDITIONAL_SUFFIXES`) |
+
+For `.drawio` files, the legacy parser reads plain and compressed diagrams.net pages in order. It indexes shape labels and connections such as `Order API -> Queue (publishes)`. Endpoints are matched by ID within each page. A connector without two labeled endpoints contributes only its caption. Page names appear only for pages with text. The parser does not render images, expand placeholders, or apply layer visibility. It rejects malformed pages, more than 32 MiB of inflated URI-encoded data across pages, or more than 8 Mi characters of extracted lines including line separators.
 
 `mineru` and `docling` are external content extraction engines; before enabling related rules, the services must be running first, and the corresponding endpoint/token must be configured in LightRAG.
 

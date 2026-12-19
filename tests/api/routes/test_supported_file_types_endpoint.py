@@ -72,6 +72,7 @@ def test_default_deployment_contract(client):
     # Internal (non-user-selectable) engines are never advertised.
     assert "reuse" not in engines and "passthrough" not in engines
     assert engines["native"] == [".docx", ".md", ".textpack"]
+    assert ".drawio" in exts and ".drawio" in engines["legacy"]
     for suffixes in engines.values():
         assert all(s.startswith(".") and s == s.lower() for s in suffixes)
 

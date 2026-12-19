@@ -66,6 +66,7 @@ export const supportedFileTypes = {
     '.csv', // # Comma-Separated Values
     '.json', // # JavaScript Object Notation
     '.xml', // # eXtensible Markup Language
+    '.drawio', // draw.io diagram
     '.yaml', // # YAML Ain't Markup Language
     '.yml', // # YAML
     '.log', // # Log files

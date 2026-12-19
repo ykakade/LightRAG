@@ -141,6 +141,7 @@ describe('normalizeSupportedFileTypes', () => {
 describe('flattenAcceptExtensions', () => {
   test('flattens the static fallback map into its full extension list', () => {
     const flat = flattenAcceptExtensions(supportedFileTypes)
+    expect(flat).toContain('.drawio')
     const expected = [...new Set(Object.values(supportedFileTypes).flat())].sort()
     expect(flat).toEqual(expected)
     expect(flat).toContain('.md')
