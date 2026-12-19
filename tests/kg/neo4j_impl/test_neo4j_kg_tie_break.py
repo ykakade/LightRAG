@@ -78,16 +78,42 @@ def _make_storage(records):
     return storage, calls
 
 
+class _FakeNode(dict):
+    def __init__(self, node_id, entity_id):
+        super().__init__(entity_id=entity_id)
+        self.id = node_id
+
+
+class _FakeRel(dict):
+    type = "DIRECTED"
+
+    def __init__(self, rel_id, start, end, weight):
+        super().__init__(weight=weight)
+        self.id = rel_id
+        self.start_node = start
+        self.end_node = end
+
+
 @pytest.mark.asyncio
 async def test_star_mode_ranks_by_degree_then_entity_id():
+    a, b, c = _FakeNode(1, "A"), _FakeNode(2, "B"), _FakeNode(3, "C")
     storage, calls = _make_storage(
         [
             {"total": 5},
-            {"node_info": [], "relationships": []},
+            {
+                "node_info": [{"node": a}, {"node": b}, {"node": c}],
+                # One group per kept node, holding that node's outgoing edges
+                # to other kept nodes; an isolated node has an empty group.
+                "relationship_groups": [
+                    [_FakeRel(10, a, b, 1.0), _FakeRel(11, a, c, 2.0)],
+                    [],
+                    [_FakeRel(12, c, b, 3.0)],
+                ],
+            },
         ]
     )
 
-    result = await storage.get_knowledge_graph("*", max_depth=1, max_nodes=2)
+    result = await storage.get_knowledge_graph("*", max_depth=1, max_nodes=3)
 
     assert len(calls) == 2, calls
     main_query = _normalize(calls[1])
@@ -95,4 +121,17 @@ async def test_star_mode_ranks_by_degree_then_entity_id():
     # The tie-break is the point: a bare degree ordering is what allowed the
     # equal-degree band at the cutoff to come back in an arbitrary order.
     assert "ORDER BY degree DESC LIMIT" not in main_query, main_query
+    # Degrees come from the degree store, and edges are read from the kept
+    # nodes only: no unanchored relationship scan filtered afterwards.
+    assert "COUNT { (n)--() } AS degree" in main_query, main_query
+    assert "OPTIONAL MATCH" not in main_query, main_query
+    assert "[(a)-[r]->(b) WHERE b IN kept_nodes | r]" in main_query, main_query
     assert result.is_truncated is True
+    assert [node.labels for node in result.nodes] == [["A"], ["B"], ["C"]]
+    assert [
+        (edge.id, edge.source, edge.target, edge.properties) for edge in result.edges
+    ] == [
+        ("10", "1", "2", {"weight": 1.0}),
+        ("11", "1", "3", {"weight": 2.0}),
+        ("12", "3", "2", {"weight": 3.0}),
+    ]

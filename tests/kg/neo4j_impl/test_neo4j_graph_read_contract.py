@@ -184,6 +184,25 @@ async def test_node_degrees_batch_reads_one_record_and_zero_fills():
     assert "RETURN collect([n.entity_id, count { (n)--() }]) AS rows" in calls[0][0]
 
 
+@pytest.mark.parametrize(
+    ("method", "args", "records", "expected"),
+    [
+        ("node_degree", ("A",), [{"degree": 7}], 7),
+        ("get_popular_labels", (2,), [{"label": "hub"}, {"label": "B"}], ["hub", "B"]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_degree_reads_use_the_degree_store(method, args, records, expected):
+    storage, calls = _make_storage(records)
+
+    assert await getattr(storage, method)(*args) == expected
+    query = " ".join(calls[0][0].split())
+    # A COUNT subquery is answered from each node's stored degree; the old
+    # OPTIONAL MATCH + count(r) expanded every relationship of every node.
+    assert "COUNT { (n)--() }" in query
+    assert "OPTIONAL MATCH" not in query
+
+
 @pytest.mark.asyncio
 async def test_has_nodes_batch_reads_one_record():
     storage, calls = _make_storage([{"ids": ["A"]}])

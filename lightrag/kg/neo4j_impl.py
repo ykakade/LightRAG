@@ -833,8 +833,7 @@ class Neo4JStorage(BaseGraphStorage):
             try:
                 query = f"""
                     MATCH (n:`{workspace_label}` {{entity_id: $entity_id}})
-                    OPTIONAL MATCH (n)-[r]-()
-                    RETURN COUNT(r) AS degree
+                    RETURN sum(COUNT {{ (n)--() }}) AS degree
                 """
                 result = await session.run(query, entity_id=node_id)
                 try:
@@ -1574,19 +1573,23 @@ class Neo4JStorage(BaseGraphStorage):
                     # is the BaseGraphStorage contract, and without it the
                     # LIMIT cut an unordered band of equal-degree entities, so
                     # the same graph returned different nodes run to run.
+                    #
+                    # The degree is a COUNT subquery, which Neo4j answers from
+                    # each node's stored degree instead of expanding its
+                    # relationships. The edges are read from the kept nodes
+                    # only, outgoing, so each kept edge comes back once; a
+                    # global `MATCH (a)-[r]-(b) WHERE a IN kept_nodes` would
+                    # scan every relationship in the database instead.
                     main_query = f"""
                     MATCH (n:`{workspace_label}`)
-                    OPTIONAL MATCH (n)-[r]-()
-                    WITH n, COALESCE(count(r), 0) AS degree
+                    WITH n, COUNT {{ (n)--() }} AS degree
                     ORDER BY degree DESC, n.entity_id ASC
                     LIMIT $max_nodes
-                    WITH collect({{node: n}}) AS filtered_nodes
-                    UNWIND filtered_nodes AS node_info
-                    WITH collect(node_info.node) AS kept_nodes, filtered_nodes
-                    OPTIONAL MATCH (a)-[r]-(b)
-                    WHERE a IN kept_nodes AND b IN kept_nodes
-                    RETURN filtered_nodes AS node_info,
-                           collect(DISTINCT r) AS relationships
+                    WITH collect(n) AS kept_nodes
+                    RETURN [n IN kept_nodes | {{node: n}}] AS node_info,
+                           [a IN kept_nodes |
+                               [(a)-[r]->(b) WHERE b IN kept_nodes | r]
+                           ] AS relationship_groups
                     """
                     result_set = None
                     try:
@@ -1594,10 +1597,18 @@ class Neo4JStorage(BaseGraphStorage):
                             main_query,
                             {"max_nodes": max_nodes},
                         )
-                        record = await result_set.single()
+                        main_record = await result_set.single()
                     finally:
                         if result_set:
                             await result_set.consume()
+                    record = main_record and {
+                        "node_info": main_record["node_info"],
+                        "relationships": [
+                            rel
+                            for group in main_record["relationship_groups"]
+                            for rel in group
+                        ],
+                    }
 
                 else:
                     # return await self._robust_fallback(node_label, max_depth, max_nodes)
@@ -2168,8 +2179,7 @@ class Neo4JStorage(BaseGraphStorage):
                 query = f"""
                 MATCH (n:`{workspace_label}`)
                 WHERE n.entity_id IS NOT NULL
-                OPTIONAL MATCH (n)-[r]-()
-                WITH n.entity_id AS label, count(r) AS degree
+                WITH n.entity_id AS label, COUNT {{ (n)--() }} AS degree
                 ORDER BY degree DESC, label ASC
                 LIMIT $limit
                 RETURN label
