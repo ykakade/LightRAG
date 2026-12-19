@@ -90,6 +90,7 @@ export const supportedFileTypes = {
     '.css', // # Cascading Style Sheets
     '.scss', // # Sassy CSS
     '.less', // # Less
+    '.bib', // # BibTeX bibliography
     '.ipynb' // # Jupyter Notebook
   ],
   'application/pdf': ['.pdf'],

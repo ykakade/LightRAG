@@ -274,7 +274,7 @@ Server 部署可以通过 `CUSTOM_CHUNKER=<注册名>`（或 `--custom-chunker`�
 
 | 引擎 | 说明 | 支持的文件格式（后缀） |
 | --- | --- | --- |
-| `legacy` | 旧版提取方式，在加入流水线前集中提取内容 | `txt` `md` `mdx` `pdf` `docx` `pptx` `xlsx` `rtf` `tex` `html` `htm` `csv` `json` `xml` `yaml` `yml` `log` `conf` `ini` `properties` `sql` `bat` `sh` `c` `h` `cpp` `hpp` `py` `java` `js` `ts` `swift` `go` `rb` `php` `css` `scss` `less` `ipynb` |
+| `legacy` | 旧版提取方式，在加入流水线前集中提取内容 | `txt` `md` `mdx` `pdf` `docx` `pptx` `xlsx` `rtf` `tex` `html` `htm` `csv` `json` `xml` `yaml` `yml` `log` `conf` `ini` `properties` `sql` `bat` `sh` `c` `h` `cpp` `hpp` `py` `java` `js` `ts` `swift` `go` `rb` `php` `css` `scss` `less` `ipynb` `bib` |
 | `native` | 内置智能结构化内容抽取器 | `docx` `md` `textpack` |
 | `mineru` | 外部 MinerU 内容提取引擎 | `pdf` `docx` `pptx` `xlsx` `png` `jpg` `jpeg` `jp2` `webp` `gif` `bmp`（可扩展，见 `MINERU_ADDITIONAL_SUFFIXES`） |
 | `docling` | 外部 Docling 内容提取引擎 | `pdf` `docx` `pptx` `xlsx` `md` `html` `xhtml` `png` `jpg` `jpeg` `tiff` `webp` `bmp`（可扩展，见 `DOCLING_ADDITIONAL_SUFFIXES`） |
@@ -293,6 +293,8 @@ LightRAG 在本地会缓存 `mineru` 和 `docling` 引擎的解析结果。重�
 - **它没有原始缓存目录**，所以 `LIGHTRAG_FORCE_REPARSE_*` 对它不适用（§3.7）。
 - **它唯一的配置项是 `PDF_DECRYPT_PASSWORD`**，用于打开受密码保护的 PDF。
 - **无文本层的扫描版 PDF 会硬失败**，而不是产出一个空文档。这类文件应改路由到能做 OCR 的 `mineru` 或 `docling`。
+
+**BibTeX 参考文献（.bib）** 每个文件作为一篇文档索引，每个条目输出一个带标签的 `Reference N: <key> (<type>)` 块。抽取器展开 `@string` 宏（以及预定义的 `jan` 到 `dec`），处理 `#` 拼接，并通过 `crossref` 从被引用条目补齐缺失字段。作者和编者按花括号外的 `and` 拆分，并改为阅读顺序（`Müller, Jörg` 变为 `Jörg Müller`；`others` 变为 `et al.`）。TeX 重音、特殊字母、转义字符和连字符被转换为 Unicode 文本。`@comment`、`@preamble` 以及条目之间的文本被忽略。如果某个条目没有闭合，或某个字段不是 `name = value` 形式，整个文件解析失败，并报告该条目的起始行号。文件必须为 UTF-8（或带字节序标记的 UTF-16 / UTF-32）。
 
 ### 3.3 使用 Native 文件解析引擎
 

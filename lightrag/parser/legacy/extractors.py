@@ -1089,6 +1089,17 @@ def _extract_ipynb(file_bytes: bytes) -> str:
 
 # Suffixes (without dot) routed to a dedicated extractor instead of the
 # plain-text decoder.
+def _extract_bib(file_bytes: bytes) -> str:
+    """Render a BibTeX database as labeled references (suffix ``bib``).
+
+    See :mod:`lightrag.parser.legacy.bibtex` for the parsing rules; an
+    unclosed or malformed entry fails the whole file.
+    """
+    from lightrag.parser.legacy.bibtex import bibtex_to_text
+
+    return bibtex_to_text(_decode_text(file_bytes))
+
+
 _BINARY_EXTRACTORS = {
     "pdf": _extract_pdf_pypdf,
     "docx": _extract_docx,
@@ -1096,6 +1107,7 @@ _BINARY_EXTRACTORS = {
     "xlsx": _extract_xlsx,
     "rtf": _extract_rtf,
     "ipynb": _extract_ipynb,
+    "bib": _extract_bib,
 }
 
 # OPC/OOXML formats — all ZIP archives, all parsed locally by a library that

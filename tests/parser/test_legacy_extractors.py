@@ -1559,3 +1559,99 @@ def test_extract_text_ipynb_without_any_source_extracts_nothing():
 def test_extract_text_ipynb_rejects_malformed(file_bytes, match):
     with pytest.raises(LegacyExtractionError, match=match):
         extract_text(file_bytes, "ipynb")
+
+
+_BIBTEX_LIBRARY = r"""% Maintainer: someone@example.org (an "@" outside an entry is comment text)
+@String{ jacs = "Journal of the American Chemical Society" }
+@comment{ ignored {nested} @article{fake, title = {never indexed}} }
+@preamble{ "\newcommand{\noop}[1]{}" }
+
+@Article{muller2020,
+  author  = {M{\"u}ller, J{\"o}rg and Dvo\v{r}\'ak, Anton\'{\i}n
+             and {Barnes and Noble} and others},
+  title   = {{Graph}-based {RAG}: a \emph{survey} of 50\% gains --- \& more},
+  journal = JACS,
+  year    = 2020,
+  month   = sep,
+  pages   = {12--34},
+  note    = "Part " # "II",
+  title   = {a repeated field keeps its first value},
+  file    = {paper.pdf},
+}
+
+@InProceedings(lee2021, author = "Lee, Jr, Kim", crossref = {conf21},
+  title = "Na{\"\i}ve Bayes for Stra\ss e signs")
+@proceedings{conf21, booktitle = {Proc. of {ACL}}, year = {2021}, publisher = {ACL}}
+"""
+
+
+@pytest.mark.offline
+def test_extract_text_bib_renders_one_labeled_block_per_entry():
+    assert extract_text(_BIBTEX_LIBRARY.encode("utf-8"), "bib") == (
+        "Reference 1: muller2020 (article)\n"
+        "Title: Graph-based RAG: a survey of 50% gains — & more\n"
+        "Author: Jörg Müller\nAuthor: Antonín Dvořák\n"
+        "Author: Barnes and Noble\nAuthor: et al.\n"
+        "Year: 2020\nMonth: September\n"
+        "Journal: Journal of the American Chemical Society\n"
+        "Pages: 12–34\nNote: Part II\nFile: paper.pdf\n\n"
+        "Reference 2: lee2021 (inproceedings)\n"
+        "Title: Naïve Bayes for Straße signs\nAuthor: Kim Lee, Jr\n"
+        "Year: 2021\nBook title: Proc. of ACL\nPublisher: ACL\nCrossref: conf21\n\n"
+        "Reference 3: conf21 (proceedings)\n"
+        "Year: 2021\nBook title: Proc. of ACL\nPublisher: ACL"
+    )
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        pytest.param("Ludwig van Beethoven", ["Ludwig van Beethoven"], id="first-last"),
+        pytest.param(
+            "Knuth, D. E. AND Lamport, L.",
+            ["D. E. Knuth", "L. Lamport"],
+            id="and-any-case",
+        ),
+        pytest.param("Sandland and Sons", ["Sandland", "Sons"], id="bare-and-splits"),
+        pytest.param(
+            "{Sandland and Sons}", ["Sandland and Sons"], id="braced-and-protected"
+        ),
+        pytest.param(
+            "Bj\\o rn {\\AA}se and \\v Capek, Karel",
+            ["Bjørn Åse", "Karel Čapek"],
+            id="tex-letters",
+        ),
+    ],
+)
+def test_bibtex_names_split_and_reorder(value, expected):
+    from lightrag.parser.legacy.bibtex import bibtex_names
+
+    assert bibtex_names(value) == expected
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "file_bytes,match",
+    [
+        pytest.param(
+            b"@book{a, title={One}}\n\n@article{b,\n  title = {Two},\n  year = 2024\n",
+            r"line 3: missing closing '\}'",
+            id="unclosed-entry",
+        ),
+        pytest.param(
+            b"@article{a,\n  title {No equals}\n}",
+            "line 1: expected 'field = value' at line 2",
+            id="field-without-equals",
+        ),
+        pytest.param(
+            b"%\n@string{x = {open", "line 2: missing closing", id="unclosed-string"
+        ),
+        pytest.param(
+            b"no entries, only notes@home", "no BibTeX entries", id="no-entries"
+        ),
+    ],
+)
+def test_extract_text_bib_rejects_malformed(file_bytes, match):
+    with pytest.raises(LegacyExtractionError, match=match):
+        extract_text(file_bytes, "bib")

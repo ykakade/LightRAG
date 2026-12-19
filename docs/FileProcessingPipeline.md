@@ -274,7 +274,7 @@ For Server deployments, `CUSTOM_CHUNKER=<registered-name>` (or `--custom-chunker
 
 | Engine | Description | Supported file formats (extensions) |
 | --- | --- | --- |
-| `legacy` | Legacy extraction; content is centrally extracted before joining the pipeline | `txt` `md` `mdx` `pdf` `docx` `pptx` `xlsx` `rtf` `tex` `html` `htm` `csv` `json` `xml` `yaml` `yml` `log` `conf` `ini` `properties` `sql` `bat` `sh` `c` `h` `cpp` `hpp` `py` `java` `js` `ts` `swift` `go` `rb` `php` `css` `scss` `less` `ipynb` |
+| `legacy` | Legacy extraction; content is centrally extracted before joining the pipeline | `txt` `md` `mdx` `pdf` `docx` `pptx` `xlsx` `rtf` `tex` `html` `htm` `csv` `json` `xml` `yaml` `yml` `log` `conf` `ini` `properties` `sql` `bat` `sh` `c` `h` `cpp` `hpp` `py` `java` `js` `ts` `swift` `go` `rb` `php` `css` `scss` `less` `ipynb` `bib` |
 | `native` | Built-in intelligent structured content extractor | `docx` `md` `textpack` |
 | `mineru` | External MinerU content extraction engine | `pdf` `docx` `pptx` `xlsx` `png` `jpg` `jpeg` `jp2` `webp` `gif` `bmp` (extensible, see `MINERU_ADDITIONAL_SUFFIXES`) |
 | `docling` | External Docling content extraction engine | `pdf` `docx` `pptx` `xlsx` `md` `html` `xhtml` `png` `jpg` `jpeg` `tiff` `webp` `bmp` (extensible, see `DOCLING_ADDITIONAL_SUFFIXES`) |
@@ -293,6 +293,8 @@ LightRAG caches the parsing results of the `mineru` and `docling` engines locall
 - **It has no raw cache directory**, so `LIGHTRAG_FORCE_REPARSE_*` does not apply to it (§3.7).
 - **Its only configuration knob is `PDF_DECRYPT_PASSWORD`**, the password used to open protected PDFs.
 - **A scanned PDF with no text layer fails hard** rather than producing an empty document. Route such files to `mineru` or `docling`, which can OCR them.
+
+**BibTeX bibliographies (.bib)** are indexed as one document per file, with one labeled `Reference N: <key> (<type>)` block per entry. `@string` macros (and the predefined `jan` to `dec`) are expanded, `#` concatenation is followed, and `crossref` fills the fields an entry lacks from the entry it names. Authors and editors are split on `and` outside braces and written in reading order (`Müller, Jörg` becomes `Jörg Müller`; `others` becomes `et al.`). TeX accents, special letters, escaped characters and dashes become Unicode text. `@comment`, `@preamble` and text between entries are ignored. An entry that never closes, or a field without `name = value`, fails the whole file and reports the line where the entry starts. The file must be UTF-8 (or UTF-16 / UTF-32 with a byte order mark).
 
 ### 3.3 Using the Native File Parsing Engine
 

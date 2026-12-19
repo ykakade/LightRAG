@@ -146,3 +146,15 @@ async def test_legacy_parse_passes_pdf_password_from_env(
         "file_path": _ctx(rag, source).file_path,
     }
     assert result.content == "decrypted text"
+
+
+async def test_truncated_bibtex_fails_before_persisting(tmp_path, archived):
+    # Upper-case suffix: the legacy gate and dispatcher must still pick the
+    # BibTeX extractor (the match below is its error, not the suffix gate's).
+    source = tmp_path / "library.BIB"
+    source.write_bytes(b"@book{a, title = {First}}\n@article{b,\n  title = {Cut")
+    rag = _FakeRag()
+    with pytest.raises(LegacyExtractionError, match="line 2: missing closing"):
+        await LegacyParser().parse(_ctx(rag, source))
+    assert not rag.persisted
+    assert not archived
