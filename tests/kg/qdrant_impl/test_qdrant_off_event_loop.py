@@ -128,17 +128,32 @@ async def test_flush_runs_upsert_and_delete_in_the_qdrant_pool():
 
 
 @pytest.mark.asyncio
-async def test_delete_entity_relation_runs_scroll_and_delete_in_the_qdrant_pool():
+async def test_delete_entity_relation_is_one_filtered_delete_in_the_qdrant_pool():
     s = _make_storage(namespace="relationships")
     rec = _ThreadRecorder()
-    s._client.scroll = rec(([SimpleNamespace(id="p1")], None))
+    s._client.scroll = MagicMock(side_effect=AssertionError("no id scroll"))
     s._client.delete = rec(None)
     s._pending_vector_docs["r1"] = _pending("r1", src_id="E", tgt_id="X")
     s._pending_vector_docs["r2"] = _pending("r2", src_id="Y", tgt_id="Z")
 
     await s.delete_entity_relation("E")
 
-    rec.assert_all_in_pool(2)
+    # One round trip, whatever the number of matching rows: the server
+    # resolves the workspace-scoped src_id/tgt_id filter itself.
+    rec.assert_all_in_pool(1)
+    s._client.scroll.assert_not_called()
+    kwargs = s._client.delete.call_args.kwargs
+    assert kwargs["collection_name"] == s.final_namespace
+    assert kwargs["wait"] is True
+    assert kwargs["points_selector"] == models.FilterSelector(
+        filter=models.Filter(
+            must=[qdrant_impl.workspace_filter_condition(s.effective_workspace)],
+            should=[
+                models.FieldCondition(key="src_id", match=models.MatchValue(value="E")),
+                models.FieldCondition(key="tgt_id", match=models.MatchValue(value="E")),
+            ],
+        )
+    )
     assert set(s._pending_vector_docs) == {"r2"}
 
 
@@ -333,7 +348,6 @@ async def test_failed_write_under_cancellation_keeps_the_buffer():
 @pytest.mark.asyncio
 async def test_cancelled_delete_entity_relation_still_prunes_after_the_delete():
     s = _make_storage(namespace="relationships")
-    s._client.scroll = MagicMock(return_value=([SimpleNamespace(id="p1")], None))
     started, release, s._client.delete = _gated()
     s._pending_vector_docs["r1"] = _pending("r1", src_id="E", tgt_id="X")
 

@@ -72,15 +72,26 @@ def _assert_chunk_payload_indexes(client, collection_name):
     ]
 
 
-def test_only_chunk_collections_index_full_doc_id():
+@pytest.mark.parametrize(
+    ("namespace", "fields"),
+    [
+        ("entities", ["workspace_id"]),
+        # delete_entity_relation filters on both endpoints.
+        ("relationships", ["workspace_id", "src_id", "tgt_id"]),
+    ],
+)
+def test_non_chunk_collections_index_only_their_filter_fields(namespace, fields):
     # Chunk collections are pinned through setup by _assert_chunk_payload_indexes.
     client = MagicMock()
 
-    _ensure_payload_indexes(client, "coll", "entities")
+    _ensure_payload_indexes(client, "coll", namespace)
 
-    assert [
-        c.kwargs["field_name"] for c in client.create_payload_index.call_args_list
-    ] == ["workspace_id"]
+    calls = client.create_payload_index.call_args_list
+    assert [c.kwargs["field_name"] for c in calls] == fields
+    for c in calls[1:]:
+        assert c.kwargs["field_schema"] == models.KeywordIndexParams(
+            type=models.KeywordIndexType.KEYWORD
+        )
 
 
 async def test_qdrant_migration_trigger(mock_qdrant_client, mock_embedding_func):

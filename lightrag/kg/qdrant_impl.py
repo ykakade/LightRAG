@@ -194,14 +194,17 @@ def _normalize_qdrant_point_id(point_id: Any) -> str:
 def _ensure_payload_indexes(
     client: QdrantClient, collection_name: str, namespace: str
 ) -> None:
-    """Index ``workspace_id`` as the tenant and, on chunk collections,
-    ``full_doc_id`` for ``doc_ids`` searches.
+    """Index ``workspace_id`` as the tenant, ``full_doc_id`` on chunk
+    collections for ``doc_ids`` searches, and ``src_id`` / ``tgt_id`` on
+    relation collections for ``delete_entity_relation``.
 
     Without the ``full_doc_id`` index a ``doc_ids`` search was measured to
     lose recall and, for one selection, to return a full page of rows none of
-    which were the selection's nearest; with it, recall was 97-100%.
+    which were the selection's nearest; with it, recall was 97-100%. Without
+    the endpoint indexes every entity delete, merge or rename scans the
+    workspace's whole relation payload to find the few rows that name it.
     ``create_payload_index`` returns without error when the index exists, so
-    existing collections get it on their next start.
+    existing collections get them on their next start.
     """
     client.create_payload_index(
         collection_name=collection_name,
@@ -211,10 +214,14 @@ def _ensure_payload_indexes(
             is_tenant=True,
         ),
     )
-    if namespace == NameSpace.VECTOR_STORE_CHUNKS:
+    extra_fields = {
+        NameSpace.VECTOR_STORE_CHUNKS: ("full_doc_id",),
+        NameSpace.VECTOR_STORE_RELATIONSHIPS: ("src_id", "tgt_id"),
+    }.get(namespace, ())
+    for field_name in extra_fields:
         client.create_payload_index(
             collection_name=collection_name,
-            field_name="full_doc_id",
+            field_name=field_name,
             field_schema=models.KeywordIndexParams(
                 type=models.KeywordIndexType.KEYWORD
             ),
@@ -1206,18 +1213,18 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         """Delete all relation vectors where entity appears as src or tgt.
 
         The whole method runs under ``_flush_lock`` so the server-side
-        scroll + delete cannot interleave with an in-flight bulk upsert.
+        filtered delete cannot interleave with an in-flight bulk upsert.
         Server-side failures are re-raised (no log-and-swallow): the
         caller decides whether to retry.
 
         Buffer semantics — post-prune with caller short-circuit contract:
             Matching pending upserts in ``_pending_vector_docs`` are
-            pruned **only after** the server-side scroll+delete loop
-            completes fully. If any iteration raises, the pending buffer
-            is left intact so a higher-level failure does not silently
-            drop buffered relation vectors that the user never told us
-            to discard. The trade-off is that partial server-side
-            deletes plus preserved pending upserts can re-insert deleted
+            pruned **only after** the server-side filtered delete
+            succeeds. If it raises, the pending buffer is left intact so
+            a higher-level failure does not silently drop buffered
+            relation vectors that the user never told us to discard. The
+            trade-off is that a delete that landed before its response
+            failed, plus preserved pending upserts, can re-insert deleted
             relations on the next flush — correctness therefore relies
             on the caller short-circuiting before ``index_done_callback``
             can run. The single in-tree caller ``adelete_by_entity``
@@ -1252,49 +1259,30 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                 ],
             )
 
-            def _scroll_delete_then_prune() -> int:
-                """Page through the matching rows deleting each page, then
-                prune the pending upserts the delete made stale.
+            def _delete_then_prune() -> None:
+                """Delete the matching rows server-side, then prune the
+                pending upserts the delete made stale.
+
+                One request: Qdrant resolves the filter itself (through the
+                ``src_id`` / ``tgt_id`` payload indexes), so no point ids
+                travel to the client and back, however many rows match.
 
                 One uninterruptible submission (see the module comment): a
-                cancelled caller cannot release ``_flush_lock`` while a page
-                is still being deleted, and the prune cannot be separated from
-                the deletes. A raise skips the prune, which is the ordering
-                the buffer contract above wants. Mutating the buffer from the
-                pool thread is safe only because the caller holds
+                cancelled caller cannot release ``_flush_lock`` while the
+                delete is still in flight, and the prune cannot be separated
+                from the delete. A raise skips the prune, which is the
+                ordering the buffer contract above wants. Mutating the buffer
+                from the pool thread is safe only because the caller holds
                 ``_flush_lock`` for the whole submission.
                 """
-                total_deleted = 0
-                offset = None
-                batch_size = 1000
-
-                while True:
-                    points, next_offset = self._client.scroll(
-                        collection_name=self.final_namespace,
-                        scroll_filter=relation_filter,
-                        with_payload=False,
-                        with_vectors=False,
-                        limit=batch_size,
-                        offset=offset,
-                    )
-                    if not points:
-                        break
-
-                    ids_to_delete = [point.id for point in points]
-                    self._client.delete(
-                        collection_name=self.final_namespace,
-                        points_selector=models.PointIdsList(points=ids_to_delete),
-                        wait=True,
-                    )
-                    total_deleted += len(ids_to_delete)
-
-                    if next_offset is None:
-                        break
-                    offset = next_offset
-
-                # Server-side scroll+delete fully succeeded — safe to prune
-                # matching pending relation upserts so the next flush won't
-                # re-upsert the just-deleted relations.
+                self._client.delete(
+                    collection_name=self.final_namespace,
+                    points_selector=models.FilterSelector(filter=relation_filter),
+                    wait=True,
+                )
+                # Server-side delete succeeded — safe to prune matching
+                # pending relation upserts so the next flush won't re-upsert
+                # the just-deleted relations.
                 for doc_id in [
                     k
                     for k, v in self._pending_vector_docs.items()
@@ -1302,20 +1290,9 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                     or v.source.get("tgt_id") == entity_name
                 ]:
                     self._pending_vector_docs.pop(doc_id, None)
-                return total_deleted
 
-            total_deleted = await run_in_qdrant_executor_uninterruptible(
-                _scroll_delete_then_prune
-            )
-
-            if total_deleted > 0:
-                logger.debug(
-                    f"[{self.workspace}] Deleted {total_deleted} relations for {entity_name}"
-                )
-            else:
-                logger.debug(
-                    f"[{self.workspace}] No relations found for entity {entity_name}"
-                )
+            await run_in_qdrant_executor_uninterruptible(_delete_then_prune)
+            logger.debug(f"[{self.workspace}] Deleted relations for {entity_name}")
 
     async def is_empty(self) -> bool:
         """Whether this container holds no vectors. See ``BaseVectorStorage``.

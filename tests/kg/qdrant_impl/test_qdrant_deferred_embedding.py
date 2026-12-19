@@ -364,12 +364,9 @@ async def test_upsert_then_delete_same_id_keeps_delete():
 
 @pytest.mark.asyncio
 async def test_delete_entity_relation_raises_on_server_failure():
-    """scroll-then-delete pattern: server-side failure must bubble up."""
+    """Server-side delete failure must bubble up."""
     embed = CountingEmbeddingFunc()
     s = _make_storage(embed)
-    fake_point = MagicMock()
-    fake_point.id = "qid1"
-    s._client.scroll.return_value = ([fake_point], None)
     s._client.delete.side_effect = RuntimeError("qdrant delete failed")
 
     with pytest.raises(RuntimeError, match="qdrant delete failed"):
@@ -387,8 +384,6 @@ async def test_delete_entity_relation_prunes_pending_buffer():
             "rel-C-D": {"content": "C→D", "src_id": "C", "tgt_id": "D"},
         }
     )
-    s._client.scroll.return_value = ([], None)
-
     await s.delete_entity_relation("A")
     assert "rel-A-B" not in s._pending_vector_docs
     assert "rel-C-D" in s._pending_vector_docs
