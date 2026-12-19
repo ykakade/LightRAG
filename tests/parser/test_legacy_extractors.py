@@ -1513,3 +1513,19 @@ def test_extract_text_ipynb_without_any_source_extracts_nothing():
 def test_extract_text_ipynb_rejects_malformed(file_bytes, match):
     with pytest.raises(LegacyExtractionError, match=match):
         extract_text(file_bytes, "ipynb")
+
+
+@pytest.mark.parametrize(
+    ("data", "error"),
+    [
+        (b"TI  - Orphan", "expected TY"),
+        (b"TY  - \nTI  - Title\nER  -", "missing type"),
+        (b"TY  - JOUR\nTY  - BOOK", "missing ER"),
+        (b"TY  - JOUR\nAB  - \nER  -", "no fields"),
+        (b"TY  - JOUR\nTI  - Title\nER  - extra", "unexpected text"),
+    ],
+)
+@pytest.mark.offline
+def test_ris_rejects_malformed_records(data, error):
+    with pytest.raises(LegacyExtractionError, match=error):
+        extract_text(data, "ris")

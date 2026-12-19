@@ -146,3 +146,37 @@ async def test_legacy_parse_passes_pdf_password_from_env(
         "file_path": _ctx(rag, source).file_path,
     }
     assert result.content == "decrypted text"
+
+
+async def test_ris_export_persists_as_one_document(tmp_path, archived):
+    source = tmp_path / "library.RIS"
+    source.write_bytes(
+        (
+            "TY  - JOUR\r\nTI  - Graphs\r\nAU  - Müller, A.\r\nA1  - Li, B.\r\n"
+            "KW  - retrieval\r\nKW  - ranking\r\nAB  - A wrapped\r\n"
+            "      abstract.\r\nDO  - 10.1234/example\r\nER  - \r\n\r\n"
+            "TY  - BOOK\r\nT1  - Networks\r\nPY  - 2024\r\n"
+            "X1  - Custom field\r\nER  -"
+        ).encode("utf-16")
+    )
+    rag = _FakeRag()
+    result = await LegacyParser().parse(_ctx(rag, source))
+
+    assert result.content == (
+        "Reference 1 (JOUR)\nTitle: Graphs\nAuthor: Müller, A.\nAuthor: Li, B.\n"
+        "Keyword: retrieval\nKeyword: ranking\nAbstract: A wrapped abstract.\n"
+        "DOI: 10.1234/example\n\n"
+        "Reference 2 (BOOK)\nTitle: Networks\nYear: 2024\nX1: Custom field"
+    )
+    assert rag.persisted[0][1]["content"] == result.content
+    assert archived == [str(source)]
+
+
+async def test_truncated_ris_does_not_persist_first_record(tmp_path, archived):
+    source = tmp_path / "partial.ris"
+    source.write_bytes(b"TY  - BOOK\nTI  - First\nER  -\nTY  - JOUR\nTI  - Second")
+    rag = _FakeRag()
+    with pytest.raises(LegacyExtractionError, match="line 4.*missing ER"):
+        await LegacyParser().parse(_ctx(rag, source))
+    assert not rag.persisted
+    assert not archived

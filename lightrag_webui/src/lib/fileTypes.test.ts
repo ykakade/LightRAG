@@ -145,6 +145,7 @@ describe('flattenAcceptExtensions', () => {
     expect(flat).toEqual(expected)
     expect(flat).toContain('.md')
     expect(flat).toContain('.pdf')
+    expect(flat).toContain('.ris')
   })
 })
 

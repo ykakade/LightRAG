@@ -66,6 +66,7 @@ def test_default_deployment_contract(client):
     assert ".md" in exts and ".txt" in exts
 
     engines = body["engines"]
+    assert ".ris" in exts and ".ris" in engines["legacy"]
     assert set(engines) >= {"native", "legacy"}
     # External engines only join once their endpoint is configured.
     assert "mineru" not in engines and "docling" not in engines

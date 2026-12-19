@@ -1,6 +1,6 @@
 """Legacy text extractors (moved from the API layer).
 
-``extract_text`` dispatches on file suffix: office/pdf/notebook formats use the
+``extract_text`` dispatches on file suffix: office/pdf/notebook/RIS formats use the
 dedicated ``_extract_*`` helpers; everything else is decoded as text (UTF-8,
 or UTF-16 / UTF-32 with a byte order mark; see
 :mod:`lightrag.parser.text_decoding`) with the same validation (empty /
@@ -1045,6 +1045,94 @@ def _extract_ipynb(file_bytes: bytes) -> str:
     return "\n\n".join(parts)
 
 
+_RIS_LABELS = {
+    "TI": "Title",
+    "T1": "Title",
+    "T2": "Secondary title",
+    "T3": "Series",
+    "AU": "Author",
+    "A1": "Author",
+    "A2": "Secondary author",
+    "ED": "Editor",
+    "PY": "Year",
+    "Y1": "Date",
+    "DA": "Date",
+    "AB": "Abstract",
+    "N2": "Abstract",
+    "N1": "Note",
+    "KW": "Keyword",
+    "JO": "Journal",
+    "JF": "Journal",
+    "JA": "Journal abbreviation",
+    "VL": "Volume",
+    "IS": "Issue",
+    "SP": "Start page",
+    "EP": "End page",
+    "PB": "Publisher",
+    "CY": "Place of publication",
+    "SN": "ISBN/ISSN",
+    "DO": "DOI",
+    "UR": "URL",
+    "AD": "Affiliation",
+    "LA": "Language",
+}
+_RIS_TAG = re.compile(r"^([A-Z][A-Z0-9])[ \t]{2}-[ \t]*(.*)$")
+
+
+def _extract_ris(file_bytes: bytes) -> str:
+    """Render RIS bibliography records in source order, including custom tags."""
+    records = []
+    start = 0
+    record_type = ""
+    fields: list[tuple[str, list[str]]] = []
+    for number, line in enumerate(_decode_text(file_bytes).splitlines(), 1):
+        if not line.strip():
+            continue
+        match = _RIS_TAG.match(line)
+        if not match:
+            if not fields:
+                raise LegacyExtractionError(
+                    f"RIS line {number}: expected TY or a tagged field"
+                )
+            # Collect wrapped lines before joining, even for long abstracts.
+            fields[-1][1].append(line.strip())
+            continue
+
+        tag, value = match.groups()
+        value = value.strip()
+        if tag == "TY":
+            if start:
+                raise LegacyExtractionError(
+                    f"RIS line {start}: missing ER before line {number}"
+                )
+            if not value:
+                raise LegacyExtractionError(f"RIS line {number}: missing type")
+            start = number
+            record_type = value
+        elif not start:
+            raise LegacyExtractionError(f"RIS line {number}: expected TY")
+        elif tag == "ER":
+            if value:
+                raise LegacyExtractionError(
+                    f"RIS line {number}: unexpected text after ER"
+                )
+            lines = [f"Reference {len(records) + 1} ({record_type})"]
+            for key, parts in fields:
+                if text := " ".join(parts).strip():
+                    lines.append(f"{_RIS_LABELS.get(key, key)}: {text}")
+            if len(lines) == 1:
+                raise LegacyExtractionError(f"RIS line {start}: record has no fields")
+            records.append("\n".join(lines))
+            fields.clear()
+            start = 0
+        else:
+            fields.append((tag, [value]))
+
+    if start:
+        raise LegacyExtractionError(f"RIS line {start}: missing ER at end of file")
+    return "\n\n".join(records)
+
+
 # Suffixes (without dot) routed to a dedicated extractor instead of the
 # plain-text decoder.
 _BINARY_EXTRACTORS = {
@@ -1054,6 +1142,7 @@ _BINARY_EXTRACTORS = {
     "xlsx": _extract_xlsx,
     "rtf": _extract_rtf,
     "ipynb": _extract_ipynb,
+    "ris": _extract_ris,
 }
 
 # OPC/OOXML formats — all ZIP archives, all parsed locally by a library that

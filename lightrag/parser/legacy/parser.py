@@ -52,8 +52,8 @@ class LegacyParser(BaseParser):
             pdf_password=pdf_password,
             file_path=ctx.file_path,
         )
-        # The dedicated extractors (pdf/docx/pptx/xlsx/ipynb) return whatever the
-        # library yields — a scanned PDF with no text layer extracts to pure
+        # Dedicated extractors can return whatever their underlying
+        # library yields. A scanned PDF with no text layer extracts to pure
         # whitespace. Fail the parse (like the text-decode path already does)
         # instead of persisting an empty document into chunking.
         if not text.strip():
