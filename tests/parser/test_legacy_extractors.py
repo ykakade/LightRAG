@@ -1559,3 +1559,153 @@ def test_extract_text_ipynb_without_any_source_extracts_nothing():
 def test_extract_text_ipynb_rejects_malformed(file_bytes, match):
     with pytest.raises(LegacyExtractionError, match=match):
         extract_text(file_bytes, "ipynb")
+
+
+def _vcard(*cards: str, newline: str = "\r\n") -> str:
+    return "".join(
+        newline.join(["BEGIN:VCARD", *card.strip("\n").split("\n"), "END:VCARD"])
+        + newline
+        for card in cards
+    )
+
+
+@pytest.mark.offline
+def test_extract_text_vcard_reads_contacts_as_labelled_lines():
+    # One card per vCard version. Exact equality also pins what must stay out:
+    # identifiers (PRODID, UID, REV), the folded base64 PHOTO, a data: URI
+    # photo, an Apple X-ABADR country hint and a urn: RELATED reference.
+    photo = "/9j/4AAQSkZJRgABAQ" + "PHOTO-ONLY-TOKEN"
+    text = _vcard(
+        "\n".join(
+            [
+                "VERSION:3.0",
+                "PRODID:-//Apple Inc.//macOS 14.4//EN",
+                "N:Doe;Jane;Q.;Dr.;PhD",
+                "FN:Jane Doe",
+                r"ORG:Acme Corp;Research\, Labs",
+                "TITLE:Lead Engineer",
+                "EMAIL;type=INTERNET;type=WORK;type=pref:jane@acme.example",
+                # A folded value: CRLF + one space continues the line.
+                "TEL;type=CELL;type=VOICE;type=pref:+1 555",
+                "  0100",
+                r"item1.ADR;type=HOME:;;123 Main St\nApt 4;Springfield;IL;62701;USA",
+                "item1.X-ABADR:us",
+                "item2.X-ABRELATEDNAMES:John Doe",
+                "item2.X-ABLabel:_$!<Spouse>!$_",
+                "item3.URL:https://jane.example",
+                "item3.X-ABLabel:blog",
+                r"NOTE:Met at PyCon\, 2023.\nLikes graphs.",
+                f"PHOTO;ENCODING=b;TYPE=JPEG:{photo[:20]}",
+                f" {photo[20:]}",
+                "UID:UID-ONLY-TOKEN",
+                "REV:2024-01-01T00:00:00Z",
+            ]
+        ),
+        "\n".join(
+            [
+                "VERSION:2.1",
+                "N;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:M=C3=BCller;J=C3=BCrgen",
+                "TEL;WORK;VOICE:+49 30 123",
+                # A 2.1 soft line break: "=" at the end continues the value.
+                "NOTE;ENCODING=QUOTED-PRINTABLE:Line one=0D=0A=",
+                "line two",
+            ]
+        ),
+        "\n".join(
+            [
+                "VERSION:4.0",
+                "KIND:org",
+                "FN:Acme Corp",
+                "URL;TYPE=work:https://acme.example",
+                "RELATED;TYPE=contact;VALUE=uri:urn:uuid:URN-ONLY-TOKEN",
+                "PHOTO:data:image/png;base64,DATA-URI-ONLY-TOKEN",
+                "GENDER:O;non-binary",
+                "CATEGORIES:vendor,partner",
+                "TEL;VALUE=uri;TYPE=fax:tel:+1-555-0199",
+            ]
+        ),
+    )
+
+    assert extract_text(text.encode("utf-8"), "vcf") == (
+        "Contact: Jane Doe\n"
+        "Name: Dr. Jane Q. Doe, PhD\n"
+        "Organization: Acme Corp / Research, Labs\n"
+        "Title: Lead Engineer\n"
+        "Email (work): jane@acme.example\n"
+        "Phone (cell): +1 555 0100\n"
+        "Address (home): 123 Main St, Apt 4, Springfield, IL, 62701, USA\n"
+        "Related (spouse): John Doe\n"
+        "Website (blog): https://jane.example\n"
+        "Note: Met at PyCon, 2023.\nLikes graphs.\n"
+        "\n"
+        "Contact: Jürgen Müller\n"
+        "Phone (work): +49 30 123\n"
+        "Note: Line one\nline two\n"
+        "\n"
+        "Contact: Acme Corp\n"
+        "Kind: org\n"
+        "Website (work): https://acme.example\n"
+        "Gender: other, non-binary\n"
+        "Categories: vendor, partner\n"
+        "Phone (fax): +1-555-0199"
+    )
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("file_bytes", "suffix", "expected"),
+    [
+        pytest.param(
+            # vCard 2.1 exports are often not UTF-8: each raw value is read
+            # with its own CHARSET, and one without a CHARSET as UTF-8 or
+            # else CP1252.
+            _vcard(
+                "VERSION:2.1\nFN;CHARSET=WINDOWS-1252:José García\nORG:Café Olé"
+            ).encode("cp1252"),
+            "vcf",
+            "Contact: José García\nOrganization: Café Olé",
+            id="raw-8bit-charset",
+        ),
+        pytest.param(
+            _vcard(
+                r"N:Smith\, Jr.;Alex" "\nNOTE;QUOTED-PRINTABLE:Meet=\n at noon"
+            ).encode(),
+            "vcf",
+            "Contact: Alex Smith, Jr.\nNote: Meet at noon",
+            id="escaped-comma-and-space-after-soft-break",
+        ),
+        pytest.param(
+            # The genomics Variant Call Format shares the suffix: plain text.
+            b"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\n1\t100\trs1\n",
+            "vcf",
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\n1\t100\trs1\n",
+            id="variant-call-format-stays-text",
+        ),
+        pytest.param(
+            # LF line ends, a UTF-8 BOM, no FN (the name comes from N), 2.1
+            # AGENT cards nested on the next line (the spec's form) and on the
+            # same line, and a last card never closed.
+            (
+                "\ufeffBEGIN:VCARD\nVERSION:2.1\nN:Smith;Ann\nAGENT:\nBEGIN:VCARD\n"
+                "FN:AGENT-ONLY-TOKEN\nEND:VCARD\nTITLE:CTO\nEND:VCARD\n"
+                "BEGIN:VCARD\nFN:Carl\nAGENT:BEGIN:VCARD\nTITLE:AGENT-ONLY-TOKEN\n"
+                "END:VCARD\nEND:VCARD\n"
+                "BEGIN:VCARD\nFN:Bob\nEMAIL:bob@example.org\n"
+            ).encode("utf-8"),
+            "vcard",
+            "Contact: Ann Smith\nTitle: CTO\n\nContact: Carl\n\n"
+            "Contact: Bob\nEmail: bob@example.org",
+            id="nested-agent-and-unterminated-card",
+        ),
+        pytest.param(
+            # Nothing readable: "" lets LegacyParser fail it as "no usable
+            # text", like an empty notebook.
+            _vcard("VERSION:4.0\nUID:x\nPHOTO;ENCODING=b:AAAA").encode("utf-8"),
+            "vcf",
+            "",
+            id="no-readable-property",
+        ),
+    ],
+)
+def test_extract_text_vcard_edge_cases(file_bytes, suffix, expected):
+    assert extract_text(file_bytes, suffix) == expected

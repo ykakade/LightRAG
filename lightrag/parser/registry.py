@@ -216,6 +216,8 @@ _LEGACY_SUFFIXES = frozenset(
         "scss",
         "less",
         "ipynb",
+        "vcf",
+        "vcard",
     }
 )
 # Formats a MinerU endpoint handles out of the box. Which of the remaining

@@ -274,10 +274,12 @@ Server 部署可以通过 `CUSTOM_CHUNKER=<注册名>`（或 `--custom-chunker`�
 
 | 引擎 | 说明 | 支持的文件格式（后缀） |
 | --- | --- | --- |
-| `legacy` | 旧版提取方式，在加入流水线前集中提取内容 | `txt` `md` `mdx` `pdf` `docx` `pptx` `xlsx` `rtf` `tex` `html` `htm` `csv` `json` `xml` `yaml` `yml` `log` `conf` `ini` `properties` `sql` `bat` `sh` `c` `h` `cpp` `hpp` `py` `java` `js` `ts` `swift` `go` `rb` `php` `css` `scss` `less` `ipynb` |
+| `legacy` | 旧版提取方式，在加入流水线前集中提取内容 | `txt` `md` `mdx` `pdf` `docx` `pptx` `xlsx` `rtf` `tex` `html` `htm` `csv` `json` `xml` `yaml` `yml` `log` `conf` `ini` `properties` `sql` `bat` `sh` `c` `h` `cpp` `hpp` `py` `java` `js` `ts` `swift` `go` `rb` `php` `css` `scss` `less` `ipynb` `vcf` `vcard` |
 | `native` | 内置智能结构化内容抽取器 | `docx` `md` `textpack` |
 | `mineru` | 外部 MinerU 内容提取引擎 | `pdf` `docx` `pptx` `xlsx` `png` `jpg` `jpeg` `jp2` `webp` `gif` `bmp`（可扩展，见 `MINERU_ADDITIONAL_SUFFIXES`） |
 | `docling` | 外部 Docling 内容提取引擎 | `pdf` `docx` `pptx` `xlsx` `md` `html` `xhtml` `png` `jpg` `jpeg` `tiff` `webp` `bmp`（可扩展，见 `DOCLING_ADDITIONAL_SUFFIXES`） |
+
+对于 `.vcf` 和 `.vcard` 文件，如果第一个非空行是 `BEGIN:VCARD`，`legacy` 会将文件作为通讯录解析。每位联系人的姓名、组织、电话号码和备注等字段组成一个文本块，所有文本块保存在同一篇文档中。解析时会忽略照片和内部标识符。使用这些扩展名的其他文件（包括 Variant Call Format 文件）按纯文本处理。
 
 `mineru` 和 `docling` 是外部内容提取引擎，启用相关规则前必须先把服务跑起来，再在 LightRAG 配置对应 endpoint/token。
 

@@ -90,7 +90,9 @@ export const supportedFileTypes = {
     '.css', // # Cascading Style Sheets
     '.scss', // # Sassy CSS
     '.less', // # Less
-    '.ipynb' // # Jupyter Notebook
+    '.ipynb', // # Jupyter Notebook
+    '.vcf', // # vCard contacts
+    '.vcard' // # vCard contacts
   ],
   'application/pdf': ['.pdf'],
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],

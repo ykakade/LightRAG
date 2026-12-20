@@ -31,6 +31,8 @@ def test_suffix_capabilities_lookup():
     # .ipynb has a dedicated legacy extractor; without the suffix declared
     # here the upload allowlist and the parse-stage gate would both reject it.
     assert "ipynb" in registry.suffix_capabilities("legacy")
+    # So do vCard contact exports, under both of their suffixes.
+    assert {"vcf", "vcard"} <= registry.suffix_capabilities("legacy")
 
 
 def test_docling_additional_suffixes_are_routable():

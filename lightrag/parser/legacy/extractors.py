@@ -1,6 +1,6 @@
 """Legacy text extractors (moved from the API layer).
 
-``extract_text`` dispatches on file suffix: office/pdf/notebook formats use the
+``extract_text`` dispatches on file suffix: office/pdf/notebook/vCard formats use the
 dedicated ``_extract_*`` helpers; everything else is decoded as text (UTF-8,
 or UTF-16 / UTF-32 with a byte order mark; see
 :mod:`lightrag.parser.text_decoding`) with the same validation (empty /
@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from itertools import zip_longest
 
+from lightrag.parser.legacy.vcard import vcard_to_text
 from lightrag.parser.text_decoding import TextDecodeError, decode_text_bytes
 
 
@@ -1087,6 +1088,24 @@ def _extract_ipynb(file_bytes: bytes) -> str:
     return "\n\n".join(parts)
 
 
+def _extract_vcard(file_bytes: bytes) -> str:
+    """Contacts of a vCard export as ``Label: value`` lines, one block per card.
+
+    A ``.vcf`` that is not a vCard (the genomics Variant Call Format shares
+    the suffix) is decoded as plain text, as before. A vCard that is not UTF-8
+    (vCard 2.1 exports often are not) is read with each value's ``CHARSET``.
+    See :mod:`lightrag.parser.legacy.vcard`.
+    """
+    try:
+        text, raw_bytes = decode_text_bytes(file_bytes), False
+    except TextDecodeError:
+        text, raw_bytes = file_bytes.decode("latin-1"), True
+    contacts = vcard_to_text(text, raw_bytes=raw_bytes)
+    # A card with no readable property extracts to "", which LegacyParser
+    # fails as "no usable text", as it does an empty notebook.
+    return _decode_text(file_bytes) if contacts is None else contacts
+
+
 # Suffixes (without dot) routed to a dedicated extractor instead of the
 # plain-text decoder.
 _BINARY_EXTRACTORS = {
@@ -1096,6 +1115,8 @@ _BINARY_EXTRACTORS = {
     "xlsx": _extract_xlsx,
     "rtf": _extract_rtf,
     "ipynb": _extract_ipynb,
+    "vcf": _extract_vcard,
+    "vcard": _extract_vcard,
 }
 
 # OPC/OOXML formats — all ZIP archives, all parsed locally by a library that
