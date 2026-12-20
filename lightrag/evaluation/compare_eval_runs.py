@@ -222,6 +222,7 @@ def compare_eval_runs(
     max_decline: Mapping[str, float] | None = None,
     max_new_failures: int | None = None,
     allow_case_mismatch: bool = False,
+    slices_path: str | Path | None = None,
 ) -> Dict[str, Any]:
     """Compare two JSON result files written by :class:`RAGEvaluator`.
 
@@ -235,6 +236,8 @@ def compare_eval_runs(
     paired mean, measured to six decimal places. ``max_new_failures`` limits
     the net increase in paired failures. ``allow_case_mismatch`` reports baseline-only
     and candidate-only cases as excluded instead of rejecting the files.
+    With ``slices_path``, apply the same thresholds to each named list of
+    paired case IDs in the JSON file. Any violation fails the comparison.
     """
     baseline = _load_comparison_run(baseline_path)
     candidate = _load_comparison_run(candidate_path)
@@ -318,6 +321,132 @@ def compare_eval_runs(
         metric_names.update(_metric_names(baseline_record))
         metric_names.update(_metric_names(candidate_record))
 
+    case_summaries = []
+    for key in common:
+        case_metrics = {}
+        for name in sorted(metric_names):
+            baseline_value = baseline_values[key].get(name)
+            candidate_value = candidate_values[key].get(name)
+            if baseline_value is None and candidate_value is None:
+                continue
+            case_metrics[name] = {
+                "baseline": _rounded_metric(baseline_value),
+                "candidate": _rounded_metric(candidate_value),
+                "delta": _rounded_metric(
+                    candidate_value - baseline_value
+                    if baseline_value is not None and candidate_value is not None
+                    else None
+                ),
+            }
+        case_summaries.append(
+            {
+                "case": key,
+                "baseline_status": ("success" if baseline_status[key] else "failure"),
+                "candidate_status": ("success" if candidate_status[key] else "failure"),
+                "metrics": case_metrics,
+            }
+        )
+
+    normalized_decline = _normalize_max_decline(max_decline)
+
+    def summarize(keys: Sequence[str]) -> dict[str, Any]:
+        return _summarize_group(
+            keys,
+            metric_names,
+            baseline_values,
+            candidate_values,
+            baseline_status,
+            candidate_status,
+            normalized_decline,
+            max_new_failures,
+        )
+
+    report = {
+        **summarize(common),
+        "baseline": file_summary(baseline, baseline_source),
+        "candidate": file_summary(candidate, candidate_source),
+        "identity": identity,
+        "excluded": {
+            "baseline_only": baseline_only,
+            "candidate_only": candidate_only,
+            "baseline_only_count": len(baseline_only),
+            "candidate_only_count": len(candidate_only),
+        },
+        "cases": case_summaries,
+        "thresholds": {
+            "max_decline": normalized_decline,
+            "max_new_failures": max_new_failures,
+        },
+    }
+    if slices_path is not None:
+        if identity != "case_id":
+            raise EvaluationComparisonError("slices require case_id in both runs")
+        groups = _load_slices(Path(slices_path), set(common))
+        report["slices"] = {}
+        for name, members in groups.items():
+            group = summarize(members)
+            report["slices"][name] = group
+            report["violations"].extend(
+                {**violation, "slice": name} for violation in group["violations"]
+            )
+        report["passed"] = not report["violations"]
+    return report
+
+
+def _load_slices(path: Path, paired: set[str]) -> dict[str, list[str]]:
+    def unique_names(items):
+        groups = {}
+        for name, members in items:
+            if name in groups:
+                raise EvaluationComparisonError(f"duplicate slice name {name!r}")
+            groups[name] = members
+        return groups
+
+    try:
+        groups = json.loads(
+            path.read_text(encoding="utf-8"), object_pairs_hook=unique_names
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise EvaluationComparisonError(
+            f"cannot read slices from {path}: {exc}"
+        ) from exc
+    if not isinstance(groups, dict) or not groups:
+        raise EvaluationComparisonError("slices must be a non-empty object")
+    for name, members in groups.items():
+        if not name.strip():
+            raise EvaluationComparisonError("slice name must not be blank")
+        if not isinstance(members, list) or not members:
+            raise EvaluationComparisonError(
+                f"slice {name!r} needs a non-empty list of case IDs"
+            )
+        seen = set()
+        for key in members:
+            if not isinstance(key, str) or not key.strip():
+                raise EvaluationComparisonError(
+                    f"slice {name!r} needs non-empty string case IDs"
+                )
+            if key in seen:
+                raise EvaluationComparisonError(
+                    f"slice {name!r}: duplicate case_id {key!r}"
+                )
+            if key not in paired:
+                raise EvaluationComparisonError(
+                    f"slice {name!r}: unpaired case_id {key!r}"
+                )
+            seen.add(key)
+    return groups
+
+
+def _summarize_group(
+    common: Sequence[str],
+    metric_names: set[str],
+    baseline_values: dict[str, dict[str, float]],
+    candidate_values: dict[str, dict[str, float]],
+    baseline_status: dict[str, bool],
+    candidate_status: dict[str, bool],
+    normalized_decline: dict[str, float],
+    max_new_failures: int | None,
+) -> dict[str, Any]:
     metric_stats: Dict[str, Dict[str, Any]] = {}
     for name in sorted(metric_names):
         pairs = [
@@ -374,33 +503,6 @@ def compare_eval_runs(
         name: len(keys) for name, keys in transitions.items() if name != "counts"
     }
 
-    case_summaries = []
-    for key in common:
-        case_metrics = {}
-        for name in sorted(metric_names):
-            baseline_value = baseline_values[key].get(name)
-            candidate_value = candidate_values[key].get(name)
-            if baseline_value is None and candidate_value is None:
-                continue
-            case_metrics[name] = {
-                "baseline": _rounded_metric(baseline_value),
-                "candidate": _rounded_metric(candidate_value),
-                "delta": _rounded_metric(
-                    candidate_value - baseline_value
-                    if baseline_value is not None and candidate_value is not None
-                    else None
-                ),
-            }
-        case_summaries.append(
-            {
-                "case": key,
-                "baseline_status": ("success" if baseline_status[key] else "failure"),
-                "candidate_status": ("success" if candidate_status[key] else "failure"),
-                "metrics": case_metrics,
-            }
-        )
-
-    normalized_decline = _normalize_max_decline(max_decline)
     violations = []
     for metric, allowed in normalized_decline.items():
         stats = metric_stats.get(metric)
@@ -459,23 +561,9 @@ def compare_eval_runs(
         stats["delta"] = _rounded_metric(stats["delta"])
 
     return {
-        "baseline": file_summary(baseline, baseline_source),
-        "candidate": file_summary(candidate, candidate_source),
-        "identity": identity,
         "paired_cases": len(common),
-        "excluded": {
-            "baseline_only": baseline_only,
-            "candidate_only": candidate_only,
-            "baseline_only_count": len(baseline_only),
-            "candidate_only_count": len(candidate_only),
-        },
         "metrics": metric_stats,
-        "cases": case_summaries,
         "transitions": transitions,
-        "thresholds": {
-            "max_decline": normalized_decline,
-            "max_new_failures": max_new_failures,
-        },
         "violations": violations,
         "passed": not violations,
     }
@@ -515,6 +603,11 @@ def compare_eval_runs_cli(argv: Sequence[str] | None = None) -> int:
         help="Report baseline-only and candidate-only cases instead of failing",
     )
     parser.add_argument(
+        "--slices",
+        metavar="FILE",
+        help="Apply thresholds to each named list of paired case IDs in a JSON object",
+    )
+    parser.add_argument(
         "--output",
         "-o",
         help="Also write the comparison JSON to a file separate from the inputs",
@@ -546,6 +639,7 @@ def compare_eval_runs_cli(argv: Sequence[str] | None = None) -> int:
             max_decline=max_decline,
             max_new_failures=args.max_new_failures,
             allow_case_mismatch=args.allow_case_mismatch,
+            slices_path=args.slices,
         )
     except EvaluationComparisonError as exc:
         print(f"Evaluation comparison failed: {exc}", file=sys.stderr)
@@ -556,7 +650,9 @@ def compare_eval_runs_cli(argv: Sequence[str] | None = None) -> int:
         output = Path(args.output)
         try:
             if output.exists() and any(
-                output.samefile(source) for source in (args.baseline, args.candidate)
+                output.samefile(source)
+                for source in (args.baseline, args.candidate, args.slices)
+                if source is not None
             ):
                 print(
                     "Evaluation comparison failed: output path points to an "

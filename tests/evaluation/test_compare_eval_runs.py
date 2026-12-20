@@ -86,6 +86,12 @@ def test_reordered_cases_are_paired_by_question(tmp_path, candidate_has_ids):
 
     summary = compare(tmp_path, baseline, candidate)
 
+    if candidate_has_ids:
+        slices = tmp_path / "groups.json"
+        slices.write_text('{"legacy":["First?"]}', encoding="utf-8")
+        with pytest.raises(module.EvaluationComparisonError, match="case_id in both"):
+            compare(tmp_path, baseline, candidate, slices_path=slices)
+
     assert summary["identity"] == "question"
     assert summary["paired_cases"] == 2
     recall = summary["metrics"]["context_recall"]
@@ -293,6 +299,7 @@ def test_disjoint_case_sets_are_rejected_even_when_mismatch_is_allowed(tmp_path)
         pytest.param(0.69, None, 1, id="threshold-violation"),
         pytest.param(None, None, 2, id="missing-input"),
         pytest.param(b"\xff\xfe not utf-8", None, 2, id="undecodable-input"),
+        pytest.param(0.8, "slices", 2, id="output-is-slices"),
         pytest.param(0.8, "baseline", 2, id="output-is-baseline"),
         pytest.param(0.8, "candidate-hardlink", 2, id="output-links-to-candidate"),
     ],
@@ -300,21 +307,30 @@ def test_disjoint_case_sets_are_rejected_even_when_mismatch_is_allowed(tmp_path)
 def test_cli_exit_code_and_summary(
     tmp_path, capsys, candidate_input, output_alias, expected_exit
 ):
-    baseline = write_run(tmp_path, "baseline", [record("A", context_recall=0.8)])
+    baseline = write_run(
+        tmp_path, "baseline", [record("A", case_id="a", context_recall=0.8)]
+    )
     candidate = tmp_path / "candidate.json"
     if isinstance(candidate_input, bytes):
         candidate.write_bytes(candidate_input)
     elif candidate_input is not None:
         candidate = write_run(
-            tmp_path, "candidate", [record("A", context_recall=candidate_input)]
+            tmp_path,
+            "candidate",
+            [record("A", case_id="a", context_recall=candidate_input)],
         )
     output = tmp_path / "comparison.json"
-    if output_alias == "baseline":
+    extra_args = []
+    if output_alias == "slices":
+        output.write_text('{"group":["a"]}', encoding="utf-8")
+        extra_args = ["--slices", str(output)]
+    elif output_alias == "baseline":
         output = baseline
     elif output_alias == "candidate-hardlink":
         output.hardlink_to(candidate)
 
     if output_alias is not None:
+        original_output = output.read_bytes()
         baseline_bytes = baseline.read_bytes()
         candidate_bytes = candidate.read_bytes()
 
@@ -326,6 +342,7 @@ def test_cli_exit_code_and_summary(
             "context_recall=0.1",
             "--output",
             str(output),
+            *extra_args,
         ]
     )
 
@@ -334,6 +351,7 @@ def test_cli_exit_code_and_summary(
     if output_alias is not None:
         assert "output path points to an evaluation input file" in captured.err
         assert captured.out == ""
+        assert output.read_bytes() == original_output
         assert baseline.read_bytes() == baseline_bytes
         assert candidate.read_bytes() == candidate_bytes
     elif expected_exit == 2:
@@ -344,3 +362,84 @@ def test_cli_exit_code_and_summary(
         written = json.loads(output.read_text(encoding="utf-8"))
         assert written["passed"] is False
         assert json.loads(captured.out) == written
+
+
+def test_slice_gates_catch_regressions_hidden_by_global_gains(tmp_path, capsys):
+    baseline = write_run(
+        tmp_path,
+        "before",
+        [
+            record("Repeated", case_id="a", context_recall=0.9),
+            record("Repeated", case_id="b", context_recall=0.1),
+            record("C", case_id="c"),
+            record("D", case_id="d", failed=True),
+        ],
+    )
+    candidate = write_run(
+        tmp_path,
+        "after",
+        [
+            record("D", case_id="d"),
+            record("C", case_id="c", failed=True),
+            record("Repeated", case_id="b", context_recall=0.8),
+            record("Repeated", case_id="a", context_recall=0.6),
+        ],
+    )
+    slices = tmp_path / "groups.json"
+    slices.write_text('{"multi-hop":["a","c"],"short":["a","b"]}', encoding="utf-8")
+    args = [
+        str(baseline),
+        str(candidate),
+        "--max-decline",
+        "context_recall=0.1",
+        "--max-new-failures",
+        "0",
+    ]
+    assert module.compare_eval_runs_cli(args) == 0
+    overall = json.loads(capsys.readouterr().out)
+    assert "slices" not in overall
+
+    assert module.compare_eval_runs_cli([*args, "--slices", str(slices)]) == 1
+    output = capsys.readouterr().out
+    assert "SECRET" not in output
+    report = json.loads(output)
+    assert report["metrics"] == overall["metrics"]
+    assert report["paired_cases"] == 4
+    assert report["slices"]["short"]["passed"] is True
+    group = report["slices"]["multi-hop"]
+    assert group["passed"] is False
+    assert group["paired_cases"] == 2
+    assert group["metrics"]["context_recall"]["paired_cases"] == 1
+    assert group["metrics"]["context_recall"]["delta"] == -0.3
+    assert group["transitions"]["success_to_failure"] == ["c"]
+    assert [(v["slice"], v["kind"]) for v in report["violations"]] == [
+        ("multi-hop", "metric_decline"),
+        ("multi-hop", "failure_increase"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ("{}", "non-empty object"),
+        ('{"x":[]}', "non-empty list"),
+        ('{"x":["a","a"]}', "duplicate case_id"),
+        ('{"x":["a"],"x":["b"]}', "duplicate slice"),
+        ('{"x":["b"]}', "unpaired"),
+        ('{"x":[null]}', "non-empty string"),
+        ('{" ":["a"]}', "slice name"),
+        ("{", "cannot read slices"),
+    ],
+)
+def test_invalid_slices_cannot_silently_weaken_gates(tmp_path, content, message):
+    path = tmp_path / "groups.json"
+    path.write_text(content, encoding="utf-8")
+    a = record("A", case_id="a")
+    with pytest.raises(module.EvaluationComparisonError, match=message):
+        compare(
+            tmp_path,
+            [a, record("B", case_id="b")],
+            [a],
+            allow_case_mismatch=True,
+            slices_path=path,
+        )
