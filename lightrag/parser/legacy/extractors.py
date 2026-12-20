@@ -639,11 +639,11 @@ _RTF_TOKEN = re.compile(
     re.S,
 )
 # Destinations that are not body text. A group opened with ``\*`` is skipped too
-# (RTF spec: a reader skips ignorable destinations it does not know), except a
-# text box's ``shptxt`` inside ``\*\shpinst``. Headers and footers repeat on
-# every page, index and TOC entries (``xe``, ``tc``) are not printed there, and
-# ``shprslt`` repeats a shape for readers that skip ``shpinst``. Footnotes and
-# field results (``fldrslt``) stay.
+# (RTF spec: a reader skips ignorable destinations it does not know), except the
+# Unicode alternative of an \upr pair and text boxes inside \*\shpinst.
+# Headers and footers repeat on every page. Index and TOC entries (``xe``, ``tc``) are
+# not printed there, and ``shprslt`` repeats a shape for readers that skip ``shpinst``.
+# Footnotes and field results (``fldrslt``) stay.
 _RTF_SKIPPED_DESTINATIONS = frozenset(
     "fonttbl colortbl stylesheet info pict object listtable listoverridetable "
     "revtbl filetbl themedata colorschememapping datastore latentstyles rsidtbl "
@@ -713,6 +713,7 @@ class _RtfGroup:
     dbch: bool = False  # a \dbch (double-byte) run is selected
     dbfont: int | None = None  # the \af font of that run
     deleted: bool = False  # \deleted marks a tracked deletion
+    upr_children: int | None = None  # only the \upr wrapper counts its children
     closer: str = ""  # separator to emit when this group closes
 
 
@@ -761,6 +762,9 @@ class _RtfReader:
             elif symbol == "*":
                 if not self.group.dest:  # an ignorable destination: skip it
                     self.group.dest, naming = "*", True
+                elif self.group.dest == "upr" and self.stack[-1].upr_children == 2:
+                    # Only the second direct child can name the Unicode version.
+                    naming = True
             elif symbol is not None:
                 self._take_symbol(symbol)
             else:
@@ -796,6 +800,8 @@ class _RtfReader:
     def _open_group(self) -> None:
         self._flush()
         group = self.group
+        if group.upr_children is not None:
+            group.upr_children += 1
         self.stack.append(group)
         self.group = _RtfGroup(
             group.dest, group.uc, group.font, group.dbch, group.dbfont, group.deleted
@@ -875,10 +881,16 @@ class _RtfReader:
             self.pos += max(n or 0, 0)
         # A destination word counts wherever it stands in its group: writers
         # put spaces, line breaks and stray characters before it.
+        if naming and group.dest == "upr":
+            # A different destination stays opaque, even if it contains \*\ud.
+            group.dest = "" if word == "ud" else "ignored"
+            return
         if naming and group.dest == "*":
             group.dest = "*" + word
         elif word in _RTF_SKIPPED_DESTINATIONS and not group.dest:
             group.dest = word
+            if word == "upr":
+                group.upr_children = 0
         elif group.deleted and not self.skip and word in ("footnote", "shptxt"):
             # A deleted note or text box can reset formatting inside its own flow.
             group.dest = word
@@ -965,8 +977,10 @@ def _extract_rtf(file_bytes: bytes) -> str:
     is read to the end of the file. Spec: RTF 1.9.1, "Unicode RTF" and "Font
     Table".
 
-    Best effort: it reads text, not layout. Not read, by design: the ``\\ud``
-    Unicode destination (the ``\\uN`` text beside it is), list numbering
+    For an ``\\upr`` pair, read only its second group (``\\*\\ud``). The ANSI
+    copy and malformed pairs without that destination stay skipped.
+
+    Best effort: it reads text, not layout. Not read, by design: list numbering
     definitions (the ``listtext`` a writer emits is), embedded object results,
     legacy drawing-object text (``\\do``) and a hyperlink's target (its shown
     text is). A missed control word drops only its formatting; extend the

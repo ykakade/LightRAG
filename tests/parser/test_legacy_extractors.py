@@ -1383,6 +1383,21 @@ _RTF_CASES = {
         rb"{\rtf1\deff1{\fonttbl{\f0 Times;}{\f1\fcharset134 SimSun;}}\'d5\'c5}",
         "张",
     ),
+    "upr_only_content": (
+        rb"{\rtf1{\upr{Tokyo}{\*\ud{\b \u26481?\u20140?}}}}",
+        "東京",
+    ),
+    "upr_nested_and_scoped": (
+        rb"{\rtf1\uc2 A{\upr{old}{\*\ud\u945ab{\upr{B}{\*\ud\uc0\u946}}"
+        rb"{\deleted obsolete}{\*\private hidden}}}\u947cdZ}",
+        "AαβγZ",
+    ),
+    "upr_only_direct_unicode_destination": (
+        rb"{\rtf1{\header{\upr{old}{\*\ud header}}}{\*\ud stray}"
+        rb"{\upr{\*\ud first}{\*\other wrong{\*\ud nested}}{\*\ud third}}"
+        rb"{\upr{old}{\*\ud visible}}}",
+        "visible",
+    ),
     # Either brace ends the fallback: X and Y are text, not fallback bytes.
     "brace_ends_unicode_fallback": (rb"{\rtf1 \u8364{X}{\u8364}Y}", "€X€Y"),
     "unbalanced_open": (rb"{\rtf1 {a {b", "a b"),
