@@ -432,15 +432,37 @@ async def test_upsert_then_delete_same_id_keeps_delete():
 
 
 @pytest.mark.asyncio
-async def test_delete_entity_relation_raises_on_server_failure():
-    """Server-side failure must bubble up — no log-and-swallow."""
-    embed = CountingEmbeddingFunc()
-    s = _make_storage(embed)
-    s._client.query.return_value = [{"id": "rel1"}, {"id": "rel2"}]
-    s._client.delete.side_effect = RuntimeError("milvus delete failed")
+@pytest.mark.parametrize("fail_at", [1, 2])
+async def test_delete_entity_relation_raises_on_server_failure(monkeypatch, fail_at):
+    """Keep pending rows until every batch succeeds, including on retry."""
+    monkeypatch.setenv("MILVUS_DELETE_MAX_RECORDS_PER_BATCH", "2")
+    s = _make_storage(CountingEmbeddingFunc())
+    await s.upsert(
+        {
+            "rel1": {"content": "X → A", "src_id": "X", "tgt_id": "A"},
+            "rel5": {"content": "B → X", "src_id": "B", "tgt_id": "X"},
+            "other": {"content": "A → B", "src_id": "A", "tgt_id": "B"},
+        }
+    )
+    remaining = [f"rel{i}" for i in range(1, 6)]
 
+    def delete(*, collection_name, pks):
+        assert collection_name == s.final_namespace
+        assert pks == remaining[:2]
+        if s._client.delete.call_count == fail_at:
+            raise RuntimeError("milvus delete failed")
+        del remaining[: len(pks)]
+
+    s._client.query.side_effect = lambda **kw: [{"id": pk} for pk in remaining]
+    s._client.delete.side_effect = delete
     with pytest.raises(RuntimeError, match="milvus delete failed"):
         await s.delete_entity_relation("X")
+
+    assert set(s._pending_vector_docs) == {"rel1", "rel5", "other"}
+    assert s._client.delete.call_count == fail_at
+    await s.delete_entity_relation("X")
+    assert not remaining
+    assert set(s._pending_vector_docs) == {"other"}
 
 
 @pytest.mark.asyncio
@@ -590,18 +612,18 @@ async def test_distinct_namespaces_get_independent_locks(patch_namespace_lock):
 
 
 @pytest.mark.asyncio
-async def test_mixed_upsert_and_delete_in_single_flush():
-    """A flush carrying both pending upserts and pending deletes (on disjoint
-    ids) must dispatch one server upsert and one server delete in a single
-    pass, then clear both buffers."""
+@pytest.mark.parametrize("limit, sizes", [(2, [2, 1]), (0, [3])])
+async def test_mixed_upsert_and_delete_in_single_flush(monkeypatch, limit, sizes):
+    """A mixed flush must send each delete once and clear both buffers."""
+    monkeypatch.setenv("MILVUS_DELETE_MAX_RECORDS_PER_BATCH", str(limit))
     embed = CountingEmbeddingFunc()
     s = _make_storage(embed)
 
     await s.upsert({"a": {"content": "alpha"}})
-    await s.delete(["b"])
+    await s.delete(["b", "c", "d"])
 
     assert set(s._pending_vector_docs.keys()) == {"a"}
-    assert s._pending_vector_deletes == {"b"}
+    assert s._pending_vector_deletes == {"b", "c", "d"}
 
     await s.index_done_callback()
 
@@ -609,8 +631,9 @@ async def test_mixed_upsert_and_delete_in_single_flush():
     upsert_kwargs = s._client.upsert.call_args.kwargs
     assert {row["id"] for row in upsert_kwargs["data"]} == {"a"}
 
-    s._client.delete.assert_called_once()
-    assert s._client.delete.call_args.kwargs["pks"] == ["b"]
+    batches = [call.kwargs["pks"] for call in s._client.delete.call_args_list]
+    assert [len(batch) for batch in batches] == sizes
+    assert sorted(pk for batch in batches for pk in batch) == ["b", "c", "d"]
 
     # Both buffers cleared after a successful flush.
     assert s._pending_vector_docs == {}

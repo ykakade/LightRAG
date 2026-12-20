@@ -5,7 +5,9 @@ import os
 import re
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 from typing import Any, Awaitable, Callable, Collection, final, Optional, Dict
 from dataclasses import dataclass, fields
 import numpy as np
@@ -3096,6 +3098,18 @@ class MilvusVectorDBStorage(BaseVectorStorage):
             self._pending_vector_docs.clear()
             self._pending_vector_deletes.clear()
 
+    def _iter_delete_batches(self, ids: Collection[str]) -> Iterator[list[str]]:
+        """Apply the same primary-key limit to buffered and relation deletes."""
+        if not ids:
+            return
+        limit = self._max_delete_records_per_batch
+        if limit <= 0 or len(ids) <= limit:
+            yield list(ids)
+            return
+        remaining = iter(ids)
+        while batch := list(islice(remaining, limit)):
+            yield batch
+
     async def _flush_pending_vector_ops(self) -> None:
         """Flush buffered vector upserts and deletes to Milvus.
 
@@ -3195,21 +3209,12 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                                 collection_name=self.final_namespace,
                                 data=records_batch,
                             )
-                    if pending_deletes:
-                        # Chunk deletes by record count; pks are short strings so a
-                        # count cap is enough to stay under the gRPC message limit.
-                        delete_ids = list(pending_deletes)
-                        delete_chunk = (
-                            self._max_delete_records_per_batch
-                            if self._max_delete_records_per_batch > 0
-                            else len(delete_ids)
+                    for batch in self._iter_delete_batches(pending_deletes):
+                        await run_in_milvus_executor(
+                            self._client.delete,
+                            collection_name=self.final_namespace,
+                            pks=batch,
                         )
-                        for i in range(0, len(delete_ids), delete_chunk):
-                            await run_in_milvus_executor(
-                                self._client.delete,
-                                collection_name=self.final_namespace,
-                                pks=delete_ids[i : i + delete_chunk],
-                            )
                 except Exception as e:
                     logger.error(
                         f"[{self.workspace}] Error flushing vector ops "
@@ -3354,9 +3359,12 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                 and the submission is uninterruptible, so no one else can
                 touch the dict while this runs.
                 """
-                self._client.delete(
-                    collection_name=self.final_namespace, pks=relation_ids
-                )
+                # Keep the entire loop in this submission so cancellation
+                # cannot strand a partially deleted set between batches.
+                # If a later RPC fails, leave the buffer intact. A retry's
+                # Strong query picks up the remaining persisted rows.
+                for batch in self._iter_delete_batches(relation_ids):
+                    self._client.delete(collection_name=self.final_namespace, pks=batch)
                 # Server-side delete succeeded — safe to prune the pending
                 # buffer so subsequent flushes don't re-upsert the deleted
                 # relations.

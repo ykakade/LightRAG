@@ -211,7 +211,16 @@ async def test_delete_entity_relation_without_client_does_not_touch_executor():
 
 
 @pytest.mark.asyncio
-async def test_cancelling_delete_entity_relation_defers_until_delete_completes_then_prunes():
+@pytest.mark.parametrize(
+    "batch_size, expected",
+    [
+        (1, [["rel-1"], ["rel-2"]]),
+        (0, [["rel-1", "rel-2"]]),
+    ],
+)
+async def test_cancelling_delete_entity_relation_defers_until_delete_completes_then_prunes(
+    monkeypatch, batch_size, expected
+):
     """run_in_milvus_executor only cancels the awaiting future -- an in-flight
     Milvus delete keeps running in the background thread. A bare cancel here
     would release _flush_lock and return to the caller while that delete (and
@@ -219,6 +228,7 @@ async def test_cancelling_delete_entity_relation_defers_until_delete_completes_t
     concurrent flush reinsert a relation the server already deleted.
     Cancellation must instead be deferred until the delete, and the prune
     that follows it, have actually finished."""
+    monkeypatch.setenv("MILVUS_DELETE_MAX_RECORDS_PER_BATCH", str(batch_size))
     call_started = threading.Event()
     release_call = threading.Event()
 
@@ -228,7 +238,7 @@ async def test_cancelling_delete_entity_relation_defers_until_delete_completes_t
         return {"delete_count": 1}
 
     s = _make_storage(MockEmbeddingFunc())
-    s._client.query = MagicMock(return_value=[{"id": "rel-1"}])
+    s._client.query = MagicMock(return_value=[{"id": "rel-1"}, {"id": "rel-2"}])
     s._client.delete = MagicMock(side_effect=fake_delete)
     s._pending_vector_docs = {
         "rel-1": type("P", (), {"source": {"src_id": "entity-1", "tgt_id": "other"}})()
@@ -250,7 +260,7 @@ async def test_cancelling_delete_entity_relation_defers_until_delete_completes_t
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    s._client.delete.assert_called_once()
+    assert [call.kwargs["pks"] for call in s._client.delete.call_args_list] == expected
     # The delete actually landed, so the buffer must reflect that outcome --
     # not the stale "still pending" state a bare cancel would leave, which
     # would let a later flush reinsert the relation the server just deleted.
