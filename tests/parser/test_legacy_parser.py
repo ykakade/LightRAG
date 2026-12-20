@@ -146,3 +146,30 @@ async def test_legacy_parse_passes_pdf_password_from_env(
         "file_path": _ctx(rag, source).file_path,
     }
     assert result.content == "decrypted text"
+
+
+async def test_geojson_persists_searchable_text_and_archives(tmp_path, archived):
+    source = tmp_path / "locations.GEOJSON"
+    source.write_text('{"type":"Point","coordinates":[-83,42]}', encoding="utf-8-sig")
+    rag = _FakeRag()
+    result = await LegacyParser().parse(_ctx(rag, source))
+    assert result.content == "Point: longitude -83, latitude 42"
+    assert rag.persisted[0][1]["content"] == result.content
+    assert archived == [str(source)]
+
+
+async def test_geojson_bad_second_feature_does_not_persist_or_archive(
+    tmp_path, archived
+):
+    source = tmp_path / "stations.geojson"
+    source.write_text(
+        '{"type":"FeatureCollection","features":['
+        '{"type":"Feature","geometry":null,"properties":{"name":"Station A"}},'
+        '{"type":"Feature","geometry":{"type":"Point","coordinates":[1]},"properties":null}]}',
+        encoding="utf-8",
+    )
+    rag = _FakeRag()
+    with pytest.raises(LegacyExtractionError, match="feature 2"):
+        await LegacyParser().parse(_ctx(rag, source))
+    assert not rag.persisted
+    assert not archived

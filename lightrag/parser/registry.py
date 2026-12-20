@@ -190,6 +190,7 @@ _LEGACY_SUFFIXES = frozenset(
         "htm",
         "csv",
         "json",
+        "geojson",
         "xml",
         "yaml",
         "yml",

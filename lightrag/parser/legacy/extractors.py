@@ -1,6 +1,6 @@
 """Legacy text extractors (moved from the API layer).
 
-``extract_text`` dispatches on file suffix: office/pdf/notebook formats use the
+``extract_text`` dispatches on file suffix: office/pdf/notebook/GeoJSON formats use the
 dedicated ``_extract_*`` helpers; everything else is decoded as text (UTF-8,
 or UTF-16 / UTF-32 with a byte order mark; see
 :mod:`lightrag.parser.text_decoding`) with the same validation (empty /
@@ -1087,6 +1087,15 @@ def _extract_ipynb(file_bytes: bytes) -> str:
     return "\n\n".join(parts)
 
 
+def _extract_geojson(file_bytes: bytes) -> str:
+    from lightrag.parser.legacy.geojson import extract_geojson
+
+    try:
+        return extract_geojson(file_bytes)
+    except (ValueError, RecursionError) as exc:
+        raise LegacyExtractionError(f"Invalid GeoJSON: {exc}") from exc
+
+
 # Suffixes (without dot) routed to a dedicated extractor instead of the
 # plain-text decoder.
 _BINARY_EXTRACTORS = {
@@ -1096,6 +1105,7 @@ _BINARY_EXTRACTORS = {
     "xlsx": _extract_xlsx,
     "rtf": _extract_rtf,
     "ipynb": _extract_ipynb,
+    "geojson": _extract_geojson,
 }
 
 # OPC/OOXML formats — all ZIP archives, all parsed locally by a library that
