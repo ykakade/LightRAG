@@ -41,7 +41,13 @@ files per `(workspace, namespace)`:
 * `working_dir/[workspace/]faiss_index_<namespace>.index` — the Faiss index,
   binary, written by `faiss.write_index`.
 * `…<namespace>.index.meta.json` — `_id_to_meta` as JSON, **without** the
-  `__vector__` field; vectors are reconstructed from the index on load.
+  `__vector__` field; the native index owns the resident vectors. Reload
+  and metadata reads leave them there. `get_vectors_by_ids` reconstructs
+  the requested rows after resolving duplicates and replay state. The
+  synchronous `client_storage` debug snapshot materializes every vector
+  as a Python list in a shallow copy of each row. Rebuilds copy surviving
+  vectors in contiguous runs of at most 1,024 rows into a replacement
+  index before swapping the index and metadata together.
 
 Cosine similarity is obtained by storing L2-normalized vectors in an
 `IndexFlatIP` (inner-product search over normalized vectors is cosine).

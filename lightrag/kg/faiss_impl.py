@@ -42,6 +42,8 @@ from .write_seq import WRITE_SEQ_FIELD, next_write_seq, row_is_strictly_newer
 # You must manually install faiss-cpu or faiss-gpu before using FAISS vector db
 import faiss  # type: ignore
 
+_REBUILD_BATCH_SIZE = 1024
+
 
 @dataclass
 class _PendingFaissDoc:
@@ -55,8 +57,7 @@ class _PendingFaissDoc:
     ``get_vectors_by_ids`` embedding; once set it is always an
     **already-L2-normalized float32 1D ndarray**, so the next flush can
     ``vstack`` and ``index.add`` without re-normalizing.
-    ``__vector__`` is materialized into the metadata dict only at flush time,
-    right before ``self._index.add``.
+    Only the native index retains the vector once the redo log clears.
     """
 
     record: dict[str, Any]
@@ -634,19 +635,20 @@ class FaissVectorDBStorage(BaseVectorStorage):
         read-your-writes paths (``get_by_id`` / ``get_by_ids`` /
         ``get_vectors_by_ids``) to observe pending data before a flush.
 
-        The outer list is a fresh shallow copy taken at access time, but
-        each element is still a **live reference** into
-        ``self._id_to_meta``; callers must not mutate them and must not
-        retain them across operations that may rebuild the index
-        (``upsert`` flush, ``delete``, ``_remove_faiss_ids_locked``,
-        ``_get_index`` reload), since a rebuild swaps ``self._index`` and
-        replaces ``self._id_to_meta`` with a new dict.
+        Each row is a shallow metadata copy with a freshly reconstructed
+        vector. Requesting this debug snapshot materializes the full index
+        as Python lists. Use ``get_vectors_by_ids`` for a subset.
 
         This property is **synchronous and does not call** ``_get_index``,
         so in a reader process it can return data older than the latest
         committed snapshot until some other method triggers a reload.
         """
-        return {"data": list(self._id_to_meta.values())}
+        return {
+            "data": [
+                {**meta, "__vector__": self._index.reconstruct(fid).tolist()}
+                for fid, meta in self._id_to_meta.items()
+            ]
+        }
 
     async def is_empty(self) -> bool:
         """Whether this container holds no vectors. See ``BaseVectorStorage``.
@@ -826,12 +828,12 @@ class FaissVectorDBStorage(BaseVectorStorage):
     # Internal helper methods
     # --------------------------------------------------------------------------------
 
-    def _resolve_resident_rows(
+    def _resolve_resident_fids(
         self,
         custom_ids: set[str],
         logged: dict[str, set[str]] | None = None,
-    ) -> dict[str, dict[str, Any]]:
-        """Resolve the materialized row each requested id reads as.
+    ) -> dict[str, int]:
+        """Resolve the winning index position for each requested id.
 
         Find-all rather than first-match, in **one** scan of
         ``self._id_to_meta`` for the whole requested set. A legacy /
@@ -851,8 +853,8 @@ class FaissVectorDBStorage(BaseVectorStorage):
         """
         if not custom_ids:
             return {}
-        resolved: dict[str, dict[str, Any]] = {}
-        for meta in self._id_to_meta.values():
+        resolved: dict[str, int] = {}
+        for fid, meta in self._id_to_meta.items():
             doc_id = meta.get("__id__")
             if doc_id not in custom_ids:
                 continue
@@ -861,17 +863,20 @@ class FaissVectorDBStorage(BaseVectorStorage):
             ):
                 continue
             current = resolved.get(doc_id)
-            if current is None or row_is_strictly_newer(meta, current):
-                resolved[doc_id] = meta
+            if current is None or row_is_strictly_newer(
+                meta, self._id_to_meta[current]
+            ):
+                resolved[doc_id] = fid
         return resolved
 
     def _resolve_resident_row(
         self, custom_id: str, logged: set[str] | None = None
     ) -> dict[str, Any] | None:
-        """Single-id form of :py:meth:`_resolve_resident_rows`."""
-        return self._resolve_resident_rows(
+        """Single-id form of :py:meth:`_resolve_resident_fids`."""
+        fid = self._resolve_resident_fids(
             {custom_id}, {custom_id: logged} if logged is not None else None
         ).get(custom_id)
+        return self._id_to_meta[fid] if fid is not None else None
 
     def _find_faiss_ids_by_custom_id(self, custom_id: str) -> list[int]:
         """Return **every** Faiss internal ID whose metadata's ``__id__`` matches.
@@ -883,7 +888,7 @@ class FaissVectorDBStorage(BaseVectorStorage):
         ``delete`` touching only the first match would leave stale duplicates
         behind, and a read *comparing* only the first would disagree with what
         the flush then does. Used by ``_flush_pending_locked``, ``delete``, and
-        the read paths' ``_resolve_resident_rows``; there is deliberately no
+        the read paths' ``_resolve_resident_fids``; there is deliberately no
         first-match variant left.
         """
         return [
@@ -893,7 +898,7 @@ class FaissVectorDBStorage(BaseVectorStorage):
         ]
 
     def _rebuild_index_locked(
-        self, drop_fids, add_records: list[dict[str, Any]] = ()
+        self, drop_fids, add_records: tuple[_PendingFaissDoc, ...] = ()
     ) -> None:
         """Rebuild the index without ``drop_fids`` and with ``add_records``.
 
@@ -916,7 +921,7 @@ class FaissVectorDBStorage(BaseVectorStorage):
         So the replacement is assembled locally and swapped in only once its
         ``add`` has succeeded: either the whole change lands or nothing does,
         leaving both structures exactly as they were for the caller's retry
-        or reload. ``add_records`` must already carry ``__vector__``.
+        or reload. ``add_records`` must already be embedded.
 
         Callers that mutate via this helper are responsible for setting
         ``self._index_dirty = True`` themselves (skipped here so a no-op
@@ -926,35 +931,32 @@ class FaissVectorDBStorage(BaseVectorStorage):
             return
 
         drop_set = set(drop_fids)
-        vectors: list[list[float]] = []
+        new_index = faiss.IndexFlatIP(self._dim)
         new_id_to_meta: dict[int, dict[str, Any]] = {}
 
-        for old_fid, vec_meta in self._id_to_meta.items():
-            if old_fid in drop_set:
+        # Copy contiguous runs in metadata order. Cap scratch space even
+        # when a single deletion leaves millions of adjacent survivors.
+        start = None
+        count = 0
+        for fid, meta in self._id_to_meta.items():
+            if fid in drop_set:
                 continue
-            if "__vector__" in vec_meta:
-                vec = vec_meta["__vector__"]
-            elif old_fid < self._index.ntotal:
-                vec = self._index.reconstruct(old_fid).tolist()
-                vec_meta["__vector__"] = vec
-            else:
-                logger.warning(
-                    f"[{self.workspace}] Skipping fid={old_fid} during rebuild: "
-                    f"no vector and fid exceeds index size ({self._index.ntotal})"
-                )
-                continue
-            new_id_to_meta[len(vectors)] = vec_meta
-            vectors.append(vec)
+            if start is not None and (
+                fid != start + count or count == _REBUILD_BATCH_SIZE
+            ):
+                new_index.add(self._index.reconstruct_n(start, count))
+                count = 0
+            if not count:
+                start = fid
+            count += 1
+            new_id_to_meta[len(new_id_to_meta)] = meta
+        if count:
+            new_index.add(self._index.reconstruct_n(start, count))
 
-        # Appended after the survivors, which is where a plain index.add
-        # would have put them — so fid ordering is unchanged.
-        for record in add_records:
-            new_id_to_meta[len(vectors)] = record
-            vectors.append(record["__vector__"])
-
-        new_index = faiss.IndexFlatIP(self._dim)
-        if vectors:
-            new_index.add(np.array(vectors, dtype=np.float32))
+        if add_records:
+            new_index.add(np.vstack([doc.vector for doc in add_records]))
+            for doc in add_records:
+                new_id_to_meta[len(new_id_to_meta)] = doc.record
         self._index = new_index
         self._id_to_meta = new_id_to_meta
 
@@ -977,12 +979,8 @@ class FaissVectorDBStorage(BaseVectorStorage):
         a reload cannot hit a newer row another writer published under the
         same (content-hash) id. The digest covers the stored metadata record
         — id, timestamp, ``__write_seq__``, every meta field — **excluding**
-        ``__vector__``:
-        ``_save_faiss_index`` strips the vector from ``.meta.json`` and
-        ``_load_faiss_index`` / ``_remove_faiss_ids_locked`` re-attach it
-        lazily (``index.reconstruct``), so its presence on a row is not
-        stable across a save/reload round-trip and including it would make
-        the same row stop matching its own log entry. Everything else
+        ``__vector__``, which older metadata may include but the on-disk
+        metadata format omits. Everything else
         round-trips through ``json.dump``/``json.load`` unchanged; sorted
         keys make key order irrelevant and ``default=str`` keeps the dump
         total. The vector adds no identity anyway — it is a deterministic
@@ -1112,7 +1110,7 @@ class FaissVectorDBStorage(BaseVectorStorage):
         # ours is left alone even when both landed inside the same second.
         if self._unsaved_upserts:
             drop_fids: list[int] = []
-            replay_records: list[dict[str, Any]] = []
+            replay_records: list[_PendingFaissDoc] = []
             superseded: list[str] = []
             for doc_id, pdoc in self._unsaved_upserts.items():
                 if doc_id in self._pending_upserts:
@@ -1135,9 +1133,7 @@ class FaissVectorDBStorage(BaseVectorStorage):
                 # Replace whatever rows the id has now (find-all, same as
                 # the pending materialization below) with our logged row.
                 drop_fids.extend(fids)
-                record = pdoc.record
-                record["__vector__"] = pdoc.vector.tolist()
-                replay_records.append(record)
+                replay_records.append(pdoc)
             # Evicted after the loop, never inside it (mutating the dict
             # under iteration raises). A superseded entry must leave the log
             # rather than linger: it would be rescanned by every later flush
@@ -1146,7 +1142,7 @@ class FaissVectorDBStorage(BaseVectorStorage):
             for doc_id in superseded:
                 del self._unsaved_upserts[doc_id]
             if replay_records:
-                self._rebuild_index_locked(drop_fids, replay_records)
+                self._rebuild_index_locked(drop_fids, tuple(replay_records))
                 self._index_dirty = True
                 logger.info(
                     f"[{self.workspace}] {self.namespace} flush: replayed "
@@ -1194,14 +1190,7 @@ class FaissVectorDBStorage(BaseVectorStorage):
         for doc_id, _ in pending_items:
             existing_fids.extend(self._find_faiss_ids_by_custom_id(doc_id))
 
-        matrix = np.vstack([pdoc.vector for _, pdoc in pending_items]).astype(
-            np.float32
-        )
-        records = []
-        for i, (_, pdoc) in enumerate(pending_items):
-            pdoc.record["__vector__"] = matrix[i].tolist()
-            records.append(pdoc.record)
-
+        records = tuple(pdoc for _, pdoc in pending_items)
         if existing_fids:
             # An overwrite: drop the rows those ids had and write the ones
             # they have now, in a single rebuild. Splitting it into an add
@@ -1216,9 +1205,9 @@ class FaissVectorDBStorage(BaseVectorStorage):
             # half-applied overwrite behind — and it avoids an O(rows)
             # rebuild on the path that does not need one.
             start_idx = self._index.ntotal
-            self._index.add(matrix)
-            for i, record in enumerate(records):
-                self._id_to_meta[start_idx + i] = record
+            self._index.add(np.vstack([doc.vector for doc in records]))
+            for i, doc in enumerate(records):
+                self._id_to_meta[start_idx + i] = doc.record
 
         self._index_dirty = True
 
@@ -1296,7 +1285,7 @@ class FaissVectorDBStorage(BaseVectorStorage):
         by then, so raising would tell the caller the vectors were never written.
         """
         # Save metadata dict to JSON, excluding __vector__ since vectors are
-        # already stored in the Faiss index file and can be reconstructed on load.
+        # already stored in the Faiss index file and can be reconstructed on demand.
         serializable_dict = {}
         for fid, meta in self._id_to_meta.items():
             filtered_meta = {k: v for k, v in meta.items() if k != "__vector__"}
@@ -1556,10 +1545,6 @@ class FaissVectorDBStorage(BaseVectorStorage):
             # Load the Faiss index
             self._index = faiss.read_index(self._faiss_index_file)
 
-            # Load metadata. Everything from here on reads the metadata --
-            # its bytes, then its shape -- except the `reconstruct` calls in
-            # the row loop, which are the index's and which faiss reports as
-            # `RuntimeError` (attributed below).
             reading = self._meta_file
             with open(self._meta_file, "r", encoding="utf-8") as f:
                 stored_dict = json.load(f)
@@ -1607,18 +1592,17 @@ class FaissVectorDBStorage(BaseVectorStorage):
                 and declared_model_name(self.embedding_func) is not None
             )
 
-            # Convert string keys back to int and reconstruct vectors from index
+            # Keep only metadata here. The index owns the resident vectors.
             self._id_to_meta = {}
             for fid_str, meta in stored_dict.items():
                 fid = int(fid_str)
-                if fid >= self._index.ntotal:
+                if not 0 <= fid < self._index.ntotal:
                     logger.warning(
                         f"[{self.workspace}] Skipping metadata row fid={fid}: "
-                        f"exceeds index size ({self._index.ntotal})"
+                        f"outside index size ({self._index.ntotal})"
                     )
                     continue
-                if "__vector__" not in meta:
-                    meta["__vector__"] = self._index.reconstruct(fid).tolist()
+                meta.pop("__vector__", None)
                 self._id_to_meta[fid] = meta
 
             # Cross-file skew detection (index > meta direction): a crash
@@ -1981,9 +1965,10 @@ class FaissVectorDBStorage(BaseVectorStorage):
             # One scan for the whole batch; ids with a redo entry are never in
             # ``logged`` (a removal evicts the entry), so both rules can be
             # resolved in the same pass.
-            resolved = self._resolve_resident_rows(set(remaining), logged)
+            resolved = self._resolve_resident_fids(set(remaining), logged)
             for cid in remaining:
-                metadata = resolved.get(cid)
+                fid = resolved.get(cid)
+                metadata = self._id_to_meta[fid] if fid is not None else None
                 redo = redo_docs.get(cid)
                 if redo is not None:
                     if self._resident_supersedes_redo(metadata, redo.record):
@@ -2126,23 +2111,17 @@ class FaissVectorDBStorage(BaseVectorStorage):
             # One scan for the whole batch. A row an unsaved delete removed is
             # already filtered out here — it is the version the replay takes
             # out, so it reads as absent.
-            resolved = self._resolve_resident_rows(set(remaining), logged)
-            for cid in remaining:
-                metadata = resolved.get(cid)
+            resolved = self._resolve_resident_fids(set(remaining), logged)
+            for cid in dict.fromkeys(remaining):
+                fid = resolved.get(cid)
+                metadata = self._id_to_meta[fid] if fid is not None else None
                 redo = redo_docs.get(cid)
-                if redo is not None:
-                    if (
-                        self._resident_supersedes_redo(metadata, redo.record)
-                        and "__vector__" in metadata
-                    ):
-                        vectors_dict[cid] = metadata["__vector__"]
-                    else:
-                        vectors_dict[cid] = redo.vector.astype(np.float32).tolist()
-                    continue
-                if metadata is None:
-                    continue
-                if "__vector__" in metadata:
-                    vectors_dict[cid] = metadata["__vector__"]
+                if redo is not None and not self._resident_supersedes_redo(
+                    metadata, redo.record
+                ):
+                    vectors_dict[cid] = redo.vector.tolist()
+                elif fid is not None:
+                    vectors_dict[cid] = self._index.reconstruct(fid).tolist()
 
         return vectors_dict
 

@@ -515,6 +515,7 @@ async def test_reload_warns_on_index_meta_skew(tmp_path, caplog):
     assert len(meta) == 2
     dropped_key = next(iter(meta))
     del meta[dropped_key]
+    meta["1"]["__vector__"] = [999.0] * DIM  # stale legacy copy
     with open(writer._meta_file, "w", encoding="utf-8") as f:
         json.dump(meta, f)
 
@@ -528,6 +529,10 @@ async def test_reload_warns_on_index_meta_skew(tmp_path, caplog):
     # this is the "known risk, not auto-repaired" state.
     assert reader._index.ntotal == 2
     assert len(reader._id_to_meta) == 1
+    assert "__vector__" not in reader._id_to_meta[1]
+    assert await reader.get_vectors_by_ids(["id1", "id2"]) == {
+        "id2": writer._index.reconstruct(1).tolist()
+    }
     skew_messages = [
         rec.message
         for rec in caplog.records
@@ -1790,3 +1795,50 @@ async def test_a_broken_sink_cannot_turn_a_landed_save_into_a_failure(
     assert os.path.exists(storage._meta_file)
     assert "idA" in storage._unsaved_upserts
     _assert_consistent(storage)
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_vectors_stay_native_across_flush_reload_and_compaction(tmp_path):
+    async def embed(texts, **kwargs):
+        return np.eye(DIM, dtype=np.float32)[[int(t) for t in texts]]
+
+    storage = _make_storage(tmp_path, embed)
+    await storage.initialize()
+    await storage.upsert({str(i): {"content": str(i)} for i in range(5)})
+    await storage.index_done_callback()
+    assert all("__vector__" not in row for row in storage._id_to_meta.values())
+
+    with patch.object(faiss.IndexFlatIP, "reconstruct") as read:
+        reader = _make_storage(tmp_path, embed)
+        await reader.initialize()
+        assert (await reader.get_by_id("3"))["content"] == "3"
+        assert await reader.get_vectors_by_ids(["missing"]) == {}
+        read.assert_not_called()
+    with patch.object(
+        reader._index, "reconstruct", wraps=reader._index.reconstruct
+    ) as read:
+        assert set(await reader.get_vectors_by_ids(["3", "3", "missing"])) == {"3"}
+        read.assert_called_once_with(3)
+
+    await reader.delete(["1"])
+    await reader.upsert({"2": {"content": "6"}})
+    # Force a split inside the contiguous run after the deleted row.
+    with (
+        patch("lightrag.kg.faiss_impl._REBUILD_BATCH_SIZE", 2),
+        patch.object(
+            reader._index, "reconstruct_n", wraps=reader._index.reconstruct_n
+        ) as copy,
+    ):
+        await reader.index_done_callback()
+        assert [call.args for call in copy.call_args_list] == [(0, 1), (2, 2), (4, 1)]
+    basis = np.eye(DIM, dtype=np.float32).tolist()
+    expected = {"0": basis[0], "2": basis[6], "3": basis[3], "4": basis[4]}
+    vectors = await reader.get_vectors_by_ids(["4", "1", "2", "0", "3"])
+    assert vectors == expected
+    vectors["4"][0] = 99
+    assert await reader.get_vectors_by_ids(["4"]) == {"4": basis[4]}
+    assert all("__vector__" not in row for row in reader._id_to_meta.values())
+    snapshot = reader.client_storage["data"]
+    assert {r["__id__"]: r["__vector__"] for r in snapshot} == expected
+    assert all("__vector__" not in row for row in reader._id_to_meta.values())
