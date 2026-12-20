@@ -365,7 +365,7 @@ def _index_questions(batch: dict, field: str) -> dict[str, dict]:
     return questions
 
 
-def _read_trace(response: dict) -> tuple[str, dict[str, set[str]]]:
+def _read_trace(response: dict) -> tuple[str, dict[str, list[str]]]:
     """Read an opted-in /query/data response without treating missing data as a miss."""
     metadata = response.get("metadata")
     if not isinstance(metadata, dict):
@@ -381,17 +381,18 @@ def _read_trace(response: dict) -> tuple[str, dict[str, set[str]]]:
     if stages.keys() - _STAGES[1:]:
         return "invalid_trace", {}
     observed = {}
+    previous = None
     if "retrieved" in diag:
         hits = diag["retrieved"]
         if not isinstance(hits, list) or not all(
             isinstance(hit, dict) and _valid_id(hit.get("chunk_id")) for hit in hits
         ):
             return "invalid_trace", {}
-        observed["retrieved"] = {hit["chunk_id"] for hit in hits}
+        observed["retrieved"] = [hit["chunk_id"] for hit in hits]
+        previous = set(observed["retrieved"])
         if not stages and not hits:
             return "no_hits", observed
 
-    previous = observed.get("retrieved")
     for stage in _STAGES[1:]:
         if stage not in stages:
             continue
@@ -409,7 +410,7 @@ def _read_trace(response: dict) -> tuple[str, dict[str, set[str]]]:
             and current != previous
         ):
             return "invalid_trace", {}
-        observed[stage] = current
+        observed[stage] = ids
         previous = current
 
     if not observed:
@@ -424,7 +425,7 @@ def _read_trace(response: dict) -> tuple[str, dict[str, set[str]]]:
 def _attribute_losses(
     question_id: str,
     labels: list[str],
-    observed: dict[str, set[str]],
+    observed: dict[str, list[str]],
     stages: dict[str, dict],
 ) -> dict[str, str]:
     """Count first losses among known entrants and return outcomes by chunk ID."""
@@ -437,7 +438,8 @@ def _attribute_losses(
         observed.keys() == {"retrieved", "final_context"}
         and not observed["final_context"]
     )
-    for index, (name, ids) in enumerate(observed.items()):
+    for index, (name, ranked) in enumerate(observed.items()):
+        ids = set(ranked)
         stats = stages[name]
         stats["observed_questions"] += 1
         if index == 0 and (name != "retrieved" or prompt_only):
@@ -457,12 +459,79 @@ def _attribute_losses(
     return evidence
 
 
-def diagnose_evidence(dataset: dict, traces: dict) -> dict[str, Any]:
+def _score_rankings(
+    case: dict, labels: list[str], observed: dict[str, list[str]], k: int
+) -> dict[str, float]:
+    """Score validated stage lists in capture order, with a common ideal ranking."""
+    grades = dict.fromkeys(labels, 1)
+    overrides = case.get("chunk_relevance", {})
+    if not isinstance(overrides, dict) or any(
+        cid not in grades or type(grade) is not int or not 1 <= grade <= 3
+        for cid, grade in overrides.items()
+    ):
+        raise ValueError(
+            f"{case['question_id']}: chunk_relevance must map expected chunk IDs to integers from 1 to 3"
+        )
+    if not grades or not observed:
+        return {}
+    grades.update(overrides)
+
+    def dcg(values: list[int]) -> float:
+        return sum(
+            (2**grade - 1) / math.log2(rank + 1)
+            for rank, grade in enumerate(values[:k], 1)
+        )
+
+    ideal = dcg(sorted(grades.values(), reverse=True))
+    # The initial retrieved hits can come from independent search channels.
+    # Only subsequent stages represent a single ordered list.
+    scores = {}
+    for name, ids in observed.items():
+        if name == "retrieved":
+            continue
+        # Repeats consume a position but earn no additional credit.
+        remaining = grades.copy()
+        scores[name] = dcg([remaining.pop(cid, 0) for cid in ids[:k]]) / ideal
+    return scores
+
+
+def _ranking_summary(results: dict, k: int) -> dict:
+    rankings = [row["ndcg"] for row in results.values()]
+    stages = {}
+    for name in _STAGES[1:]:
+        scores = [row[name] for row in rankings if name in row]
+        stages[name] = {
+            "questions": len(scores),
+            "mean_ndcg": math.fsum(scores) / len(scores) if scores else None,
+        }
+    deltas = [
+        row["after_rerank_top_n"] - row["merged"]
+        for row in rankings
+        if "merged" in row and "after_rerank_top_n" in row
+    ]
+    return {
+        "k": k,
+        "stages": stages,
+        "rerank": {
+            "questions": len(deltas),
+            "mean_delta": math.fsum(deltas) / len(deltas) if deltas else None,
+            "improved": sum(delta > 0 for delta in deltas),
+            "unchanged": sum(delta == 0 for delta in deltas),
+            "regressed": sum(delta < 0 for delta in deltas),
+        },
+    }
+
+
+def diagnose_evidence(
+    dataset: dict, traces: dict, *, ndcg_at: int | None = None
+) -> dict[str, Any]:
     """Match labeled chunks against a single saved run from the same index.
 
     Count each (question, chunk) once. Only final_context confirms retention.
     Coverage counts questions with a known outcome for every labeled chunk.
     """
+    if ndcg_at is not None and ndcg_at <= 0:
+        raise ValueError("--ndcg-at must be positive")
     for batch in (dataset, traces):
         if not isinstance(batch, dict) or not _valid_id(batch.get("snapshot_id")):
             raise ValueError("expected a snapshot_id in each file")
@@ -499,6 +568,8 @@ def diagnose_evidence(dataset: dict, traces: dict) -> dict[str, Any]:
             "observed_stages": list(observed),
             "evidence": evidence,
         }
+        if ndcg_at is not None:
+            results[key]["ndcg"] = _score_rankings(case, labels, observed, ndcg_at)
         if evidence:
             labeled += 1
             totals.update(evidence.values())
@@ -509,7 +580,7 @@ def diagnose_evidence(dataset: dict, traces: dict) -> dict[str, Any]:
             stats["lost"] / stats["entered"] if stats["entered"] else None
         )
         stats["coverage"] = stats["observed_questions"] / labeled if labeled else None
-    return {
+    report = {
         "snapshot_id": dataset["snapshot_id"],
         "questions": len(cases),
         "labeled_questions": labeled,
@@ -523,6 +594,9 @@ def diagnose_evidence(dataset: dict, traces: dict) -> dict[str, Any]:
         "stages": stages,
         "results": results,
     }
+    if ndcg_at is not None:
+        report["ranking"] = _ranking_summary(results, ndcg_at)
+    return report
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -536,6 +610,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--diagnostics",
         metavar="FILE",
         help="Report where labeled chunks from --dataset were lost in saved /query/data responses.",
+    )
+    parser.add_argument(
+        "--ndcg-at",
+        type=int,
+        metavar="K",
+        help="With --diagnostics, score ordered stages and paired reranker changes at cutoff K.",
     )
     parser.add_argument("--docs-dir")
     parser.add_argument("--oracle")
@@ -554,6 +634,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ):
             parser.error("--diagnostics cannot be combined with sample ranking options")
     else:
+        if args.ndcg_at is not None:
+            parser.error("--ndcg-at requires --diagnostics")
         if args.dataset is None:
             args.dataset = str(DEFAULT_DATASET)
         if args.docs_dir is None:
@@ -577,6 +659,7 @@ def main(argv: list[str] | None = None) -> int:
                 json.loads(
                     Path(args.diagnostics).expanduser().read_text(encoding="utf-8")
                 ),
+                ndcg_at=args.ndcg_at,
             )
             print(json.dumps(report, indent=2, ensure_ascii=False))
             return 0

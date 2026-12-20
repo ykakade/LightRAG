@@ -431,6 +431,7 @@ def test_batch_diagnostics(tmp_path, capsys):
     output = capsys.readouterr().out
     assert "private text" not in output
     report = json.loads(output)
+    assert "ranking" not in report
     results = report["results"]
     assert results["a"]["evidence"] == {
         "x": "after_rerank_top_n",
@@ -459,6 +460,61 @@ def test_batch_diagnostics(tmp_path, capsys):
     }
     assert report["stages"]["after_rerank"]["entered"] == 5
     assert report["stages"]["final_context"]["loss_rate"] == 0.5
+
+    # Include a binary-only, unpaired ranking. It contributes to the stage
+    # mean but must not affect the paired reranker comparison.
+    labels[0]["chunk_relevance"] = {"z": 3}
+    labels[2]["expected_chunk_ids"] = ["p", "p"]
+    responses.append(_response("c", ["p"], merged=["p", "p"]))
+    labels[3]["expected_chunk_ids"] = ["q"]
+    responses.append(
+        _response("d", ["q", "r"], merged=["q", "r"], after_rerank_top_n=["r", "q"])
+    )
+    dataset.write_text(json.dumps(dict(_LABELS, test_cases=labels)), encoding="utf-8")
+    traces.write_text(json.dumps(dict(_TRACES, responses=responses)), encoding="utf-8")
+    assert (
+        main(
+            ["--dataset", str(dataset), "--diagnostics", str(traces), "--ndcg-at", "2"]
+        )
+        == 0
+    )
+    report = json.loads(capsys.readouterr().out)
+    ranking = report["ranking"]
+    assert ranking["k"] == 2
+    # At rank 3 the strongest label contributes nothing. The ideal list
+    # still includes it even when the actual list has only one survivor.
+    before = (1 + 0.6309297536) / (7 + 0.6309297536)
+    assert report["results"]["a"]["ndcg"]["merged"] == pytest.approx(before)
+    assert report["results"]["a"]["ndcg"]["after_rerank_top_n"] == 1
+    assert report["results"]["a"]["ndcg"]["final_context"] == pytest.approx(
+        7 / (7 + 0.6309297536)
+    )
+    assert ranking["stages"]["merged"] == {
+        "questions": 4,
+        "mean_ndcg": pytest.approx((before + 3) / 4),
+    }
+    assert ranking["stages"]["final_context"]["questions"] == 2
+    assert report["results"]["b"]["ndcg"]["final_context"] == 0
+    assert report["results"]["e"]["ndcg"] == {}
+    assert ranking["rerank"] == {
+        "questions": 2,
+        "mean_delta": pytest.approx((0.6309297536 - before) / 2),
+        "improved": 1,
+        "unchanged": 0,
+        "regressed": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    "grades", [{"x": True}, {"x": 0}, {"x": 4}, {"unknown": 2}, []]
+)
+def test_invalid_chunk_relevance(grades):
+    # test_diagnostic_outcomes varies the response, here labels fail even without a response.
+    case = {"question_id": "a", "expected_chunk_ids": ["x"], "chunk_relevance": grades}
+    with pytest.raises(ValueError, match="a: chunk_relevance"):
+        diagnose_evidence(
+            dict(_LABELS, test_cases=[case]), dict(_TRACES, responses=[]), ndcg_at=2
+        )
 
 
 @pytest.mark.parametrize(
@@ -538,7 +594,10 @@ def test_batch_diagnostics(tmp_path, capsys):
     ],
 )
 def test_diagnostic_outcomes(response, status, outcome):
-    report = diagnose_evidence(_LABELS, dict(_TRACES, responses=[response]))
+    report = diagnose_evidence(_LABELS, dict(_TRACES, responses=[response]), ndcg_at=1)
+    if status in {"invalid_trace", "missing_trace", "no_hits"}:
+        assert report["results"]["a"]["ndcg"] == {}
+        assert report["ranking"]["rerank"]["mean_delta"] is None
     assert report["results"]["a"]["status"] == status
     assert report["results"]["a"]["evidence"] == {"x": outcome}
     assert report["stages"]["after_token_truncation"]["loss_rate"] is None
